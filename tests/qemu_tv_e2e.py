@@ -654,7 +654,7 @@ def admin_setup():
         return False
 
 
-def admin_session(retry=True):
+def admin_session():
     """Signed-in cookies and the session's CSRF token, or None."""
     try:
         _, _, _, cookies = admin_request("GET", "/login")
@@ -670,13 +670,7 @@ def admin_session(retry=True):
         return session, found.group(1)
     except OSError as exc:
         print(f"DEDE_E2E: admin: {type(exc).__name__}: {exc}", flush=True)
-        if not retry:
-            return None
-    # Seen once in a while right after Tailscale starts: the guest drops a
-    # connection. A second failure is a real one.
-    time.sleep(5)
-    print("DEDE_E2E: admin: sign-in again after a dropped connection", flush=True)
-    return admin_session(retry=False)
+        return None
 
 
 def admin_create_channel(session):
