@@ -378,7 +378,9 @@ def run(guest):
     return steps
 
 
-PERSISTENCE_STEPS = 17
+PERSISTENCE_STEPS = 19
+# More than the console's 128 MB memory limit; content does not matter.
+LARGE_FILM = bytes(200 * 1024 * 1024)
 IN_USE = "DEDE_DATA: nothing to do: data partition in use"
 
 
@@ -401,6 +403,10 @@ def run_persistence(guest):
     check("cd-language-turkish", session is not None and admin_language(session, "tr")
           and wait_restart(guest, "trt1")
           and wait_serial_count("DEDE_CI_LANGUAGE: Turkish", turkish + 1, timeout=120))
+    # Started from a CD, films live in memory: long ones are refused with a
+    # hint to install (they used to break the console).
+    check("cd-large-upload-refused", session is not None and admin_create_channel(session)
+          and admin_upload(session, LARGE_FILM, "Gross.mkv", expect="needs-install"))
     if not check("installed-to-disk", session is not None and request_install(session, "sda")
                  and serial_contains("DEDE_INSTALL: installed to /dev/sda", timeout=1500)):
         return steps
@@ -416,6 +422,7 @@ def run_persistence(guest):
           and kept_admin_password())
     turkish += 1
     session = admin_session()
+    check("disk-large-upload", session is not None and admin_upload(session, LARGE_FILM, "Gross.mkv"))
     time.sleep(8)
     guest.key("pgup", settle=2)
     switched = wait_for(guest, "disk-ch-02", "atv", timeout=SWITCH_TIMEOUT)
@@ -677,17 +684,17 @@ def admin_create_channel(session):
     return ok
 
 
-def admin_upload(session):
+def admin_upload(session, film=None, name="Neuer Film.mkv", expect="uploaded"):
     """Multipart upload exactly as a browser form sends it."""
     cookies, csrf = session
     try:
-        film = Path(UPLOAD_FILM).read_bytes()
+        film = Path(UPLOAD_FILM).read_bytes() if film is None else film
     except OSError:
         print("DEDE_E2E: admin: no upload film (DEDE_E2E_UPLOAD_FILM)", flush=True)
         return False
     boundary = "----dedeE2E" + os.urandom(8).hex()
     body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"csrf\"\r\n\r\n{csrf}\r\n"
-            f"--{boundary}\r\nContent-Disposition: form-data; name=\"film\"; filename=\"Neuer Film.mkv\"\r\n"
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"film\"; filename=\"{name}\"\r\n"
             f"Content-Type: video/x-matroska\r\n\r\n").encode() + film + f"\r\n--{boundary}--\r\n".encode()
     url = urllib.parse.urlsplit(ADMIN_URL)
     connection = http.client.HTTPConnection(url.hostname, url.port, timeout=300)
@@ -704,7 +711,8 @@ def admin_upload(session):
     finally:
         connection.close()
     _, _, page, _ = admin_request("GET", "/channels/7", cookies=cookies)
-    ok = reply.status == 303 and location.endswith("?n=uploaded") and "Neuer Film.mkv" in page
+    ok = (reply.status == 303 and location.endswith(f"?n={expect}")
+          and (name in page) == (expect == "uploaded"))
     print(f"DEDE_E2E: admin: upload {len(film)} bytes {'PASS' if ok else 'FAIL'} ({reply.status} {location})",
           flush=True)
     return ok
