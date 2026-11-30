@@ -103,7 +103,7 @@ jobs:
       - name: Build pinned administration console
         shell: bash
         env:
-          DEDE_WEB_SHA: d4b979b54235ef2d9a3bf6205c8f2952673d32aa
+          DEDE_WEB_SHA: 68b3b945b6642a041f552a8b78472b69fd560b84
         run: |
           set -euo pipefail
           mkdir -p /tmp/dede-web-source
@@ -1314,7 +1314,7 @@ jobs:
           PY
           wait "$qemu_pid"
           set -e
-          grep -aE 'DEDE_DATA:|DEDE_INSTALL:|DEDE_UPDATE:|DEDE_CI_LANGUAGE: [A-Z]' boot-logs/disk.log || true
+          grep -aE 'DEDE_DATA:|DEDE_INSTALL:|DEDE_UPDATE:|DEDE_CI_LANGUAGE: [A-Z]|DEDE_CI_ADMIN_RESTART' boot-logs/disk.log || true
           tail -20 boot-logs/update-server.log || true
           if [ "$e2e_status" -ne 0 ]; then
             echo "disk: persistence acceptance failed" >&2
