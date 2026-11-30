@@ -29,6 +29,11 @@ WINDOW_CHANNEL_LIST = 10608
 BACKOFF_S = (5, 10, 20, 40, 60)
 STALL_S = 30
 TICK_S = 2.0
+# Opening a channel can take a while before a player exists: a local 24/7
+# channel asks dede-tv-core first and may wait out the last seconds of a
+# film (plugin.video.dede-virtual, up to 10 s), and slow machines need
+# longer. Opening it again meanwhile only aborts that attempt.
+OPEN_GRACE_S = 20
 
 
 def log(message):
@@ -47,6 +52,7 @@ class Guard:
         self.last_progress = 0.0
         self.caching_since = None
         self.reopen_now = False
+        self.opening_until = 0.0
 
     # -- notifications -------------------------------------------------
     def on_notification(self, document):
@@ -66,6 +72,7 @@ class Guard:
                 self.failing = False
             return
         self.reopen_now = False
+        self.opening_until = self.clock() + OPEN_GRACE_S
         if item["id"] != self.target:
             # A new request by the viewer: forget the old channel's failures.
             self.target = item["id"]
@@ -123,6 +130,7 @@ class Guard:
         delay = BACKOFF_S[min(self.attempts, len(BACKOFF_S) - 1)]
         self.next_retry = now + delay
         log(f"{reason}: retry {self.attempts} of channel id {self.target}, next in {delay}s")
+        self.opening_until = now + OPEN_GRACE_S
         self.call("Player.Open", {"item": {"channelid": self.target}}, timeout=15)
 
     def tick(self):
@@ -159,7 +167,10 @@ class Guard:
         if self.reopen_now:
             self.reopen_now = False
             log(f"channel id {self.target}: programme item ended, continuing")
+            self.opening_until = now + OPEN_GRACE_S
             self.call("Player.Open", {"item": {"channelid": self.target}}, timeout=15)
+            return
+        if now < self.opening_until:
             return
         if not self.failing:
             self.failing = True

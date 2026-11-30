@@ -45,7 +45,7 @@ import check_qemu_channel as channel_check  # noqa: E402
 from check_qemu_tv_visual import classify as stock_kodi_check, read_ppm  # noqa: E402
 
 FIRST_PICTURE_TIMEOUT = int(os.environ.get("DEDE_E2E_FIRST_PICTURE_TIMEOUT", "240"))
-TOTAL_STEPS = 41
+TOTAL_STEPS = 40
 HANG_TIMEOUT = int(os.environ.get("DEDE_E2E_HANG_TIMEOUT", "420"))
 PAUSE_FLAG = os.environ.get("DEDE_E2E_PAUSE_FLAG", "/tmp/dede-iptv-outage")
 SERIAL_LOG = os.environ.get("DEDE_E2E_SERIAL_LOG", "/dev/null")
@@ -325,9 +325,9 @@ def run(guest):
     # P3: an own channel created and filled from the administration console.
     session = admin_session()
     check("admin-create-channel-07", session is not None and admin_create_channel(session))
-    check("admin-upload-film", session is not None and admin_upload(session))
-    check("admin-send-to-tv", session is not None and admin_send_to_tv(session))
-    # The TV restarts with the new channel list and resumes 05.
+    # The upload sends the new film list to the TV by itself: it restarts
+    # with channel 07 on air and resumes 05.
+    check("admin-upload-film-sent-to-tv", session is not None and admin_upload(session))
     if not check("admin-tv-restarts-on-05", wait_restart(guest, "dedefilm")):
         return steps
     time.sleep(8)
@@ -711,19 +711,14 @@ def admin_upload(session, film=None, name="Neuer Film.mkv", expect="uploaded"):
     finally:
         connection.close()
     _, _, page, _ = admin_request("GET", "/channels/7", cookies=cookies)
-    ok = (reply.status == 303 and location.endswith(f"?n={expect}")
-          and (name in page) == (expect == "uploaded"))
+    if expect == "uploaded":
+        # The console sends the new film list to the TV by itself.
+        ok = (reply.status == 303 and location.startswith("/apply/") and location.endswith("?back=/channels/7")
+              and admin_outcome(location, cookies) and name in page)
+    else:
+        ok = reply.status == 303 and location.endswith(f"?n={expect}") and name not in page
     print(f"DEDE_E2E: admin: upload {len(film)} bytes {'PASS' if ok else 'FAIL'} ({reply.status} {location})",
           flush=True)
-    return ok
-
-
-def admin_send_to_tv(session):
-    cookies, csrf = session
-    status, location, _, _ = admin_request(
-        "POST", "/apply", {"csrf": csrf, "back": "/channels/7"}, cookies)
-    ok = status == 303 and (location or "").startswith("/apply/") and admin_outcome(location, cookies)
-    print(f"DEDE_E2E: admin: send to TV {'PASS' if ok else 'FAIL'} ({status} {location})", flush=True)
     return ok
 
 
