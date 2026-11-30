@@ -339,6 +339,21 @@ class ResolverTests(Fixture):
             "Dede Film", run=lambda *a, **k: Result(), clock=lambda: next(ticks))
         self.assertAlmostEqual(position, 14.0)
 
+    def test_non_ascii_film_name_under_an_ascii_locale(self):
+        path = str(self.media.resolve()) + "/film/Ders Üçgen.mp4"
+        reply = {"params": {"item": {"file": path},
+                            "options": {"resume": {"hours": 0, "minutes": 0, "seconds": 3,
+                                                   "milliseconds": 0}}}}
+
+        def run(args, **kwargs):
+            class Result:
+                returncode = 0
+                stdout = json.dumps(reply, ensure_ascii=False).encode().decode(
+                    kwargs.get("encoding") or "ascii")
+            return Result()
+        found, _ = self.resolver.current_playback("Dede Film", run=run)
+        self.assertEqual(found, path)
+
     def test_film_about_to_end_is_skipped_to_its_successor(self):
         self.film("a.mkv", 40)
         self.run_sync()

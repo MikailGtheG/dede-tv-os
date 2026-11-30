@@ -684,7 +684,7 @@ def admin_create_channel(session):
     return ok
 
 
-def admin_upload(session, film=None, name="Neuer Film.mkv", expect="uploaded"):
+def admin_upload(session, film=None, name="Ders Üçgen.mkv", expect="uploaded"):
     """Multipart upload exactly as a browser form sends it."""
     cookies, csrf = session
     try:

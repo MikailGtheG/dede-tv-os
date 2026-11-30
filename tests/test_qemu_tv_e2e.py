@@ -106,10 +106,10 @@ class FakeAdmin(BaseHTTPRequestHandler):
 
 def _signed_in_post(self, state, body):
     if self.path == "/channels/7/upload":
-        ok = f'name="csrf"\r\n\r\n{"c" * 64}'.encode() in body and b'filename="Neuer Film.mkv"' in body
+        ok = f'name="csrf"\r\n\r\n{"c" * 64}'.encode() in body and 'filename="Ders Üçgen.mkv"'.encode() in body
         if not ok or state["broken"] == "admin-upload-fails":
             return self.reply(303, location="/channels/7?n=failed")
-        state["films"].append("Neuer Film.mkv")
+        state["films"].append("Ders Üçgen.mkv")
         state["on_apply"]()
         return self.reply(303, location="/apply/" + "9" * 32 + "?back=/channels/7")
     form = dict(urllib.parse.parse_qsl(body.decode()))

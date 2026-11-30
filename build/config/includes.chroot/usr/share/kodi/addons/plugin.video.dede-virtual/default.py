@@ -31,8 +31,10 @@ def current_playback(name, run=subprocess.run, clock=time.monotonic):
     if not name or len(name.encode()) > 92 or any(ord(c) < 0x20 for c in name):
         raise ValueError("invalid channel name")
     started = clock()
+    # Kodi's Python decodes with the session locale, which can be ASCII;
+    # film names like "Üçgen.mp4" would then fail.
     result = run([CORE, "--db", DB, "request-virtual", name, MEDIA_ROOT],
-                 capture_output=True, text=True, timeout=8, check=False)
+                 capture_output=True, text=True, encoding="utf-8", timeout=8, check=False)
     # Process start-up dominates the call and the core reads the clock near
     # its end, so hand Kodi the position for now: add the whole call time.
     latency = max(0.0, clock() - started)
