@@ -13,6 +13,9 @@ StateDirectoryMode=0700
 RuntimeDirectory=dede-tv-admin
 RuntimeDirectoryMode=0750
 ExecStart=/usr/local/bin/dede-tv-admin
+# One malloc arena: every sign-in hashes with Argon2 (19 MiB) on its own
+# thread, and per-thread arenas keep that memory, which ends in MemoryMax.
+Environment=MALLOC_ARENA_MAX=1
 Restart=always
 RestartSec=3s
 NoNewPrivileges=true
