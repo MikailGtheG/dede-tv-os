@@ -855,6 +855,33 @@ jobs:
           UNIT
           ln -sfn ../dede-ci-admin-check.service \
             config/includes.chroot/etc/systemd/system/multi-user.target.wants/dede-ci-admin-check.service
+          # CI-only: report why the console stopped whenever systemd restarts it.
+          cat > config/includes.chroot/usr/local/sbin/dede-ci-admin-restarts <<'SH'
+          #!/bin/sh
+          seen=0
+          while sleep 3; do
+            n=$(systemctl show dede-tv-admin -p NRestarts --value)
+            [ "${n:-0}" -gt "$seen" ] || continue
+            seen=$n
+            {
+              echo "DEDE_CI_ADMIN_RESTART: $n $(systemctl show dede-tv-admin -p Result -p ExecMainCode -p ExecMainStatus --value | tr '\n' ' ')"
+              journalctl -b -u dede-tv-admin -o cat --no-pager | tail -15 | sed -E 's#[a-zA-Z]+://[^ "<]+#<url>#g; s/^/DEDE_CI_ADMIN_RESTART| /'
+              journalctl -b -k -o cat --no-pager | grep -iE 'oom|killed process' | tail -5 | sed 's/^/DEDE_CI_ADMIN_RESTART| kernel: /'
+            } > /dev/ttyS0 2>&1
+          done
+          SH
+          cat > config/includes.chroot/etc/systemd/system/dede-ci-admin-restarts.service <<'UNIT'
+          [Unit]
+          Description=CI-only report of administration console restarts
+          After=dede-tv-admin.service
+          [Service]
+          Type=simple
+          ExecStart=/bin/sh /usr/local/sbin/dede-ci-admin-restarts
+          [Install]
+          WantedBy=multi-user.target
+          UNIT
+          ln -sfn ../dede-ci-admin-restarts.service \
+            config/includes.chroot/etc/systemd/system/multi-user.target.wants/dede-ci-admin-restarts.service
           # CI-only IPTV source: the local live test signal served on the
           # runner (QEMU user networking exposes the host as 10.0.2.2).
           # Production images ship without any playlist.
@@ -1117,6 +1144,7 @@ jobs:
             echo "::group::$mode guest TV timeline"
             grep -aE 'DEDE_CI_KODI:|DEDE_GUARD:|DEDE_AUTOPLAY:|DEDE_WATCHDOG:|DEDE_CI_HANG:|DEDE_CI_CRASH: (channel|kodi)|DEDE_CI_VIRTUAL:|NRestarts' \
               "boot-logs/$mode.log" | tail -250 || true
+            grep -a 'DEDE_CI_ADMIN_RESTART' "boot-logs/$mode.log" || true
             echo "::endgroup::"
             set -e
             if [ "$boot_menu_status" -ne 0 ]; then
