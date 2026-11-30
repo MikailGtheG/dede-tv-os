@@ -1227,7 +1227,8 @@ jobs:
               grep -aE 'DEDE_CI_HANG:|DEDE_GUARD:|DEDE_WATCHDOG:|DEDE_AUTOPLAY:|DEDE_CI_KODI:|DEDE_CI_VIRTUAL:|DEDE_VIRTUAL:' "boot-logs/$mode.log" | tail -150 >&2 || true
               echo "Test IPTV server requests:" >&2
               tail -40 boot-logs/iptv-test-server.log >&2 || true
-              exit 1
+              # Fail at the end: the other scenarios still run and report.
+              tv_failed=1
             fi
             # A timeout alone is NOT evidence of a successful boot.
             if ! grep -aEqi 'Reached target (Multi-User System|Graphical Interface)|login:' "boot-logs/$mode.log"; then
@@ -1319,6 +1320,10 @@ jobs:
             echo "disk: persistence acceptance failed" >&2
             grep -aE 'DEDE_E2E(_SUMMARY)?:' boot-logs/disk-e2e.log >&2 || true
             tail -120 boot-logs/disk.log >&2
+            exit 1
+          fi
+          if [ "${tv_failed:-0}" -ne 0 ]; then
+            echo "TV end-to-end acceptance failed (see above)" >&2
             exit 1
           fi
           {
