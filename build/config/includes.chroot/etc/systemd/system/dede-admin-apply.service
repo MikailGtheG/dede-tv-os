@@ -8,7 +8,8 @@ UMask=0077
 NoNewPrivileges=true
 ProtectSystem=strict
 ReadWritePaths=/etc/dede-tv /etc/wireguard /var/lib/dede-tv-admin
-ProtectHome=true
+# Read-only: the support report includes the end of kodi.log.
+ProtectHome=read-only
 PrivateTmp=true
 PrivateNetwork=true
 PrivateDevices=true

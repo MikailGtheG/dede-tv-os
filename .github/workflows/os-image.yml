@@ -103,7 +103,7 @@ jobs:
       - name: Build pinned administration console
         shell: bash
         env:
-          DEDE_WEB_SHA: bf6585c515d1ea78e6aabed7ce5a4d4268f2348a
+          DEDE_WEB_SHA: 6c8cfc5a8804046c8cb479f78768d0b50f6a3122
         run: |
           set -euo pipefail
           mkdir -p /tmp/dede-web-source
@@ -1210,10 +1210,12 @@ jobs:
           done
           # Settings must survive restarts: the ISO written to a disk (as on
           # an SSD or USB stick) adds its data partition on the first start.
-          echo "Testing persistence and updates on a disk (UEFI)"
+          echo "Testing installation, persistence and updates on a disk (UEFI)"
+          # Like the owner: start the ISO as a CD next to an empty disk and
+          # install from the console.
           disk="$RUNNER_TEMP/dede-disk.img"
-          cp "$iso" "$disk"
-          truncate -s 8G "$disk"
+          rm -f "$disk"
+          truncate -s 10G "$disk"
           # Signed test releases (tests/keys, trusted by test images only):
           # "good" is this image again, "broken" a copy whose TV never comes up
           # (Kodi masked): dede-update confirm gives up after 10 minutes and
@@ -1261,7 +1263,9 @@ jobs:
             -monitor "unix:$monitor,server=on,wait=off" -serial stdio \
             -device ich9-ahci,id=ahci \
             -drive if=none,id=disk,format=raw,file="$disk" \
-            -device ide-hd,drive=disk,bus=ahci.0,bootindex=0 \
+            -device ide-hd,drive=disk,bus=ahci.0,bootindex=1 \
+            -drive if=none,id=cdrom,media=cdrom,readonly=on,format=raw,file="$iso" \
+            -device ide-cd,drive=cdrom,bus=ahci.1,bootindex=0 \
             -drive "if=pflash,format=raw,unit=0,readonly=on,file=$ovmf" \
             -drive "if=pflash,format=raw,unit=1,file=$PWD/boot-logs/disk-vars.fd" \
             > boot-logs/disk.log 2>&1 &
@@ -1281,7 +1285,7 @@ jobs:
           PY
           wait "$qemu_pid"
           set -e
-          grep -aE 'DEDE_DATA:|DEDE_UPDATE:|DEDE_CI_LANGUAGE: [A-Z]' boot-logs/disk.log || true
+          grep -aE 'DEDE_DATA:|DEDE_INSTALL:|DEDE_UPDATE:|DEDE_CI_LANGUAGE: [A-Z]' boot-logs/disk.log || true
           tail -20 boot-logs/update-server.log || true
           if [ "$e2e_status" -ne 0 ]; then
             echo "disk: persistence acceptance failed" >&2
@@ -1485,6 +1489,8 @@ jobs:
             etc/systemd/system/wg-quick@dede0.service.d/dede.conf \
             usr/local/libexec/dede-data-setup \
             usr/local/libexec/dede-update \
+            usr/local/libexec/dede-install \
+            etc/systemd/system/dede-install@.service \
             usr/local/lib/dede-tv/dede_grubenv.py \
             usr/share/dede-tv/version \
             usr/share/dede-tv/update-keys/dede-test.pem \

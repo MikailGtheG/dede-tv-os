@@ -30,6 +30,8 @@ Request kinds:
   reboot            restart the whole device.
   update-check      look for a signed update (dede-update, in the background).
   update-install    install it; the device restarts into it.
+  install           copy this image to a disk {disk} (dede-install), when the
+                    TV was started from a CD, an ISO file or a stick.
 """
 import importlib.machinery
 import importlib.util
@@ -72,6 +74,9 @@ TS_UNIT = "tailscaled.service"
 TS_WAIT = float(os.environ.get("DEDE_TS_WAIT", "20"))
 TS_STATES = ("NeedsLogin", "Running", "Starting", "Stopped", "NeedsMachineAuth")
 MEDIA_ROOT = Path(os.environ.get("DEDE_MEDIA_ROOT", "/srv/dede-tv/media"))
+VERSION_FILE = Path(os.environ.get("DEDE_VERSION_FILE", "/usr/share/dede-tv/version"))
+# Kept on the dede-data partition (dede-data-setup).
+PERSISTENT_DIRS = ("/etc/dede-tv", "/var/lib/dede-tv-admin", "/srv/dede-tv", "/home/dede")
 PROC_UPTIME = Path(os.environ.get("DEDE_PROC_UPTIME", "/proc/uptime"))
 OS_RELEASE = Path(os.environ.get("DEDE_OS_RELEASE", "/etc/os-release"))
 REBOOT = os.environ.get("DEDE_APPLY_REBOOT", "systemctl --no-block reboot")
@@ -79,6 +84,13 @@ REBOOT = os.environ.get("DEDE_APPLY_REBOOT", "systemctl --no-block reboot")
 REPORT_UNITS = (("tv", "dede-kodi.service"), ("guard", "dede-tv-guard.service"),
                 ("console", "dede-tv-admin.service"), ("tailscale", "tailscaled.service"),
                 ("wireguard", "wg-quick@dede0.service"))
+KODI_LOG = Path(os.environ.get("DEDE_KODI_LOG", "/home/dede/.kodi/temp/kodi.log"))
+DURATIONS = Path(os.environ.get("DEDE_DURATIONS", "/home/dede/.local/share/dede-tv/virtual-durations.json"))
+JOURNALCTL = os.environ.get("DEDE_JOURNALCTL", "journalctl")
+LOG_UNITS = ("dede-kodi.service", "dede-tv-autoplay.service", "dede-tv-guard.service",
+             "dede-tv-resume.service", "dede-admin-apply.service", "dede-data-setup.service",
+             "dede-update-confirm.service", "dede-kodi-watchdog.service")
+LOG_LINES = 150
 UNIT_STATES = ("active", "inactive", "failed", "activating", "deactivating", "reloading")
 MAX_REQUEST = 64 * 1024
 KEEP_RESULTS = 50
@@ -527,6 +539,67 @@ def failed_units():
     return [u for u in units if re.fullmatch(r"[A-Za-z0-9@._:-]{1,128}", u)][:20]
 
 
+def redact(line):
+    """Support text without secrets: no URL paths, queries or user names."""
+    line = re.sub(r"\b([a-z][a-z0-9+.-]*://)(?:[^/@\s]*@)?([^/\s?#]+)[^\s'\"]*", r"\1\2/…", line,
+                  flags=re.I)
+    line = "".join(c if c.isprintable() else " " for c in line)
+    return line[:200]
+
+
+def support_log():
+    """Recent lines from the TV services and Kodi's own log, redacted."""
+    lines = []
+    try:
+        args = [JOURNALCTL, "-b", "--no-pager", "-o", "short-monotonic", "-n", str(LOG_LINES)]
+        for unit in LOG_UNITS:
+            args += ["-u", unit]
+        result = subprocess.run(args, capture_output=True, text=True, check=False, timeout=20)
+        lines += [redact(l) for l in result.stdout.splitlines()[-LOG_LINES:]]
+    except (OSError, subprocess.SubprocessError):
+        lines.append("journal: not readable")
+    try:
+        with open(KODI_LOG, encoding="utf-8", errors="replace") as log:
+            kodi = [l.rstrip("\n") for l in log if re.search(r"DEDE_|error|warning", l, re.I)]
+        lines.append("--- kodi.log ---")
+        lines += [redact(l) for l in kodi[-80:]]
+    except OSError:
+        lines.append("kodi.log: not readable")
+    return lines
+
+
+def boot_info():
+    info = {"version": "", "medium": "unknown", "kept": all(os.path.ismount(t) for t in PERSISTENT_DIRS)}
+    try:
+        info["version"] = VERSION_FILE.read_text().strip()[:40]
+    except OSError:
+        pass
+    try:
+        source = subprocess.run(["findmnt", "-n", "-o", "SOURCE", "/run/live/medium"], capture_output=True,
+                                text=True, check=False, timeout=10).stdout.strip()
+        kind = subprocess.run(["lsblk", "-n", "-d", "-o", "TYPE", source], capture_output=True, text=True,
+                              check=False, timeout=10).stdout.strip() if source.startswith("/dev/") else ""
+        info["medium"] = {"rom": "cd", "loop": "image-file", "disk": "disk", "part": "disk"}.get(kind, "unknown")
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return info
+
+
+def channel_films():
+    """Films of the own channels with their measured length (seconds)."""
+    try:
+        cache = json.loads(DURATIONS.read_text())
+    except (OSError, ValueError):
+        cache = {}
+    films = []
+    # dede-virtual-sync: "path|size|mtime" -> milliseconds.
+    for key, ms in sorted(cache.items())[:100] if isinstance(cache, dict) else []:
+        path = str(key).split("|")[0]
+        if isinstance(ms, int) and path.startswith(f"{MEDIA_ROOT}/"):
+            films.append({"file": redact(path[len(str(MEDIA_ROOT)) + 1:])[:80], "seconds": round(ms / 1000, 1)})
+    return films
+
+
 def diagnostics():
     report = {"units": {key: unit_state(unit) for key, unit in REPORT_UNITS},
               "failed": failed_units()}
@@ -547,6 +620,9 @@ def diagnostics():
                     report["system"] = name[:80]
     except OSError:
         pass
+    report["boot"] = boot_info()
+    report["films"] = channel_films()
+    report["log"] = support_log()
     return {"report": report}
 
 
@@ -574,6 +650,16 @@ def apply(request, sync):
         return apply_tailscale(request)
     if request.get("kind") in ("diagnostics", "restart-tv", "reboot"):
         return apply_maintenance(request)
+    if request.get("kind") == "install":
+        disk = request.get("disk")
+        if set(request) != {"id", "kind", "disk"} or not isinstance(disk, str) \
+                or not re.fullmatch(r"(sd[a-z]{1,2}|vd[a-z]{1,2}|nvme[0-9]{1,2}n[0-9]{1,2}|mmcblk[0-9]{1,2})", disk):
+            raise Refused("bad-request")
+        # dede-install checks the disk itself and needs the block devices.
+        subprocess.run([SYSTEMCTL, "start", "--no-block", f"dede-install@{disk}.service"],
+                       check=True, timeout=30)
+        log(f"installation to {disk} started")
+        return None
     if request.get("kind") in ("update-check", "update-install"):
         if set(request) != {"id", "kind"}:
             raise Refused("bad-request")
