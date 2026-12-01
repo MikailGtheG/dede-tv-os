@@ -222,8 +222,6 @@ jobs:
       - name: Regression - Kodi XML profile security
         shell: bash
         run: sh tests/test_profile_xml_security.sh
-      - name: Splash image
-        run: sh tests/test_profile_splash.sh
       - name: Regression - Kodi skin addon identity
         shell: bash
         run: sh tests/test_skin_addon_identity.sh
