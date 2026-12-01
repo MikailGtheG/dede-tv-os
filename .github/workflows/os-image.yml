@@ -103,7 +103,7 @@ jobs:
       - name: Build pinned administration console
         shell: bash
         env:
-          DEDE_WEB_SHA: 68b3b945b6642a041f552a8b78472b69fd560b84
+          DEDE_WEB_SHA: e7d99ad1aa8c67fddce91a49c9bc1997d2a7f32b
         run: |
           set -euo pipefail
           mkdir -p /tmp/dede-web-source
@@ -868,7 +868,25 @@ jobs:
           cat > config/includes.chroot/usr/local/sbin/dede-ci-admin-restarts <<'SH'
           #!/bin/sh
           seen=0
+          down=0
+          tick=0
           while sleep 3; do
+            tick=$((tick + 1))
+            if [ $((tick % 5)) != 0 ]; then
+              :
+            elif python3 -c "import urllib.request as u; u.urlopen('http://127.0.0.1:8080/login', timeout=10)" 2>/dev/null; then
+              down=0
+            elif [ "$down" = 0 ]; then
+              down=1
+              {
+                echo "DEDE_CI_ADMIN_RESTART: console not answering inside the guest"
+                free -m | sed 's/^/DEDE_CI_ADMIN_RESTART| /'
+                systemctl show dede-tv-admin -p ActiveState -p SubState -p MemoryCurrent -p TasksCurrent | sed 's/^/DEDE_CI_ADMIN_RESTART| /'
+                journalctl -b -u dede-tv-admin -o cat --no-pager | tail -10 | sed -E 's#[a-zA-Z]+://[^ "<]+#<url>#g; s/^/DEDE_CI_ADMIN_RESTART| /'
+                journalctl -b -k -o cat --no-pager | tail -8 | sed 's/^/DEDE_CI_ADMIN_RESTART| kernel: /'
+                ss -tn state all '( sport = :8080 )' | tail -6 | sed 's/^/DEDE_CI_ADMIN_RESTART| /'
+              } > /dev/ttyS0 2>&1
+            fi
             n=$(systemctl show dede-tv-admin -p NRestarts --value)
             [ "${n:-0}" -gt "$seen" ] || continue
             seen=$n
