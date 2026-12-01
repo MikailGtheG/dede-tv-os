@@ -422,18 +422,20 @@ def run_persistence(guest):
     check("installed-kept-turkish-and-password",
           wait_serial_count("DEDE_CI_LANGUAGE: Turkish", turkish + 2, timeout=180)
           and kept_admin_password())
-    turkish += 1
     session = admin_session()
-    check("disk-large-upload", session is not None and admin_upload(session, LARGE_FILM, "Gross.mkv"))
+    # The upload sends the film list to the TV, which restarts.
+    check("disk-large-upload", session is not None and admin_upload(session, LARGE_FILM, "Gross.mkv")
+          and wait_restart(guest, "trt1"))
     time.sleep(8)
     guest.key("pgup", settle=2)
     switched = wait_for(guest, "disk-ch-02", "atv", timeout=SWITCH_TIMEOUT)
     time.sleep(10)  # the core stores the last channel
+    turkish = serial_count("DEDE_CI_LANGUAGE: Turkish")
     check("disk-restart-device", switched and session is not None and request_reboot(session)
           and wait_serial_count(IN_USE, 2, timeout=900))
     check("kept-last-channel-02", wait_for(guest, "kept-02", "atv", timeout=FIRST_PICTURE_TIMEOUT,
                                            interval=6))
-    check("kept-language-turkish", wait_serial_count("DEDE_CI_LANGUAGE: Turkish", turkish + 2,
+    check("kept-language-turkish", wait_serial_count("DEDE_CI_LANGUAGE: Turkish", turkish + 1,
                                                      timeout=180))
     check("kept-admin-password", kept_admin_password())
     # Signed A/B update from the console, then a broken one whose TV never
