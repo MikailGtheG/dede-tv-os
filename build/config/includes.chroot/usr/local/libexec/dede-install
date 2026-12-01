@@ -147,7 +147,13 @@ def main(argv):
         return 1
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
         write_state("failed", message="install-failed")
-        log(f"failed: {type(error).__name__}")
+        detail = type(error).__name__
+        if isinstance(error, subprocess.CalledProcessError):
+            lines = (error.stderr or "").strip().splitlines()
+            detail = f"{os.path.basename(str(error.cmd[0]))} exited {error.returncode}"
+            if lines:
+                detail += f": {lines[-1][:200]}"
+        log(f"failed: {detail}")
         return 1
     write_state("done", "100")
     log(f"installed to {target} ({', '.join(made)}); remove the CD or stick and restart")
