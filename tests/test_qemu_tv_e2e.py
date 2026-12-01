@@ -195,6 +195,7 @@ class FakeTv:
             if not self.admin_announced:
                 self.admin_announced = True
                 self.serial_line("DEDE_CI_LANGUAGE: German")
+                self.serial_line("DEDE_CI_SOUNDS: resource.uisounds.dede enabled=True")
                 self.serial_line(f"DEDE_CI_ADMIN_CODE: {FakeAdmin.code}")
                 if self.broken != "admin-code-not-shown":
                     self.serial_line("DEDE_CI_ADMIN: tv shows code url=http://10.0.2.15:8080")

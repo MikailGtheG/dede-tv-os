@@ -35,6 +35,16 @@ class UiLanguageTests(unittest.TestCase):
         self.assertEqual(self.value(), ("resource.language.de_de", None))
         self.assertFalse(language.apply("de", self.settings), "unchanged settings are not rewritten")
 
+    def test_dede_sounds_replace_kodi_sounds(self):
+        self.settings.write_text('<settings version="2">\n  <setting id="locale.language">resource.language.de_de</setting>\n'
+                                 '  <setting id="lookandfeel.soundskin" default="true">resource.uisounds.kodi</setting>\n'
+                                 '</settings>\n')
+        self.assertTrue(language.apply("de", self.settings))
+        root = ET.parse(self.settings).getroot()
+        sounds = [s for s in root.iter("setting") if s.get("id") == "lookandfeel.soundskin"]
+        self.assertEqual([(s.text, s.get("default")) for s in sounds], [("resource.uisounds.dede", None)])
+        self.assertFalse(language.apply("de", self.settings))
+
     def test_config_values(self):
         conf = self.dir / "ui.conf"
         for text, expected in (("LANGUAGE=tr\n", "tr"), ("# x\nLANGUAGE=en\n", "en"),

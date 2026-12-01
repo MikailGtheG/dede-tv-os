@@ -173,6 +173,19 @@ XML
   fi
 fi
 
+# Kodi shows its splash image (the Kodi logo) while it prepares caches at
+# start; a black one keeps the screen quiet.
+splash="${DEDE_SPLASH:-/usr/share/dede-tv/splash.png}"
+media="$HOME/.kodi/media"
+if [ -f "$splash" ] && [ ! -L "$media" ]; then
+  mkdir -p "$media"
+  if ! cmp -s "$splash" "$media/splash.png"; then
+    tmp_splash="$(mktemp "$media/.dede-splash.XXXXXX")"
+    cp "$splash" "$tmp_splash"
+    mv -f "$tmp_splash" "$media/splash.png"
+  fi
+fi
+
 if [ ! -e "$settings" ] && [ ! -L "$settings" ]; then
   tmp_settings="$(mktemp "$profile/.dede-guisettings.XXXXXX")"
   cat > "$tmp_settings" <<XML

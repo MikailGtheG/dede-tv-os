@@ -45,7 +45,7 @@ import check_qemu_channel as channel_check  # noqa: E402
 from check_qemu_tv_visual import classify as stock_kodi_check, read_ppm  # noqa: E402
 
 FIRST_PICTURE_TIMEOUT = int(os.environ.get("DEDE_E2E_FIRST_PICTURE_TIMEOUT", "240"))
-TOTAL_STEPS = 40
+TOTAL_STEPS = 41
 HANG_TIMEOUT = int(os.environ.get("DEDE_E2E_HANG_TIMEOUT", "420"))
 PAUSE_FLAG = os.environ.get("DEDE_E2E_PAUSE_FLAG", "/tmp/dede-iptv-outage")
 SERIAL_LOG = os.environ.get("DEDE_E2E_SERIAL_LOG", "/dev/null")
@@ -336,6 +336,8 @@ def run(guest):
     check("admin-channel-07-plays", wait_for(guest, "admin-07", "dedeneu", timeout=90))
     # Languages: German by default; Turkish chosen in the console reaches the TV.
     check("tv-language-german-by-default", serial_contains("DEDE_CI_LANGUAGE: German", timeout=30))
+    check("tv-sounds-dede", serial_contains("DEDE_CI_SOUNDS: resource.uisounds.dede enabled=True",
+                                            timeout=30))
     session = admin_session()
     check("admin-language-turkish", session is not None and admin_language(session, "tr"))
     turkish = wait_restart(guest, "dedeneu") and serial_contains("DEDE_CI_LANGUAGE: Turkish", timeout=120)
