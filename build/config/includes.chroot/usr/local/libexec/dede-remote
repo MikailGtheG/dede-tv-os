@@ -230,6 +230,7 @@ class Remote:
             current = self.volume()
             if current is not None:
                 self.set_volume(volume_step(current, action, self.config["max"]))
+            log(f"{action}: {current} -> {self.volume()}")
             return
         method, params = ACTIONS[action]
         self.call(method, params)
