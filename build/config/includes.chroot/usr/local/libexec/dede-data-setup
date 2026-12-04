@@ -109,7 +109,10 @@ def add_partition(disk, label, start, size, number):
     run("sfdisk", "--append", "--no-reread", "--no-tell-kernel", disk,
         data=f"start={start}, size={size}, type=83\n")
     partition = f"{disk}{'p' if disk[-1].isdigit() else ''}{number}"
-    run("partx", "--add", "--nr", str(number), disk)
+    # On a disk not in use (installation) udev re-reads the table itself
+    # after sfdisk; --add would then fail, --update takes either state.
+    run("udevadm", "settle")
+    run("partx", "--update", "--nr", str(number), disk)
     run("udevadm", "settle")
     run("mkfs.ext4", "-q", "-F", "-L", label, partition)
     return partition

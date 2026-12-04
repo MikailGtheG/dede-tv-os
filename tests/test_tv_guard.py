@@ -121,13 +121,14 @@ class GuardTests(unittest.TestCase):
         self.run_for(80, step=1)
         self.guard.on_notification(on_play({"type": "channel", "id": 6}))
         before = len(self.kodi.opened())
-        self.run_for(6, step=1)
+        # The new channel gets its time to open, then the first backoff.
+        self.run_for(guard_module.OPEN_GRACE_S + 6, step=1)
         self.assertEqual(self.kodi.opened()[before:], [6])
 
     def test_own_retry_notification_does_not_reset_backoff(self):
         self.guard.on_notification(on_play({"type": "channel", "id": 90}))
         self.kodi.window = guard_module.WINDOW_HOME
-        self.run_for(6, step=1)
+        self.run_for(guard_module.OPEN_GRACE_S + 6, step=1)
         self.guard.on_notification(on_play({"type": "channel", "id": 90}))
         self.assertEqual(self.guard.attempts, 1)
 
@@ -189,6 +190,29 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(self.kodi.opened(), [5])
         self.assertFalse(any("unavailable" in line for line in self.logs))
         self.assertTrue(any("programme item ended, continuing" in line for line in self.logs))
+
+    def test_slow_continuation_is_not_opened_twice(self):
+        # Seen in a one-core VM: the next film needed more than 2 s, the
+        # guard called the channel unavailable and opened it again, which
+        # aborted the first attempt and ended in a loop.
+        self.guard.on_notification(on_play({"type": "channel", "id": 1}))
+        self.guard.on_notification({"jsonrpc": "2.0", "method": "Player.OnStop",
+                                    "params": {"data": {"end": True}}})
+        self.kodi.window = guard_module.WINDOW_HOME
+        self.run_for(guard_module.OPEN_GRACE_S - 1, step=1)
+        self.assertEqual(self.kodi.opened(), [1])
+        self.assertFalse(any("unavailable" in line for line in self.logs))
+        self.kodi.playing = True
+        self.run_for(10, step=1)
+        self.assertEqual(self.kodi.opened(), [1])
+
+    def test_viewer_choice_gets_time_to_open(self):
+        self.guard.on_notification(on_play({"type": "channel", "id": 7}))
+        self.kodi.window = guard_module.WINDOW_HOME
+        self.run_for(guard_module.OPEN_GRACE_S - 1, step=1)
+        self.assertEqual(self.kodi.opened(), [])
+        self.run_for(10, step=1)
+        self.assertEqual(self.kodi.opened(), [7])
 
     def test_user_stop_or_failure_is_not_treated_as_programme_end(self):
         self.guard.on_notification(on_play({"type": "channel", "id": 5}))

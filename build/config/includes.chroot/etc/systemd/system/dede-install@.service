@@ -1,0 +1,18 @@
+[Unit]
+Description=Install Dede TV onto /dev/%i
+# Never two at once, and not while an update writes its slot.
+Conflicts=dede-update-install.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/libexec/dede-install /dev/%i
+StandardOutput=journal+console
+TimeoutStartSec=3600
+RuntimeDirectory=dede-tv
+RuntimeDirectoryPreserve=yes
+NoNewPrivileges=true
+PrivateNetwork=true
+ProtectHome=read-only
+ProtectKernelTunables=true
+ProtectKernelModules=true
+RestrictNamespaces=true

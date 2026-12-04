@@ -47,7 +47,11 @@ class ApplyTests(unittest.TestCase):
                "DEDE_TS_WAIT": "0",
                "DEDE_APPLY_REBOOT": f"touch {self.tmp / 'rebooted'}",
                "DEDE_PROC_UPTIME": str(self.tmp / "uptime"),
-               "DEDE_OS_RELEASE": str(self.tmp / "os-release")}
+               "DEDE_OS_RELEASE": str(self.tmp / "os-release"),
+               "DEDE_KODI_LOG": str(self.tmp / "kodi.log"),
+               "DEDE_DURATIONS": str(self.tmp / "durations.json"),
+               "DEDE_JOURNALCTL": str(self.fake_journal()),
+               "DEDE_VERSION_FILE": str(self.tmp / "version")}
         old = {k: os.environ.get(k) for k in env}
         os.environ.update(env)
         self.addCleanup(lambda: [os.environ.pop(k) if v is None else os.environ.__setitem__(k, v)
@@ -62,6 +66,13 @@ class ApplyTests(unittest.TestCase):
                         "data = os.urandom(32) if sys.argv[1] == 'genkey' else "
                         "hashlib.sha256(sys.stdin.read().strip().encode()).digest()\n"
                         "print(base64.b64encode(data).decode())\n")
+        path.chmod(0o755)
+        return path
+
+    def fake_journal(self):
+        path = self.tmp / "journalctl"
+        path.write_text("#!/bin/sh\necho '[   12.5] tv dede-iptv: loading https://user:pw@iptv.example/get.php?token=GEHEIM'\n"
+                        "printf '[   13.0] tv dede-kodi: started\\033[31m\\n'\n")
         path.chmod(0o755)
         return path
 
@@ -348,11 +359,37 @@ class ApplyTests(unittest.TestCase):
         self.assertGreater(report["media_total_mb"], 0)
         self.assertEqual(self.remote("diagnostics", "9" * 32, x=1)["error"], "bad-request")
 
+    def test_diagnostics_support_text_has_logs_films_and_no_secrets(self):
+        (self.tmp / "version").write_text("0.1.0-test.2\n")
+        (self.tmp / "kodi.log").write_text("info noise\nwarning <general>: DEDE_VIRTUAL: dedeneu -> a.mp4 @ 3.0s\n")
+        media = self.apply.MEDIA_ROOT
+        (self.tmp / "durations.json").write_text(json.dumps({
+            f"{media}/dedeneu/Test Film.mp4|123|456": 7500, "/etc/passwd|1|1": 5, f"{media}/x.mp4|1|1": "bad"}))
+        report = self.remote("diagnostics", "9" * 32)["report"]
+        text = "\n".join(report["log"])
+        self.assertIn("dede-kodi: started", text)
+        self.assertIn("https://iptv.example/…", text)
+        for secret in ("GEHEIM", "user:pw", "get.php", "\x1b"):
+            self.assertNotIn(secret, text)
+        self.assertIn("DEDE_VIRTUAL: dedeneu -> a.mp4", text)
+        self.assertNotIn("info noise", text)
+        self.assertEqual(report["films"], [{"file": "dedeneu/Test Film.mp4", "seconds": 7.5}])
+        self.assertEqual(report["boot"]["version"], "0.1.0-test.2")
+        self.assertIn(report["boot"]["medium"], ("cd", "image-file", "disk", "unknown"))
+
     def test_update_requests_start_the_update_services(self):
         for kind in ("update-check", "update-install"):
             self.assertTrue(self.remote(kind, "c" * 32)["ok"])
             self.assertTrue(self.units.read_text().endswith(f"start --no-block dede-{kind}.service\n"))
         self.assertEqual(self.remote("update-install", "c" * 32, x=1)["error"], "bad-request")
+
+    def test_install_starts_the_installer_for_a_plain_disk_name(self):
+        self.assertTrue(self.remote("install", "d" * 32, disk="sda")["ok"])
+        self.assertTrue(self.units.read_text().endswith("start --no-block dede-install@sda.service\n"))
+        self.assertTrue(self.remote("install", "d" * 32, disk="nvme0n1")["ok"])
+        for bad in ("sda1", "../sda", "sda;reboot", "", "loop0", 7):
+            with self.subTest(disk=bad):
+                self.assertEqual(self.remote("install", "e" * 32, disk=bad)["error"], "bad-request")
 
     def test_restart_tv_and_device(self):
         self.assertTrue(self.remote("restart-tv", "a" * 32)["ok"])

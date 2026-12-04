@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+"""Install the running image onto a disk (from a CD, an ISO file or a stick).
+
+Started as dede-install@<disk>.service by dede-admin-apply after the owner
+chose the disk and confirmed it in the console.
+Copies the boot image to the disk, adds dede-boot and dede-data behind it
+(dede-data-setup) with today's settings, films and sign-ins, and reports
+progress in /run/dede-tv/install.conf. The owner then removes the CD or
+stick and restarts.
+"""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import struct
+import subprocess
+import sys
+from pathlib import Path
+
+LIBEXEC = Path(os.environ.get("DEDE_LIBEXEC", "/usr/local/libexec"))
+STATE = Path(os.environ.get("DEDE_INSTALL_STATE", "/run/dede-tv/install.conf"))
+MEDIUM = os.environ.get("DEDE_LIVE_MEDIUM", "/run/live/medium")
+CHUNK = 4 << 20
+
+
+def load_setup():
+    loader = importlib.machinery.SourceFileLoader("dede_data_setup", str(LIBEXEC / "dede-data-setup"))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+setup = load_setup()
+run = setup.run
+
+
+class Failed(Exception):
+    """Short reason for the console."""
+
+
+def log(message):
+    print(f"DEDE_INSTALL: {message}", flush=True)
+
+
+def write_state(state, progress="", message=""):
+    lines = ["# Installation, geschrieben von dede-install.", f"INSTALL_STATE={state}"]
+    if progress != "":
+        lines.append(f"INSTALL_PROGRESS={progress}")
+    if message:
+        lines.append(f"INSTALL_MESSAGE={message}")
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    temp = STATE.with_name(f".{STATE.name}.{os.getpid()}")
+    temp.write_text("\n".join(lines) + "\n")
+    try:
+        import grp
+        os.chown(temp, 0, grp.getgrnam("dede").gr_gid)
+    except (KeyError, PermissionError):
+        pass
+    os.chmod(temp, 0o640)
+    os.replace(temp, STATE)
+
+
+def source_image():
+    """(path to read, image size in bytes) of the running boot image."""
+    source = run("findmnt", "-n", "-o", "SOURCE", MEDIUM).strip()
+    if not re.fullmatch(r"/dev/[a-z0-9]+", source):
+        raise Failed("no-boot-image")
+    device = json.loads(run("lsblk", "-J", "-o", "NAME,TYPE,PKNAME", source))["blockdevices"][0]
+    if device["type"] == "loop":
+        path = run("losetup", "-n", "-O", "BACK-FILE", source).strip()
+    elif device["type"] == "part" and device.get("pkname"):
+        path = f"/dev/{device['pkname']}"
+    else:
+        path = source
+    with open(path, "rb") as image:
+        image.seek(32768)
+        descriptor = image.read(2048)
+    # ISO 9660 primary volume descriptor: volume size (blocks) and block size.
+    if descriptor[0:6] != b"\x01CD001":
+        raise Failed("no-boot-image")
+    blocks = struct.unpack_from("<I", descriptor, 80)[0]
+    block = struct.unpack_from("<H", descriptor, 128)[0]
+    return path, blocks * block
+
+
+def check_target(target, image_size):
+    if not re.fullmatch(r"/dev/[a-z][a-z0-9]{1,15}", target):
+        raise Failed("bad-target")
+    info = json.loads(run("lsblk", "-J", "-b", "-o", "NAME,TYPE,RO,SIZE,MOUNTPOINTS", target))
+    disk = info["blockdevices"][0]
+    if disk["type"] != "disk" or disk.get("ro") in (True, "1"):
+        raise Failed("bad-target")
+    mounted = [m for d in [disk] + disk.get("children", []) for m in (d.get("mountpoints") or []) if m]
+    if mounted:
+        raise Failed("target-in-use")
+    try:
+        if setup.boot_disk() == target:
+            raise Failed("target-in-use")
+    except setup.Skip:
+        pass  # started from a CD or an image file
+    if int(disk["size"]) < image_size + setup.BOOT_SIZE + 2 * setup.MIN_FREE:
+        raise Failed("target-too-small")
+
+
+def copy(path, target, size):
+    done = last = 0
+    with open(path, "rb") as source, open(target, "r+b", buffering=0) as disk:
+        while done < size:
+            chunk = source.read(min(CHUNK, size - done))
+            if not chunk:
+                raise Failed("read-failed")
+            disk.write(chunk)
+            done += len(chunk)
+            percent = done * 100 // size
+            if percent >= last + 5:
+                last = percent - percent % 5
+                write_state("copying", str(last))
+        os.fsync(disk.fileno())
+    # Old partition tables beyond the image must not survive.
+    run("blockdev", "--rereadpt", target)
+    run("udevadm", "settle")
+
+
+def main(argv):
+    try:
+        if len(argv) != 1:
+            raise Failed("bad-target")
+        target = argv[0]
+        write_state("copying", "0")
+        path, size = source_image()
+        check_target(target, size)
+        log(f"copying {size >> 20} MiB from {path} to {target}")
+        copy(path, target, size)
+        write_state("partitioning")
+        made = []
+        for label, start, length, number in setup.plan(target):
+            partition = setup.add_partition(target, label, start, length, number)
+            if label == setup.BOOT_LABEL:
+                setup.create_boot(partition)
+            else:
+                setup.create(partition)
+            made.append(f"{label} {partition}")
+    except (Failed, setup.Skip) as error:
+        write_state("failed", message=str(error))
+        log(f"failed: {error}")
+        return 1
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        write_state("failed", message="install-failed")
+        detail = type(error).__name__
+        if isinstance(error, subprocess.CalledProcessError):
+            lines = (error.stderr or "").strip().splitlines()
+            detail = f"{os.path.basename(str(error.cmd[0]))} exited {error.returncode}"
+            if lines:
+                detail += f": {lines[-1][:200]}"
+        log(f"failed: {detail}")
+        return 1
+    write_state("done", "100")
+    log(f"installed to {target} ({', '.join(made)}); remove the CD or stick and restart")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

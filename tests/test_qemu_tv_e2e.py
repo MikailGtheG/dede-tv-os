@@ -106,11 +106,12 @@ class FakeAdmin(BaseHTTPRequestHandler):
 
 def _signed_in_post(self, state, body):
     if self.path == "/channels/7/upload":
-        ok = f'name="csrf"\r\n\r\n{"c" * 64}'.encode() in body and b'filename="Neuer Film.mkv"' in body
+        ok = f'name="csrf"\r\n\r\n{"c" * 64}'.encode() in body and 'filename="Ders Üçgen.mkv"'.encode() in body
         if not ok or state["broken"] == "admin-upload-fails":
             return self.reply(303, location="/channels/7?n=failed")
-        state["films"].append("Neuer Film.mkv")
-        return self.reply(303, location="/channels/7?n=uploaded")
+        state["films"].append("Ders Üçgen.mkv")
+        state["on_apply"]()
+        return self.reply(303, location="/apply/" + "9" * 32 + "?back=/channels/7")
     form = dict(urllib.parse.parse_qsl(body.decode()))
     if form.get("csrf") != "c" * 64:
         return self.reply(403)
@@ -426,11 +427,11 @@ class E2ESelfTest(unittest.TestCase):
     def test_failed_film_upload_is_caught(self):
         steps = dict(self.run_against(FakeTv(broken="admin-upload-fails")))
         self.assertTrue(steps["admin-create-channel-07"])
-        self.assertFalse(steps["admin-upload-film"])
+        self.assertFalse(steps["admin-upload-film-sent-to-tv"])
 
     def test_new_channel_missing_on_tv_is_caught(self):
         steps = dict(self.run_against(FakeTv(broken="admin-channel-missing")))
-        self.assertTrue(steps["admin-send-to-tv"])
+        self.assertTrue(steps["admin-upload-film-sent-to-tv"])
         self.assertTrue(steps["admin-tv-restarts-on-05"])
         self.assertFalse(steps["admin-channel-07-plays"])
 

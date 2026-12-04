@@ -45,7 +45,7 @@ import check_qemu_channel as channel_check  # noqa: E402
 from check_qemu_tv_visual import classify as stock_kodi_check, read_ppm  # noqa: E402
 
 FIRST_PICTURE_TIMEOUT = int(os.environ.get("DEDE_E2E_FIRST_PICTURE_TIMEOUT", "240"))
-TOTAL_STEPS = 41
+TOTAL_STEPS = 40
 HANG_TIMEOUT = int(os.environ.get("DEDE_E2E_HANG_TIMEOUT", "420"))
 PAUSE_FLAG = os.environ.get("DEDE_E2E_PAUSE_FLAG", "/tmp/dede-iptv-outage")
 SERIAL_LOG = os.environ.get("DEDE_E2E_SERIAL_LOG", "/dev/null")
@@ -325,9 +325,9 @@ def run(guest):
     # P3: an own channel created and filled from the administration console.
     session = admin_session()
     check("admin-create-channel-07", session is not None and admin_create_channel(session))
-    check("admin-upload-film", session is not None and admin_upload(session))
-    check("admin-send-to-tv", session is not None and admin_send_to_tv(session))
-    # The TV restarts with the new channel list and resumes 05.
+    # The upload sends the new film list to the TV by itself: it restarts
+    # with channel 07 on air and resumes 05.
+    check("admin-upload-film-sent-to-tv", session is not None and admin_upload(session))
     if not check("admin-tv-restarts-on-05", wait_restart(guest, "dedefilm")):
         return steps
     time.sleep(8)
@@ -378,44 +378,62 @@ def run(guest):
     return steps
 
 
-PERSISTENCE_STEPS = 15
+PERSISTENCE_STEPS = 19
+# More than the console's 128 MB memory limit; content does not matter.
+LARGE_FILM = bytes(200 * 1024 * 1024)
 IN_USE = "DEDE_DATA: nothing to do: data partition in use"
 
 
 def run_persistence(guest):
-    """The ISO written to a disk: the first start adds the data partition,
-    and settings, sign-in and channel survive a restart from the console."""
+    """Started from the ISO as a CD: install onto the empty disk from the
+    console, then settings, sign-in and channel survive restarts, and signed
+    updates install and roll back."""
     steps = []
 
     def check(step, ok):
         steps.append((step, ok))
         return ok
 
-    if not check("data-partition-created", serial_contains("DEDE_DATA: created dede-boot /dev/",
-                                                           "dede-data /dev/", timeout=900)):
+    if not check("cd-autostart-01", wait_for(guest, "cd-autostart", "trt1",
+                                             timeout=FIRST_PICTURE_TIMEOUT, interval=6)):
         return steps
-    if not check("data-partition-in-use", wait_serial_count(IN_USE, 1, timeout=900)):
-        return steps
-    codes = serial_count("DEDE_CI_ADMIN: tv shows code")
-    if not check("disk-autostart-01", wait_for(guest, "disk-autostart", "trt1",
-                                               timeout=FIRST_PICTURE_TIMEOUT, interval=6)):
-        return steps
-    check("disk-admin-setup", wait_serial_count("DEDE_CI_ADMIN: tv shows code", codes + 1, timeout=180)
-          and admin_setup())
+    check("cd-admin-setup", admin_setup())
     session = admin_session()
     turkish = serial_count("DEDE_CI_LANGUAGE: Turkish")
-    check("disk-language-turkish", session is not None and admin_language(session, "tr")
+    check("cd-language-turkish", session is not None and admin_language(session, "tr")
           and wait_restart(guest, "trt1")
           and wait_serial_count("DEDE_CI_LANGUAGE: Turkish", turkish + 1, timeout=120))
+    # Started from a CD, films live in memory: long ones are refused with a
+    # hint to install (they used to break the console).
+    check("cd-large-upload-refused", session is not None and admin_create_channel(session)
+          and admin_upload(session, LARGE_FILM, "Gross.mkv", expect="needs-install"))
+    if not check("installed-to-disk", session is not None and request_install(session, "sda")
+                 and serial_contains("DEDE_INSTALL: installed to /dev/sda", timeout=1500)):
+        return steps
+    # The owner removes the CD and restarts.
+    guest.hmp("eject -f cdrom")
+    guest.hmp("system_reset")
+    if not check("data-partition-in-use", wait_serial_count(IN_USE, 1, timeout=900)):
+        return steps
+    check("disk-autostart-01", wait_for(guest, "disk-autostart", "trt1",
+                                        timeout=FIRST_PICTURE_TIMEOUT, interval=6))
+    check("installed-kept-turkish-and-password",
+          wait_serial_count("DEDE_CI_LANGUAGE: Turkish", turkish + 2, timeout=180)
+          and kept_admin_password())
+    session = admin_session()
+    # The upload sends the film list to the TV, which restarts.
+    check("disk-large-upload", session is not None and admin_upload(session, LARGE_FILM, "Gross.mkv")
+          and wait_restart(guest, "trt1"))
     time.sleep(8)
     guest.key("pgup", settle=2)
     switched = wait_for(guest, "disk-ch-02", "atv", timeout=SWITCH_TIMEOUT)
     time.sleep(10)  # the core stores the last channel
+    turkish = serial_count("DEDE_CI_LANGUAGE: Turkish")
     check("disk-restart-device", switched and session is not None and request_reboot(session)
           and wait_serial_count(IN_USE, 2, timeout=900))
     check("kept-last-channel-02", wait_for(guest, "kept-02", "atv", timeout=FIRST_PICTURE_TIMEOUT,
                                            interval=6))
-    check("kept-language-turkish", wait_serial_count("DEDE_CI_LANGUAGE: Turkish", turkish + 2,
+    check("kept-language-turkish", wait_serial_count("DEDE_CI_LANGUAGE: Turkish", turkish + 1,
                                                      timeout=180))
     check("kept-admin-password", kept_admin_password())
     # Signed A/B update from the console, then a broken one whose TV never
@@ -502,6 +520,24 @@ def update_failure_reported():
         return False
     ok = 'role="alert"' in page
     print(f"DEDE_E2E: updates: rollback reported {'PASS' if ok else 'FAIL'}", flush=True)
+    return ok
+
+
+def request_install(session, disk):
+    """Choose the disk on the console's install page and confirm the erasing."""
+    cookies, csrf = session
+    try:
+        page = admin_request("GET", "/install", cookies=cookies)[2]
+        if f'value="{disk}"' not in page:
+            print(f"DEDE_E2E: admin: {disk} not offered for installation", flush=True)
+            return False
+        status, location, _, _ = admin_request("POST", "/install", {"csrf": csrf, "disk": disk, "confirm": "1"},
+                                               cookies)
+    except OSError as exc:
+        print(f"DEDE_E2E: admin: install {type(exc).__name__}: {exc}", flush=True)
+        return False
+    ok = status == 303 and location == "/install?n=started"
+    print(f"DEDE_E2E: admin: install requested {'PASS' if ok else 'FAIL'} ({status} {location})", flush=True)
     return ok
 
 
@@ -650,17 +686,17 @@ def admin_create_channel(session):
     return ok
 
 
-def admin_upload(session):
+def admin_upload(session, film=None, name="Ders Üçgen.mkv", expect="uploaded"):
     """Multipart upload exactly as a browser form sends it."""
     cookies, csrf = session
     try:
-        film = Path(UPLOAD_FILM).read_bytes()
+        film = Path(UPLOAD_FILM).read_bytes() if film is None else film
     except OSError:
         print("DEDE_E2E: admin: no upload film (DEDE_E2E_UPLOAD_FILM)", flush=True)
         return False
     boundary = "----dedeE2E" + os.urandom(8).hex()
     body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"csrf\"\r\n\r\n{csrf}\r\n"
-            f"--{boundary}\r\nContent-Disposition: form-data; name=\"film\"; filename=\"Neuer Film.mkv\"\r\n"
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"film\"; filename=\"{name}\"\r\n"
             f"Content-Type: video/x-matroska\r\n\r\n").encode() + film + f"\r\n--{boundary}--\r\n".encode()
     url = urllib.parse.urlsplit(ADMIN_URL)
     connection = http.client.HTTPConnection(url.hostname, url.port, timeout=300)
@@ -677,18 +713,14 @@ def admin_upload(session):
     finally:
         connection.close()
     _, _, page, _ = admin_request("GET", "/channels/7", cookies=cookies)
-    ok = reply.status == 303 and location.endswith("?n=uploaded") and "Neuer Film.mkv" in page
+    if expect == "uploaded":
+        # The console sends the new film list to the TV by itself.
+        ok = (reply.status == 303 and location.startswith("/apply/") and location.endswith("?back=/channels/7")
+              and admin_outcome(location, cookies) and name in page)
+    else:
+        ok = reply.status == 303 and location.endswith(f"?n={expect}") and name not in page
     print(f"DEDE_E2E: admin: upload {len(film)} bytes {'PASS' if ok else 'FAIL'} ({reply.status} {location})",
           flush=True)
-    return ok
-
-
-def admin_send_to_tv(session):
-    cookies, csrf = session
-    status, location, _, _ = admin_request(
-        "POST", "/apply", {"csrf": csrf, "back": "/channels/7"}, cookies)
-    ok = status == 303 and (location or "").startswith("/apply/") and admin_outcome(location, cookies)
-    print(f"DEDE_E2E: admin: send to TV {'PASS' if ok else 'FAIL'} ({status} {location})", flush=True)
     return ok
 
 

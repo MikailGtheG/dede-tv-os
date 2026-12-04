@@ -103,7 +103,7 @@ jobs:
       - name: Build pinned administration console
         shell: bash
         env:
-          DEDE_WEB_SHA: d12e645780202a9c84e566880ca119560915f78f
+          DEDE_WEB_SHA: fb73df2c4f0c26ca37db5b6ccc3314309ebf88ec
         run: |
           set -euo pipefail
           mkdir -p /tmp/dede-web-source
@@ -855,6 +855,51 @@ jobs:
           UNIT
           ln -sfn ../dede-ci-admin-check.service \
             config/includes.chroot/etc/systemd/system/multi-user.target.wants/dede-ci-admin-check.service
+          # CI-only: report why the console stopped whenever systemd restarts it.
+          cat > config/includes.chroot/usr/local/sbin/dede-ci-admin-restarts <<'SH'
+          #!/bin/sh
+          seen=0
+          down=0
+          tick=0
+          while sleep 3; do
+            tick=$((tick + 1))
+            if [ $((tick % 5)) != 0 ]; then
+              :
+            elif python3 -c "import urllib.request as u; u.urlopen('http://127.0.0.1:8080/login', timeout=10)" 2>/dev/null; then
+              down=0
+            elif [ "$down" = 0 ]; then
+              down=1
+              {
+                echo "DEDE_CI_ADMIN_RESTART: console not answering inside the guest"
+                free -m | sed 's/^/DEDE_CI_ADMIN_RESTART| /'
+                systemctl show dede-tv-admin -p ActiveState -p SubState -p MemoryCurrent -p TasksCurrent | sed 's/^/DEDE_CI_ADMIN_RESTART| /'
+                journalctl -b -u dede-tv-admin -o cat --no-pager | tail -10 | sed -E 's#[a-zA-Z]+://[^ "<]+#<url>#g; s/^/DEDE_CI_ADMIN_RESTART| /'
+                journalctl -b -k -o cat --no-pager | tail -8 | sed 's/^/DEDE_CI_ADMIN_RESTART| kernel: /'
+                ss -tn state all '( sport = :8080 )' | tail -6 | sed 's/^/DEDE_CI_ADMIN_RESTART| /'
+              } > /dev/ttyS0 2>&1
+            fi
+            n=$(systemctl show dede-tv-admin -p NRestarts --value)
+            [ "${n:-0}" -gt "$seen" ] || continue
+            seen=$n
+            {
+              echo "DEDE_CI_ADMIN_RESTART: $n $(systemctl show dede-tv-admin -p Result -p ExecMainCode -p ExecMainStatus --value | tr '\n' ' ')"
+              journalctl -b -u dede-tv-admin -o cat --no-pager | tail -15 | sed -E 's#[a-zA-Z]+://[^ "<]+#<url>#g; s/^/DEDE_CI_ADMIN_RESTART| /'
+              journalctl -b -k -o cat --no-pager | grep -iE 'oom|killed process' | tail -5 | sed 's/^/DEDE_CI_ADMIN_RESTART| kernel: /'
+            } > /dev/ttyS0 2>&1
+          done
+          SH
+          cat > config/includes.chroot/etc/systemd/system/dede-ci-admin-restarts.service <<'UNIT'
+          [Unit]
+          Description=CI-only report of administration console restarts
+          After=dede-tv-admin.service
+          [Service]
+          Type=simple
+          ExecStart=/bin/sh /usr/local/sbin/dede-ci-admin-restarts
+          [Install]
+          WantedBy=multi-user.target
+          UNIT
+          ln -sfn ../dede-ci-admin-restarts.service \
+            config/includes.chroot/etc/systemd/system/multi-user.target.wants/dede-ci-admin-restarts.service
           # CI-only IPTV source: the local live test signal served on the
           # runner (QEMU user networking exposes the host as 10.0.2.2).
           # Production images ship without any playlist.
@@ -1117,6 +1162,7 @@ jobs:
             echo "::group::$mode guest TV timeline"
             grep -aE 'DEDE_CI_KODI:|DEDE_GUARD:|DEDE_AUTOPLAY:|DEDE_WATCHDOG:|DEDE_CI_HANG:|DEDE_CI_CRASH: (channel|kodi)|DEDE_CI_VIRTUAL:|NRestarts' \
               "boot-logs/$mode.log" | tail -250 || true
+            grep -a 'DEDE_CI_ADMIN_RESTART' "boot-logs/$mode.log" || true
             echo "::endgroup::"
             set -e
             if [ "$boot_menu_status" -ne 0 ]; then
@@ -1199,7 +1245,8 @@ jobs:
               grep -aE 'DEDE_CI_HANG:|DEDE_GUARD:|DEDE_WATCHDOG:|DEDE_AUTOPLAY:|DEDE_CI_KODI:|DEDE_CI_VIRTUAL:|DEDE_VIRTUAL:' "boot-logs/$mode.log" | tail -150 >&2 || true
               echo "Test IPTV server requests:" >&2
               tail -40 boot-logs/iptv-test-server.log >&2 || true
-              exit 1
+              # Fail at the end: the other scenarios still run and report.
+              tv_failed=1
             fi
             # A timeout alone is NOT evidence of a successful boot.
             if ! grep -aEqi 'Reached target (Multi-User System|Graphical Interface)|login:' "boot-logs/$mode.log"; then
@@ -1210,10 +1257,12 @@ jobs:
           done
           # Settings must survive restarts: the ISO written to a disk (as on
           # an SSD or USB stick) adds its data partition on the first start.
-          echo "Testing persistence and updates on a disk (UEFI)"
+          echo "Testing installation, persistence and updates on a disk (UEFI)"
+          # Like the owner: start the ISO as a CD next to an empty disk and
+          # install from the console.
           disk="$RUNNER_TEMP/dede-disk.img"
-          cp "$iso" "$disk"
-          truncate -s 8G "$disk"
+          rm -f "$disk"
+          truncate -s 10G "$disk"
           # Signed test releases (tests/keys, trusted by test images only):
           # "good" is this image again, "broken" a copy whose TV never comes up
           # (Kodi masked): dede-update confirm gives up after 10 minutes and
@@ -1261,7 +1310,9 @@ jobs:
             -monitor "unix:$monitor,server=on,wait=off" -serial stdio \
             -device ich9-ahci,id=ahci \
             -drive if=none,id=disk,format=raw,file="$disk" \
-            -device ide-hd,drive=disk,bus=ahci.0,bootindex=0 \
+            -device ide-hd,drive=disk,bus=ahci.0,bootindex=1 \
+            -drive if=none,id=cdrom,media=cdrom,readonly=on,format=raw,file="$iso" \
+            -device ide-cd,drive=cdrom,bus=ahci.1,bootindex=0 \
             -drive "if=pflash,format=raw,unit=0,readonly=on,file=$ovmf" \
             -drive "if=pflash,format=raw,unit=1,file=$PWD/boot-logs/disk-vars.fd" \
             > boot-logs/disk.log 2>&1 &
@@ -1281,12 +1332,16 @@ jobs:
           PY
           wait "$qemu_pid"
           set -e
-          grep -aE 'DEDE_DATA:|DEDE_UPDATE:|DEDE_CI_LANGUAGE: [A-Z]' boot-logs/disk.log || true
+          grep -aE 'DEDE_DATA:|DEDE_INSTALL:|DEDE_UPDATE:|DEDE_CI_LANGUAGE: [A-Z]|DEDE_CI_ADMIN_RESTART' boot-logs/disk.log || true
           tail -20 boot-logs/update-server.log || true
           if [ "$e2e_status" -ne 0 ]; then
             echo "disk: persistence acceptance failed" >&2
             grep -aE 'DEDE_E2E(_SUMMARY)?:' boot-logs/disk-e2e.log >&2 || true
             tail -120 boot-logs/disk.log >&2
+            exit 1
+          fi
+          if [ "${tv_failed:-0}" -ne 0 ]; then
+            echo "TV end-to-end acceptance failed (see above)" >&2
             exit 1
           fi
           {
@@ -1485,6 +1540,8 @@ jobs:
             etc/systemd/system/wg-quick@dede0.service.d/dede.conf \
             usr/local/libexec/dede-data-setup \
             usr/local/libexec/dede-update \
+            usr/local/libexec/dede-install \
+            etc/systemd/system/dede-install@.service \
             usr/local/lib/dede-tv/dede_grubenv.py \
             usr/share/dede-tv/version \
             usr/share/dede-tv/update-keys/dede-test.pem \
