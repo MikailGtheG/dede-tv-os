@@ -103,7 +103,7 @@ jobs:
       - name: Build pinned administration console
         shell: bash
         env:
-          DEDE_WEB_SHA: 53beda319b28d12f14af65f240971c402333f1e0
+          DEDE_WEB_SHA: 84ecc3b2a0d99da9bfa3140544e8a55967e7720e
         run: |
           set -euo pipefail
           mkdir -p /tmp/dede-web-source
@@ -467,6 +467,10 @@ jobs:
           (
             journalctl -f -n0 -u dede-remote -o cat --no-pager \
               | sed -u 's/^/DEDE_CI_REMOTE: /' > /dev/ttyS0
+          ) &
+          (
+            journalctl -f -n0 -u dede-dyndns.service -o cat --no-pager \
+              | redact | sed -u 's/^/DEDE_CI_DYNDNS: /' > /dev/ttyS0
           ) &
           (
             seen=''
