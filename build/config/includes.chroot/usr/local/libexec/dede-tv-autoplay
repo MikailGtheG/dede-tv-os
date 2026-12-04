@@ -125,7 +125,12 @@ def main():
         rpc("GUI.SetFullscreen", {"fullscreen": True})
     except (OSError, RpcError) as error:
         print(f"DEDE_AUTOPLAY: fullscreen request failed ({error})", file=sys.stderr)
-    print("DEDE_AUTOPLAY: live TV playing")
+    try:
+        with open("/proc/uptime", encoding="ascii") as uptime:
+            since = f" ({float(uptime.read().split()[0]):.0f} s after the system started)"
+    except (OSError, ValueError, IndexError):
+        since = ""
+    print(f"DEDE_AUTOPLAY: live TV playing{since}")
     return 0
 
 

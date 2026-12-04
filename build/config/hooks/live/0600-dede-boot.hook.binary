@@ -3,10 +3,12 @@
 set -eu
 if [ -d binary ]; then cd binary; fi
 # The TV must start on its own after a power cut: one second, then the
-# default entry instead of waiting at the menu forever.
+# default entry instead of waiting at the menu forever. The menus stay
+# hidden; a key (Esc in GRUB) during that second still shows them.
 sed -i 's/^timeout 0$/timeout 10/' isolinux/isolinux.cfg
 grep -qx 'timeout 10' isolinux/isolinux.cfg
-printf 'set timeout=1\n' >> boot/grub/config.cfg
+printf 'menu hidden\n' >> isolinux/isolinux.cfg
+printf 'set timeout=1\nset timeout_style=hidden\n' >> boot/grub/config.cfg
 cfg=boot/grub/grub.cfg
 grep -q '^source /boot/grub/config.cfg$' "$cfg"
 
