@@ -1045,7 +1045,7 @@ jobs:
             set +e
             timeout --signal=TERM --kill-after=5s 1500s \
               qemu-system-x86_64 -accel tcg -machine q35 -m 2048 -smp 2 \
-              -display none -vga std \
+              -display none -vga none -device VGA,id=video0 \
               -audiodev none,id=ci_audio \
               -device ich9-intel-hda \
               -device hda-duplex,audiodev=ci_audio \

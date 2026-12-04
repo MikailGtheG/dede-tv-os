@@ -66,7 +66,7 @@ QMP = os.environ.get("DEDE_E2E_QMP", "")
 
 def qmp(command, arguments):
     with socket.socket(socket.AF_UNIX) as sock:
-        sock.settimeout(5)
+        sock.settimeout(30)
         sock.connect(QMP)
         reader = sock.makefile("r")
         reader.readline()  # greeting
@@ -106,7 +106,7 @@ class Guest:
         """Press a key on the USB keyboard "remote" only (QMP input-send-event)."""
         print(f"DEDE_E2E: {self.label}: remote key {qcode}", flush=True)
         for down in (True, False):
-            qmp("input-send-event", {"device": "remote", "events": [
+            qmp("input-send-event", {"device": "video0", "events": [
                 {"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": qcode}}}]})
             time.sleep(0.1)
         time.sleep(settle)
@@ -407,7 +407,9 @@ def run(guest):
     # are learned in the console; only they act, and the volume stays under
     # the maximum.
     check("remote-start-volume", serial_contains("DEDE_CI_VOLUME: 40", timeout=30))
-    guest.hmp("device_add usb-kbd,id=remote,bus=xhci.0")
+    # Bound to the display video0: QMP key events for video0 reach only this
+    # keyboard, the monitor's sendkey keeps using the PS/2 keyboard.
+    guest.hmp("device_add usb-kbd,id=remote,bus=xhci.0,display=video0")
     time.sleep(8)
     session = admin_session()
     check("remote-learn-volume-up", session is not None and admin_learn(session, guest, "volume-up", "f1"))

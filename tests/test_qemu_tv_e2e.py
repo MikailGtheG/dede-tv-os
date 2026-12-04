@@ -400,7 +400,7 @@ def serve_qmp(sock_path, tv, stop, ready):
                 if request["execute"] == "input-send-event":
                     args = request["arguments"]
                     data = args["events"][0]["data"]
-                    if args["device"] == "remote" and data["down"]:
+                    if args["device"] == "video0" and data["down"]:
                         tv.remote_key(data["key"]["data"])
                 conn.sendall(b'{"return": {}}\n')
                 if request["execute"] != "qmp_capabilities":
