@@ -782,6 +782,17 @@ jobs:
               if language and language != last:
                   last = language
                   say(f"DEDE_CI_LANGUAGE: {language[:40]}")
+                  try:
+                      skin = connection.call("Settings.GetSettingValue",
+                                             {"setting": "lookandfeel.soundskin"}, timeout=8) or {}
+                      mode = connection.call("Settings.GetSettingValue",
+                                             {"setting": "audiooutput.guisoundmode"}, timeout=8) or {}
+                      addon = connection.call("Addons.GetAddonDetails", {
+                          "addonid": "resource.uisounds.dede", "properties": ["enabled"]}, timeout=8) or {}
+                      say(f"DEDE_CI_SOUNDS: {skin.get('value')} "
+                          f"enabled={addon.get('addon', {}).get('enabled')} mode={mode.get('value')}")
+                  except Exception as error:
+                      say(f"DEDE_CI_SOUNDS: rpc {type(error).__name__}")
                   if last != "German":
                       time.sleep(45)
                       dump("after language change")
