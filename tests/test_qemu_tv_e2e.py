@@ -59,8 +59,12 @@ class FakeAdmin(BaseHTTPRequestHandler):
                 return self.reply(200, state.get("iptv", ""))
             if self.path == "/remote":
                 devices = state["devices"]
-                return self.reply(200, "".join(f'{n} <input type="hidden" name="address" value="{a}">'
-                                               for a, n in devices.items()))
+                name = state.get("ipv6_name")
+                endpoint = f'<input name="endpoint" value="{name}:51820">' if name else ""
+                return self.reply(200, endpoint + "".join(f'{n} <input type="hidden" name="address" value="{a}">'
+                                                          for a, n in devices.items()))
+            if self.path == "/remote/ipv6":
+                return self.reply(200, "2001:db8:1::5054:ff:fe12:3456 " + state.get("dyndns", ""))
             if self.path == "/apply/" + "7" * 32 + "?back=/system":
                 rows = "".join(f'<div class="row film"><span>{k}</span><span class="size">läuft</span></div>'
                                for k in ("Fernsehbild", "Senderwächter", "Verwaltung", "Tailscale",
@@ -146,6 +150,12 @@ def _signed_in_post(self, state, body):
         if state["broken"] != "wg-not-removed":
             del state["devices"][form["address"]]
         return self.reply(303, location="/apply/" + "6" * 32 + "?back=/remote")
+    if self.path == "/remote/ipv6" and form.get("router") == "fritzbox":
+        state["ipv6_name"] = form.get("name")
+        return self.reply(303, location="/apply/" + "c" * 32 + "?back=/remote/ipv6")
+    if self.path == "/remote/ipv6/dyndns" and state["broken"] != "dyndns-silent":
+        state["dyndns"] = "update failed (URLError)"
+        return self.reply(303, location="/apply/" + "d" * 32 + "?back=/remote/ipv6")
     if self.path == "/controls/learn" and form.get("action") in ("volume-up", "channel-up"):
         state["learning"], state["learned"] = form["action"], None
         return self.reply(303, location="/apply/" + "a" * 32 + "?back=/controls")
@@ -470,6 +480,12 @@ class E2ESelfTest(unittest.TestCase):
         steps = self.run_against(FakeTv())
         self.assertEqual(len(steps), e2e.TOTAL_STEPS)
         self.assertTrue(all(ok for _, ok in steps), steps)
+
+    def test_dyndns_that_never_runs_is_caught(self):
+        with patch.object(e2e.time, "sleep", lambda s: None):
+            steps = dict(self.run_against(FakeTv(broken="dyndns-silent")))
+        self.assertTrue(steps["ipv6-fritzbox-name"])
+        self.assertFalse(steps["dyndns-runs"])
 
     def test_remote_without_limit_or_takeover_is_caught(self):
         steps = dict(self.run_against(FakeTv(broken="volume-unlimited")))

@@ -103,7 +103,7 @@ jobs:
       - name: Build pinned administration console
         shell: bash
         env:
-          DEDE_WEB_SHA: 16d4da38241a9db8f8a8f2190ad3489b169bd11b
+          DEDE_WEB_SHA: ba2bdf2e8b1db53de272d28a2d54cb1cbd3fa246
         run: |
           set -euo pipefail
           mkdir -p /tmp/dede-web-source
@@ -1049,7 +1049,7 @@ jobs:
               -audiodev none,id=ci_audio \
               -device ich9-intel-hda \
               -device hda-duplex,audiodev=ci_audio \
-              -nic "user,model=e1000e,hostfwd=tcp:127.0.0.1:$admin_port-:8080,hostfwd=udp:127.0.0.1:$wg_port-:51820" \
+              -nic "user,model=e1000e,ipv6-prefix=2001:db8:1::,ipv6-prefixlen=64,hostfwd=tcp:127.0.0.1:$admin_port-:8080,hostfwd=udp:127.0.0.1:$wg_port-:51820" \
               -monitor "unix:$monitor,server=on,wait=off" -serial stdio \
               -qmp "unix:$PWD/boot-logs/$mode.qmp.sock,server=on,wait=off" \
               -device qemu-xhci,id=xhci \

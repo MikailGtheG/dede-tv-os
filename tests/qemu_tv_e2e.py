@@ -45,7 +45,7 @@ import check_qemu_channel as channel_check  # noqa: E402
 from check_qemu_tv_visual import classify as stock_kodi_check, read_ppm  # noqa: E402
 
 FIRST_PICTURE_TIMEOUT = int(os.environ.get("DEDE_E2E_FIRST_PICTURE_TIMEOUT", "240"))
-TOTAL_STEPS = 47
+TOTAL_STEPS = 50
 HANG_TIMEOUT = int(os.environ.get("DEDE_E2E_HANG_TIMEOUT", "420"))
 PAUSE_FLAG = os.environ.get("DEDE_E2E_PAUSE_FLAG", "/tmp/dede-iptv-outage")
 SERIAL_LOG = os.environ.get("DEDE_E2E_SERIAL_LOG", "/dev/null")
@@ -403,6 +403,17 @@ def run(guest):
     check("admin-diagnostics", session is not None and admin_diagnostics(session))
     check("admin-restart-tv", session is not None and admin_maintenance(session, "restart-tv")
           and wait_restart(guest, "trt1"))
+    # IPv6 remote access: the guest gets 2001:db8:1::/64 from QEMU. The name
+    # is suggested for new WireGuard devices; DynDNS runs in its sandbox and
+    # reports the (here unresolvable) provider back to the console.
+    session = admin_session()
+    check("ipv6-address-shown", session is not None and admin_page_contains(session, "/remote/ipv6", "2001:db8:1:"))
+    check("ipv6-fritzbox-name", session is not None
+          and admin_form(session, "/remote/ipv6", {"router": "fritzbox", "name": "dede-tv.test.myfritz.net"})
+          and admin_page_contains(session, "/remote", 'value="dede-tv.test.myfritz.net:51820"'))
+    check("dyndns-runs", session is not None
+          and admin_form(session, "/remote/ipv6/dyndns", {"url": "https://update.invalid/?myipv6=<ipv6>"})
+          and admin_page_contains(session, "/remote/ipv6", "(URLError)", timeout=120))
     # Remote control: a USB keyboard plugged in now plays the remote. Its keys
     # are learned in the console; only they act, and the volume stays under
     # the maximum.
@@ -933,6 +944,28 @@ def admin_learn(session, guest, action, key):
         ok = ok and f"KEY_{key.upper()}" in page
     print(f"DEDE_E2E: admin: learn {action} = {key} {'PASS' if ok else 'FAIL'} ({status} {location})", flush=True)
     return ok
+
+
+def admin_form(session, path, fields):
+    """POST a console form and wait for the change to be applied."""
+    cookies, csrf = session
+    status, location, _, _ = admin_request("POST", path, {"csrf": csrf, **fields}, cookies)
+    ok = status == 303 and (location or "").startswith("/apply/") and admin_outcome(location, cookies)
+    print(f"DEDE_E2E: admin: {path} {'PASS' if ok else 'FAIL'} ({status} {location})", flush=True)
+    return ok
+
+
+def admin_page_contains(session, path, text, timeout=0):
+    cookies, _ = session
+    deadline = time.monotonic() + timeout
+    while True:
+        status, _, page, _ = admin_request("GET", path, cookies=cookies)
+        if status == 200 and text in page:
+            return True
+        if time.monotonic() >= deadline:
+            print(f"DEDE_E2E: admin: {path} without {text!r} ({status})", flush=True)
+            return False
+        time.sleep(10)
 
 
 def admin_volume(session, start, maximum):

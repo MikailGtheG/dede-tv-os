@@ -1,0 +1,30 @@
+[Unit]
+Description=Dede TV DynDNS update (name follows the device's IPv6 address)
+ConditionPathExists=/etc/dede-tv/dyndns.conf
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/libexec/dede-dyndns
+DynamicUser=yes
+# The update URL (with its token) stays root-only; systemd hands it over.
+LoadCredential=dyndns:/etc/dede-tv/dyndns.conf
+RuntimeDirectory=dede-dyndns
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+NoNewPrivileges=true
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictNamespaces=true
+LockPersonality=true
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=64M
+TimeoutStartSec=60

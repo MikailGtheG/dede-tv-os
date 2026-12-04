@@ -38,6 +38,11 @@ Request kinds:
   remote-clear      {action} or {"all": true}: forget assigned keys.
   volume            {start, max} in percent: Kodi's volume after every start and
                     its upper limit.
+  ipv6              {router, name}: router at the device's place (vodafone |
+                    fritzbox) and the name remote devices use for it (DynDNS or
+                    MyFRITZ!, "" for none) in /etc/dede-tv/ipv6.conf.
+  dyndns            {url}: https update URL with "<ipv6>" (root-only
+                    /etc/dede-tv/dyndns.conf); {"url": ""} switches it off.
 """
 import importlib.machinery
 import importlib.util
@@ -102,6 +107,10 @@ REMOTE_BIN = Path(os.environ.get("DEDE_REMOTE_BIN", "/usr/local/libexec/dede-rem
 REMOTE_CONTROL_CONFIG = Path(os.environ.get("DEDE_REMOTE_CONTROL_CONFIG", "/etc/dede-tv/remote-control.conf"))
 REMOTE_RUNTIME = Path(os.environ.get("DEDE_REMOTE_RUNTIME", "/run/dede-remote"))
 REMOTE_UNIT = "dede-remote.service"
+IPV6_CONFIG = Path(os.environ.get("DEDE_IPV6_CONFIG", "/etc/dede-tv/ipv6.conf"))
+DYNDNS_CONFIG = Path(os.environ.get("DEDE_DYNDNS_CONFIG", "/etc/dede-tv/dyndns.conf"))
+DYNDNS_BIN = Path(os.environ.get("DEDE_DYNDNS_BIN", "/usr/local/libexec/dede-dyndns"))
+ROUTERS = ("vodafone", "fritzbox")
 MAX_REQUEST = 64 * 1024
 KEEP_RESULTS = 50
 ID = re.compile(r"[0-9a-f]{32}")
@@ -742,6 +751,66 @@ def apply_remote(request):
     return {"key": learned["key"], "device_name": learned["device_name"]}
 
 
+def valid_hostname(name):
+    labels = name.split(".")
+    return 4 <= len(name) <= 253 and len(labels) >= 2 and all(
+        re.fullmatch(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?", label) for label in labels)
+
+
+def read_ipv6_config():
+    config = {"router": "vodafone", "name": "", "dyndns": False}
+    try:
+        lines = IPV6_CONFIG.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return config
+    for line in lines:
+        key, _, value = line.partition("=")
+        if key == "ROUTER" and value in ROUTERS:
+            config["router"] = value
+        elif key == "NAME" and valid_hostname(value):
+            config["name"] = value
+        elif key == "DYNDNS":
+            config["dyndns"] = value == "on"
+    return config
+
+
+def write_ipv6_config(config):
+    text = (f"# IPv6-Fernzugriff (Verwaltung).\nROUTER={config['router']}\n"
+            f"NAME={config['name']}\nDYNDNS={'on' if config['dyndns'] else 'off'}\n")
+
+    def check(temp):
+        if temp.read_text(encoding="utf-8") != text:
+            raise Refused("bad-request")
+    write_root_file(IPV6_CONFIG, text, check)
+
+
+def apply_ipv6(request):
+    config = read_ipv6_config()
+    if request["kind"] == "ipv6":
+        router, name = request.get("router"), request.get("name")
+        if set(request) != {"id", "kind", "router", "name"} or router not in ROUTERS \
+                or not isinstance(name, str) or (name and not valid_hostname(name.lower())):
+            raise Refused("bad-request")
+        config.update(router=router, name=name.lower())
+        write_ipv6_config(config)
+        return None
+    url = request.get("url")
+    dyndns = load_module("dede_dyndns", DYNDNS_BIN)
+    if set(request) != {"id", "kind", "url"} or not isinstance(url, str) \
+            or (url and not dyndns.valid_url(url)):
+        raise Refused("bad-request")
+    if url:
+        write_root_file(DYNDNS_CONFIG, f"URL={url}\n", lambda temp: None, private=True)
+    else:
+        DYNDNS_CONFIG.unlink(missing_ok=True)
+    config["dyndns"] = bool(url)
+    write_ipv6_config(config)
+    if url:
+        subprocess.run([SYSTEMCTL, "start", "--no-block", "dede-dyndns.service"], check=False, timeout=30)
+    log(f"dyndns {'on' if url else 'off'}")
+    return None
+
+
 def apply(request, sync):
     """Apply one request; returns a new device's configuration, if any."""
     if request.get("kind") == "wireguard-add":
@@ -772,6 +841,8 @@ def apply(request, sync):
         return None
     if request.get("kind") in ("remote-learn", "remote-clear", "volume"):
         return apply_remote(request)
+    if request.get("kind") in ("ipv6", "dyndns"):
+        return apply_ipv6(request)
     if request.get("kind") == "iptv":
         return apply_iptv(request)
     if request.get("kind") == "language":
