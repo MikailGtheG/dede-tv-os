@@ -982,7 +982,8 @@ def admin_page_contains(session, path, text, timeout=0):
         if status == 200 and text in page:
             return True
         if time.monotonic() >= deadline:
-            print(f"DEDE_E2E: admin: {path} without {text!r} ({status})", flush=True)
+            shown = " ".join(re.sub(r"<[^>]+>", " ", page).split())[-400:]
+            print(f"DEDE_E2E: admin: {path} without {text!r} ({status}): {shown}", flush=True)
             return False
         time.sleep(10)
 
