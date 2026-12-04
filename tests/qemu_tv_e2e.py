@@ -45,7 +45,7 @@ import check_qemu_channel as channel_check  # noqa: E402
 from check_qemu_tv_visual import classify as stock_kodi_check, read_ppm  # noqa: E402
 
 FIRST_PICTURE_TIMEOUT = int(os.environ.get("DEDE_E2E_FIRST_PICTURE_TIMEOUT", "240"))
-TOTAL_STEPS = 53
+TOTAL_STEPS = 54
 HANG_TIMEOUT = int(os.environ.get("DEDE_E2E_HANG_TIMEOUT", "420"))
 PAUSE_FLAG = os.environ.get("DEDE_E2E_PAUSE_FLAG", "/tmp/dede-iptv-outage")
 SERIAL_LOG = os.environ.get("DEDE_E2E_SERIAL_LOG", "/dev/null")
@@ -422,10 +422,8 @@ def run(guest):
     # keyboard, the monitor's sendkey keeps using the PS/2 keyboard.
     guest.hmp("device_add usb-kbd,id=remote,bus=xhci.0,display=video0")
     time.sleep(8)
-    # Not learned yet: its power key reaches the system, which must ignore it.
-    guest.remote_key("power")
-    time.sleep(10)
-    check("usb-power-key-ignored", wait_for(guest, "usb-power", "trt1", timeout=30))
+    check("usb-not-a-power-switch", serial_contains("DEDE_CI_USB_INPUT:", timeout=30)
+          and not usb_power_switch())
     session = admin_session()
     check("remote-learn-volume-up", session is not None and admin_learn(session, guest, "volume-up", "f1"))
     check("remote-learn-channel-up", session is not None and admin_learn(session, guest, "channel-up", "f2"))
@@ -449,6 +447,8 @@ def run(guest):
     check("web-remote-channel-up", session is not None and web_key(session, "channel-up")
           and wait_for(guest, "web-ch-up", "kanald", timeout=SWITCH_TIMEOUT))
     check("web-live-picture", session is not None and live_picture(session))
+    # Last, as it could switch the guest off: the power key of a USB keyboard.
+    check("usb-power-key-ignored", usb_power_ignored(guest))
     return steps
 
 
@@ -981,6 +981,32 @@ def admin_page_contains(session, path, text, timeout=0):
             print(f"DEDE_E2E: admin: {path} without {text!r} ({status}): {shown}", flush=True)
             return False
         time.sleep(10)
+
+
+def usb_power_switch():
+    """True if a USB key device still carries logind's power-switch tag."""
+    try:
+        text = Path(SERIAL_LOG).read_bytes().decode("utf-8", "replace")
+    except OSError:
+        return True
+    lines = re.findall(r"DEDE_CI_USB_INPUT: (\S+) tags=(\S*)", text)
+    print(f"DEDE_E2E: usb input devices {lines}", flush=True)
+    return any("power-switch" in tags for _, tags in lines)
+
+
+def usb_power_ignored(guest):
+    """A second USB keyboard (not the learned, grabbed remote): its power
+    key must not switch the TV off."""
+    try:
+        guest.hmp("device_del remote")
+        guest.hmp("device_add usb-kbd,id=power,bus=xhci.0,display=video0")
+        time.sleep(8)
+        guest.remote_key("power")
+        time.sleep(15)
+        return wait_for(guest, "usb-power", "kanald", timeout=30)
+    except OSError as error:
+        print(f"DEDE_E2E: power key: guest gone ({type(error).__name__})", flush=True)
+        return False
 
 
 def web_key(session, action):

@@ -473,6 +473,22 @@ jobs:
               | redact | sed -u 's/^/DEDE_CI_DYNDNS: /' > /dev/ttyS0
           ) &
           (
+            # USB keyboards and remotes, with the udev tags logind goes by.
+            seen=''
+            while true; do
+              for node in /dev/input/event*; do
+                case " $seen " in *" $node "*) continue ;; esac
+                props=$(udevadm info -q property -n "$node" 2>/dev/null) || continue
+                printf '%s\n' "$props" | grep -qx 'ID_BUS=usb' || continue
+                printf '%s\n' "$props" | grep -qx 'ID_INPUT_KEY=1' || continue
+                seen="$seen $node"
+                tags=$(printf '%s\n' "$props" | sed -n 's/^CURRENT_TAGS=//p')
+                echo "DEDE_CI_USB_INPUT: $node tags=${tags:-none}" > /dev/ttyS0
+              done
+              sleep 3
+            done
+          ) &
+          (
             seen=''
             while true; do
               for crash in /home/dede/kodi_crashlog-*.log; do

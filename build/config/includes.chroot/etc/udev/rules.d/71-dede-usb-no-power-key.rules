@@ -2,5 +2,5 @@
 # logind only watches devices tagged power-switch (70-power-switch.rules).
 # The computer's own power button is not on USB and keeps working.
 ACTION=="remove", GOTO="dede_usb_power_end"
-SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_BUS}=="usb", TAG-="power-switch"
+SUBSYSTEM=="input", KERNEL=="event*", SUBSYSTEMS=="usb", TAG-="power-switch"
 LABEL="dede_usb_power_end"

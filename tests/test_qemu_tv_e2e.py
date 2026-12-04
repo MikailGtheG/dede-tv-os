@@ -336,6 +336,8 @@ class FakeTv:
             self.serial_line(f"DEDE_CI_VOLUME: {self.volume}")
         elif action == "channel-up":
             self.key("pgup")
+        elif qcode == "power" and self.broken == "usb-power-off":
+            self.home, self.index = True, 0  # stand-in for the switched-off TV
         elif action is None and self.broken == "remote-not-taken-over":
             self.key(qcode)
 
@@ -398,6 +400,9 @@ def serve(sock_path, tv, stop, ready):
                 tv.key(arg)
             elif command == "screendump":
                 Path(arg).write_bytes(tv.frame())
+            elif command == "device_add" and "usb-kbd" in arg:
+                tags = ":seat:power-switch:" if tv.broken == "usb-power-off" else ":seat:uaccess:"
+                tv.serial_line(f"DEDE_CI_USB_INPUT: /dev/input/event9 tags={tags}")
             conn.sendall(b"(qemu) ")
     server.close()
 
@@ -492,6 +497,11 @@ class E2ESelfTest(unittest.TestCase):
         steps = self.run_against(FakeTv())
         self.assertEqual(len(steps), e2e.TOTAL_STEPS)
         self.assertTrue(all(ok for _, ok in steps), steps)
+
+    def test_usb_power_key_switching_off_is_caught(self):
+        steps = dict(self.run_against(FakeTv(broken="usb-power-off")))
+        self.assertFalse(steps["usb-not-a-power-switch"])
+        self.assertFalse(steps["usb-power-key-ignored"])
 
     def test_missing_live_picture_is_caught(self):
         steps = dict(self.run_against(FakeTv(broken="no-live-picture")))
