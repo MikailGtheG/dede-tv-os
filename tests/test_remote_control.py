@@ -101,6 +101,29 @@ class RemoteTests(unittest.TestCase):
         remote.act("ok")
         self.assertIsNotNone(remote.kodi, "an error reply must not drop the connection")
 
+    def test_console_presses_act_within_limits(self):
+        import socket
+        remote = self.remote.Remote({"device": None, "keys": {}, "start": 40, "max": 60})
+        remote.kodi = FakeKodi(volume=58)
+        path = self.tmp / "press.sock"
+        remote.open_press(path)
+        self.addCleanup(remote.press.close)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o660)
+        sender = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self.addCleanup(sender.close)
+        for message in (b"volume-up", b"channel-up\n", b"rm -rf /", b"digit-6"):
+            sender.sendto(message, str(path))
+            remote.pressed()
+        self.assertEqual(remote.kodi.volume, 60)
+        self.assertEqual([p for m, p in remote.kodi.calls if m == "Input.ExecuteAction"],
+                         [{"action": "channelup"}, {"action": "number6"}])
+        remote.kodi.calls.clear()
+        remote.presses.clear()
+        for _ in range(30):
+            sender.sendto(b"ok", str(path))
+            remote.pressed()
+        self.assertEqual(len(remote.kodi.calls), self.remote.PRESSES_PER_S)
+
     def test_start_volume_is_written_before_kodi_starts(self):
         start = load("dede_start_volume", LIBEXEC / "dede-start-volume")
         settings = self.tmp / "guisettings.xml"

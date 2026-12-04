@@ -45,7 +45,7 @@ import check_qemu_channel as channel_check  # noqa: E402
 from check_qemu_tv_visual import classify as stock_kodi_check, read_ppm  # noqa: E402
 
 FIRST_PICTURE_TIMEOUT = int(os.environ.get("DEDE_E2E_FIRST_PICTURE_TIMEOUT", "240"))
-TOTAL_STEPS = 50
+TOTAL_STEPS = 52
 HANG_TIMEOUT = int(os.environ.get("DEDE_E2E_HANG_TIMEOUT", "420"))
 PAUSE_FLAG = os.environ.get("DEDE_E2E_PAUSE_FLAG", "/tmp/dede-iptv-outage")
 SERIAL_LOG = os.environ.get("DEDE_E2E_SERIAL_LOG", "/dev/null")
@@ -440,6 +440,11 @@ def run(guest):
     guest.remote_key("pgdn")
     time.sleep(8)
     check("remote-unassigned-key-ignored", wait_for(guest, "remote-unassigned", "atv", timeout=10))
+    # Remote in the browser: a press from the console and the live picture.
+    session = admin_session()
+    check("web-remote-channel-up", session is not None and web_key(session, "channel-up")
+          and wait_for(guest, "web-ch-up", "kanald", timeout=SWITCH_TIMEOUT))
+    check("web-live-picture", session is not None and live_picture(session))
     return steps
 
 
@@ -971,6 +976,49 @@ def admin_page_contains(session, path, text, timeout=0):
             print(f"DEDE_E2E: admin: {path} without {text!r} ({status})", flush=True)
             return False
         time.sleep(10)
+
+
+def web_key(session, action):
+    cookies, csrf = session
+    status, _, _, _ = admin_request("POST", "/tv/key", {"csrf": csrf, "action": action, "js": "1"}, cookies)
+    print(f"DEDE_E2E: admin: web key {action} {status}", flush=True)
+    return status == 204
+
+
+def jpeg_size(data):
+    """(width, height) from a JPEG's frame header, or None."""
+    if not (data.startswith(b"\xff\xd8") and data.endswith(b"\xff\xd9")):
+        return None
+    for marker in (b"\xff\xc0", b"\xff\xc2"):
+        at = data.find(marker)
+        if at > 0 and len(data) >= at + 9:
+            return int.from_bytes(data[at + 7:at + 9], "big"), int.from_bytes(data[at + 5:at + 7], "big")
+    return None
+
+
+def live_picture(session):
+    """Two frames of the TV picture: 640 px wide JPEGs that differ (the test
+    signal's clock runs)."""
+    cookies, _ = session
+    url = urllib.parse.urlsplit(ADMIN_URL)
+    frames = []
+    for _ in range(2):
+        connection = http.client.HTTPConnection(url.hostname, url.port, timeout=30)
+        try:
+            connection.request("GET", "/tv/frame.jpg",
+                               headers={"Cookie": "; ".join(f"{k}={v}" for k, v in cookies.items())})
+            reply = connection.getresponse()
+            frames.append((reply.status, reply.getheader("Content-Type"), reply.read()))
+        except OSError as error:
+            frames.append((0, None, str(error).encode()))
+        finally:
+            connection.close()
+        time.sleep(1)
+    sizes = [jpeg_size(data) for _, _, data in frames]
+    print(f"DEDE_E2E: admin: live picture {[(s, t, len(d)) for s, t, d in frames]} sizes {sizes}", flush=True)
+    return (all(s == 200 and t == "image/jpeg" for s, t, _ in frames)
+            and all(size and size[0] == 640 and 300 <= size[1] <= 480 for size in sizes)
+            and frames[0][2] != frames[1][2])
 
 
 def admin_volume(session, start, maximum):

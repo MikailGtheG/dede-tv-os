@@ -5,6 +5,7 @@ Only the learned remote (by USB vendor:product) is taken over (EVIOCGRAB):
 its assigned keys become Kodi actions; its mouse, gyro and unassigned keys
 do nothing. Other input devices are left alone. A learn request (written by
 dede-admin-apply) takes the next key press of any key device and reports it.
+The console's remote in the browser sends action names to press.sock.
 
 Volume is Kodi's own and never goes above the maximum (the start value is
 written before Kodi starts, dede-start-volume). Configuration:
@@ -14,6 +15,7 @@ import json
 import os
 import re
 import select
+import socket
 import sys
 import time
 from pathlib import Path
@@ -43,6 +45,7 @@ REPEATING = {"up", "down", "left", "right", "volume-up", "volume-down"}
 VOLUME_STEP = 5
 DEFAULT_START, DEFAULT_MAX = 40, 80
 LEARN_TIMEOUT_S = 20
+PRESSES_PER_S = 15
 RECONNECT_S = 10
 EV_KEY = 1
 KEY_RANGE = range(1, 0x2ff)
@@ -106,6 +109,8 @@ class Remote:
         self.kodi = None
         self.last_scan = 0.0
         self.retry_at = 0.0
+        self.press = None
+        self.presses = []
 
     # --- input devices -------------------------------------------------
     def scan(self):
@@ -248,6 +253,26 @@ class Remote:
             if action and (event.value == 1 or action in REPEATING):
                 self.act(action)
 
+    def open_press(self, path):
+        """Datagram socket for the console (group dede may send)."""
+        path.unlink(missing_ok=True)
+        self.press = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self.press.bind(str(path))
+        os.chmod(path, 0o660)
+        self.press.setblocking(False)
+
+    def pressed(self):
+        """One action name per datagram; anything else and floods are ignored."""
+        try:
+            data = self.press.recv(64)
+        except OSError:
+            return
+        now = time.monotonic()
+        self.presses = [t for t in self.presses if now - t < 1] + [now]
+        action = data.decode("ascii", "replace").strip()
+        if action in ACTIONS and len(self.presses) <= PRESSES_PER_S:
+            self.act(action)
+
     def watch_volume(self):
         try:
             notes = self.kodi.notifications(0)
@@ -261,6 +286,7 @@ class Remote:
                     self.set_volume(self.config["max"])
 
     def run(self):
+        self.open_press(RUNTIME / "press.sock")
         self.scan()
         while True:
             if self.kodi is None:
@@ -276,11 +302,13 @@ class Remote:
                     self.learn(request)
             if time.monotonic() - self.last_scan > 3:
                 self.scan()
-            sources = list(self.grabbed.values()) + ([self.kodi] if self.kodi else [])
+            sources = list(self.grabbed.values()) + [self.press] + ([self.kodi] if self.kodi else [])
             readable, _, _ = select.select(sources, [], [], 0.5 if self.kodi else 2)
             for source in readable:
                 if source is self.kodi:
                     self.watch_volume()
+                elif source is self.press:
+                    self.pressed()
                 else:
                     self.handle(source)
 
