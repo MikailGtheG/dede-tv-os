@@ -937,11 +937,16 @@ def admin_learn(session, guest, action, key):
     status, location, _, _ = admin_request("POST", "/controls/learn", {"csrf": csrf, "action": action}, cookies)
     ok = status == 303 and (location or "").startswith("/apply/")
     if ok:
-        time.sleep(5)
-        guest.remote_key(key)
-        ok = admin_outcome(location, cookies)
+        # The helper may start waiting for the key only after a while: press
+        # until it answers.
+        for _ in range(8):
+            time.sleep(3)
+            guest.remote_key(key)
+            ok = admin_outcome(location, cookies, timeout=3, quiet=True)
+            if ok is not None:
+                break
         _, _, page, _ = admin_request("GET", location, cookies=cookies)
-        ok = ok and f"KEY_{key.upper()}" in page
+        ok = bool(ok) and f"KEY_{key.upper()}" in page
     print(f"DEDE_E2E: admin: learn {action} = {key} {'PASS' if ok else 'FAIL'} ({status} {location})", flush=True)
     return ok
 
@@ -985,10 +990,11 @@ def volumes_seen():
     return [int(v) for v in re.findall(r"DEDE_CI_VOLUME: (\d+)", text)]
 
 
-def admin_outcome(location, cookies, timeout=60):
-    """Poll the apply page until the root helper answered."""
+def admin_outcome(location, cookies, timeout=60, quiet=False):
+    """Poll the apply page until the root helper answered; with quiet, None
+    while it has not answered yet."""
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
+    while True:
         _, _, page, _ = admin_request("GET", location, cookies=cookies)
         # Language-independent: the console marks the outcome by role.
         if 'role="status"' in page:
@@ -996,7 +1002,11 @@ def admin_outcome(location, cookies, timeout=60):
         if 'role="alert"' in page:
             print(f"DEDE_E2E: admin: apply failed: {re.sub(r'<[^>]+>', ' ', page)[-200:]}", flush=True)
             return False
+        if time.monotonic() >= deadline:
+            break
         time.sleep(2)
+    if quiet:
+        return None
     print("DEDE_E2E: admin: apply timed out", flush=True)
     return False
 

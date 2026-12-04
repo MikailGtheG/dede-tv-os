@@ -465,6 +465,10 @@ jobs:
               | redact | sed -u 's/^/DEDE_CI_KODI: unit| /' > /dev/ttyS0
           ) &
           (
+            journalctl -f -n0 -u dede-remote -o cat --no-pager \
+              | sed -u 's/^/DEDE_CI_REMOTE: /' > /dev/ttyS0
+          ) &
+          (
             seen=''
             while true; do
               for crash in /home/dede/kodi_crashlog-*.log; do
