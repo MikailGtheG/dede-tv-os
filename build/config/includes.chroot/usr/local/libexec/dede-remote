@@ -6,9 +6,9 @@ its assigned keys become Kodi actions; its mouse, gyro and unassigned keys
 do nothing. Other input devices are left alone. A learn request (written by
 dede-admin-apply) takes the next key press of any key device and reports it.
 
-Volume is Kodi's own: the start value after every Kodi start, never above
-the maximum. Configuration: /etc/dede-tv/remote-control.conf (written by
-dede-admin-apply).
+Volume is Kodi's own and never goes above the maximum (the start value is
+written before Kodi starts, dede-start-volume). Configuration:
+/etc/dede-tv/remote-control.conf (written by dede-admin-apply).
 """
 import json
 import os
@@ -23,7 +23,6 @@ sys.path.insert(0, os.environ.get("DEDE_TV_LIB", "/usr/local/lib/dede-tv"))
 CONFIG = Path(os.environ.get("DEDE_REMOTE_CONTROL_CONFIG", "/etc/dede-tv/remote-control.conf"))
 RUNTIME = Path(os.environ.get("DEDE_REMOTE_RUNTIME", "/run/dede-remote"))
 INPUT_DIR = Path(os.environ.get("DEDE_REMOTE_INPUT", "/dev/input"))
-PROC = Path(os.environ.get("DEDE_REMOTE_PROC", "/proc"))
 
 # Action -> (JSON-RPC method, params); "volume" actions are handled here.
 ACTIONS = {
@@ -44,6 +43,7 @@ REPEATING = {"up", "down", "left", "right", "volume-up", "volume-down"}
 VOLUME_STEP = 5
 DEFAULT_START, DEFAULT_MAX = 40, 80
 LEARN_TIMEOUT_S = 20
+RECONNECT_S = 10
 EV_KEY = 1
 KEY_RANGE = range(1, 0x2ff)
 MOUSE_BUTTONS = range(0x110, 0x118)  # BTN_LEFT .. BTN_TASK
@@ -79,22 +79,6 @@ def volume_step(current, action, maximum):
     return max(0, current - VOLUME_STEP)
 
 
-def kodi_started_at(proc=PROC):
-    """Start time (clock ticks since boot) of the running kodi.bin, or None."""
-    for entry in proc.iterdir() if proc.is_dir() else ():
-        if not entry.name.isdigit():
-            continue
-        try:
-            if (entry / "comm").read_text().strip() != "kodi.bin":
-                continue
-            stat = (entry / "stat").read_text()
-        except OSError:
-            continue
-        # The command name may contain spaces; fields after ")" are fixed.
-        return int(stat.rsplit(")", 1)[1].split()[19])
-    return None
-
-
 def device_id(device):
     return f"{device.info.vendor:04x}:{device.info.product:04x}"
 
@@ -120,8 +104,8 @@ class Remote:
         self.config = config
         self.grabbed = {}
         self.kodi = None
-        self.volume_done_for = None
         self.last_scan = 0.0
+        self.retry_at = 0.0
 
     # --- input devices -------------------------------------------------
     def scan(self):
@@ -199,38 +183,38 @@ class Remote:
 
     # --- Kodi ------------------------------------------------------------
     def connect(self):
+        """One long-lived connection: Kodi 21 crashed when helpers opened and
+        closed connections every few seconds, so retry slowly."""
         from dede_kodi_rpc import Connection
+        if time.monotonic() < self.retry_at:
+            return
         try:
             self.kodi = Connection(timeout=3)
-            self.kodi.call("JSONRPC.SetConfiguration",
-                           {"notifications": {"application": True}}, timeout=3)
-            self.kodi.call("Settings.SetSettingValue",
-                           {"setting": "input.enablemouse", "value": False}, timeout=3)
-        except (OSError, RuntimeError):
-            self.disconnect()
+        except OSError:
+            self.kodi = None
+            self.retry_at = time.monotonic() + RECONNECT_S
             return
-        started = kodi_started_at()
+        self.call("Settings.SetSettingValue", {"setting": "input.enablemouse", "value": False})
         current = self.volume()
-        if current is None:
-            return
-        if started is not None and started != self.volume_done_for:
-            self.volume_done_for = started
-            (RUNTIME / "kodi-start").write_text(str(started))
-            self.set_volume(self.config["start"])
-        elif current > self.config["max"]:
+        if current is not None and current > self.config["max"]:
             self.set_volume(self.config["max"])
 
     def disconnect(self):
         if self.kodi is not None:
             self.kodi.close()
         self.kodi = None
+        self.retry_at = time.monotonic() + RECONNECT_S
 
     def call(self, method, params=None):
+        """None on an error reply or timeout; the connection is kept."""
+        from dede_kodi_rpc import RpcError
         if self.kodi is None:
             return None
         try:
-            return self.kodi.call(method, params, timeout=3)
-        except (OSError, RuntimeError):
+            return self.kodi.call(method, params, timeout=5)
+        except RpcError:
+            return None
+        except OSError:
             self.disconnect()
             return None
 
@@ -266,7 +250,7 @@ class Remote:
     def watch_volume(self):
         try:
             notes = self.kodi.notifications(0)
-        except (OSError, RuntimeError):
+        except OSError:
             self.disconnect()
             return
         for note in notes:
@@ -276,10 +260,6 @@ class Remote:
                     self.set_volume(self.config["max"])
 
     def run(self):
-        try:
-            self.volume_done_for = int((RUNTIME / "kodi-start").read_text())
-        except (OSError, ValueError):
-            pass
         self.scan()
         while True:
             if self.kodi is None:

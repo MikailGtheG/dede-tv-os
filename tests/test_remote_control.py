@@ -8,10 +8,12 @@ import tempfile
 import threading
 import time
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 LIBEXEC = ROOT / "build/config/includes.chroot/usr/local/libexec"
+os.environ.setdefault("DEDE_TV_LIB", str(ROOT / "build/config/includes.chroot/usr/local/lib/dede-tv"))
 
 
 def load(name, path):
@@ -88,12 +90,33 @@ class RemoteTests(unittest.TestCase):
         self.assertEqual(methods, ["Application.SetVolume", "Application.SetVolume",
                                    "Input.Up", "Input.Up", "Input.Select"])
 
-    def test_finds_when_kodi_started(self):
-        proc = self.tmp / "proc"
-        (proc / "812").mkdir(parents=True)
-        (proc / "812" / "comm").write_text("kodi.bin\n")
-        (proc / "812" / "stat").write_text("812 (kodi.bin) S " + " ".join(["0"] * 18) + " 4711 0\n")
-        self.assertEqual(self.remote.kodi_started_at(proc), 4711)
+    def test_error_replies_keep_the_connection(self):
+        import dede_kodi_rpc as rpc  # the module dede-remote imports (DEDE_TV_LIB)
+        remote = self.remote.Remote({"device": None, "keys": {}, "start": 40, "max": 80})
+
+        class Failing(FakeKodi):
+            def call(self, method, params=None, timeout=5.0):
+                raise rpc.RpcError(f"{method}: error -32602")
+        remote.kodi = Failing()
+        remote.act("ok")
+        self.assertIsNotNone(remote.kodi, "an error reply must not drop the connection")
+
+    def test_start_volume_is_written_before_kodi_starts(self):
+        start = load("dede_start_volume", LIBEXEC / "dede-start-volume")
+        settings = self.tmp / "guisettings.xml"
+        settings.write_text('<settings version="2"><setting id="a">1</setting>'
+                            '<audio><mute>true</mute><fvolumelevel>1.000000</fvolumelevel></audio></settings>')
+        self.assertEqual(start.configured(self.tmp / "missing"), 40)
+        conf = self.tmp / "remote-control.conf"
+        conf.write_text("VOLUME_START=90\nVOLUME_MAX=55\n")
+        self.assertEqual(start.configured(conf), 55)
+        self.assertTrue(start.apply(55, settings))
+        audio = ET.parse(settings).getroot().find("audio")
+        self.assertEqual((audio.findtext("mute"), audio.findtext("fvolumelevel")), ("false", "0.55"))
+        self.assertFalse(start.apply(55, settings))
+        link = self.tmp / "link.xml"
+        link.symlink_to(settings)
+        self.assertFalse(start.apply(10, link))
 
 
 class ApplyRemoteTests(unittest.TestCase):
