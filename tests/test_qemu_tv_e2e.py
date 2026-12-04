@@ -57,6 +57,20 @@ class FakeAdmin(BaseHTTPRequestHandler):
                 return self.reply(200, f'{title} <input type="hidden" name="csrf" value="{"c" * 64}">')
             if self.path == "/iptv":
                 return self.reply(200, state.get("iptv", ""))
+            if self.path == "/system/backup":
+                import io
+                import tarfile
+                manifest = json.dumps({"channels": [{"name": n, "number": 7} for n in state["channels"]]}).encode()
+                data = io.BytesIO()
+                with tarfile.open(fileobj=data, mode="w", format=tarfile.PAX_FORMAT) as tar:
+                    info = tarfile.TarInfo("dede-backup.json")
+                    info.size = len(manifest)
+                    tar.addfile(info, io.BytesIO(manifest))
+                self.send_response(200)
+                self.end_headers()
+                return self.wfile.write(data.getvalue())
+            if self.path == "/system/restore/" + "e" * 64:
+                return self.reply(200, "".join(f"07 {n}" for n in state["channels"]))
             if self.path == "/tv/frame.jpg" and state["broken"] != "no-live-picture":
                 state["frames"] = state.get("frames", 0) + 1
                 jpeg = (b"\xff\xd8\xff\xc0\x00\x11\x08" + (400).to_bytes(2, "big") + (640).to_bytes(2, "big")
@@ -122,6 +136,13 @@ class FakeAdmin(BaseHTTPRequestHandler):
 
 
 def _signed_in_post(self, state, body):
+    if self.path == "/system/restore":
+        ok = f'name="csrf"\r\n\r\n{"c" * 64}'.encode() in body and b"dede-backup.json" in body
+        return self.reply(303, location="/system/restore/" + "e" * 64 if ok else "/system?n=restore-bad")
+    if self.path == "/system/restore/" + "e" * 64:
+        if state["broken"] != "restore-ignored":
+            state["on_apply"]()
+        return self.reply(303, location="/apply/" + "f" * 32 + "?back=/system")
     if self.path == "/channels/7/upload":
         ok = f'name="csrf"\r\n\r\n{"c" * 64}'.encode() in body and 'filename="Ders Üçgen.mkv"'.encode() in body
         if not ok or state["broken"] == "admin-upload-fails":
@@ -492,6 +513,11 @@ class E2ESelfTest(unittest.TestCase):
         steps = self.run_against(FakeTv())
         self.assertEqual(len(steps), e2e.TOTAL_STEPS)
         self.assertTrue(all(ok for _, ok in steps), steps)
+
+    def test_ignored_restore_is_caught(self):
+        steps = dict(self.run_against(FakeTv(broken="restore-ignored")))
+        self.assertTrue(steps["backup-download"])
+        self.assertFalse(steps["backup-restore"])
 
     def test_missing_live_picture_is_caught(self):
         steps = dict(self.run_against(FakeTv(broken="no-live-picture")))

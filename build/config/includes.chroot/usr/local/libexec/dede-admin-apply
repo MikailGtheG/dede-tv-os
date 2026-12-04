@@ -287,9 +287,8 @@ def public_host(url):
                 or address.is_multicast)
 
 
-def apply_iptv(request):
-    if set(request) != {"id", "kind", "m3u_url", "epg_url"}:
-        raise Refused("bad-request")
+def iptv_values(request):
+    """Checked M3U_URL / EPG_URL of an iptv request (or a backup's part)."""
     provision = load_module("dede_iptv_provision", PROVISION)
     values = {}
     for key, field in (("M3U_URL", "m3u_url"), ("EPG_URL", "epg_url")):
@@ -305,6 +304,12 @@ def apply_iptv(request):
         if not public_host(value):
             raise Refused("local-address")
         values[key] = value
+    return values
+
+
+def write_iptv(values):
+    """True when the IPTV source changed."""
+    provision = load_module("dede_iptv_provision", PROVISION)
     text = "".join(f"{key}={value}\n" for key, value in values.items())
     try:
         changed = provision.read_config(IPTV_CONFIG, require_root_owner=False) != values
@@ -318,7 +323,13 @@ def apply_iptv(request):
         except provision.ConfigError as error:
             raise Refused("invalid-address") from error
     write_root_file(IPTV_CONFIG, text, check)
-    if changed:
+    return changed
+
+
+def apply_iptv(request):
+    if set(request) != {"id", "kind", "m3u_url", "epg_url"}:
+        raise Refused("bad-request")
+    if write_iptv(iptv_values(request)):
         log("IPTV source changed, restarting the TV")
         subprocess.run(RESTART.split(), check=False, timeout=30)
 
@@ -811,6 +822,64 @@ def apply_ipv6(request):
     return None
 
 
+def restore_remote(raw, remote):
+    """remote-control.conf content from a backup's {device, keys, start, max}."""
+    if not isinstance(raw, dict) or set(raw) != {"device", "keys", "start", "max"} \
+            or not isinstance(raw["keys"], dict):
+        raise Refused("bad-request")
+    device, start, maximum = raw["device"], raw["start"], raw["max"]
+    if device is not None and not (isinstance(device, str)
+                                   and re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{4}", device)):
+        raise Refused("bad-request")
+    if not all(type(v) is int for v in (start, maximum)) or not 10 <= maximum <= 100 \
+            or not 0 <= start <= maximum:
+        raise Refused("bad-request")
+    keys = {}
+    for action, code in raw["keys"].items():
+        if action not in remote.ACTIONS or type(code) is not int or code not in remote.KEY_RANGE \
+                or code in keys:
+            raise Refused("bad-request")
+        keys[code] = action
+    return {"device": device, "keys": keys, "start": start, "max": maximum}
+
+
+def apply_restore(request, sync):
+    """A backup's settings: everything is checked before anything is written,
+    then the TV restarts once."""
+    if set(request) != {"id", "kind", "language", "channels", "iptv", "remote", "ipv6"}:
+        raise Refused("bad-request")
+    language = request["language"]
+    if language is not None and language not in LANGUAGES:
+        raise Refused("bad-request")
+    channels = validate_channels(request["channels"], sync)
+    iptv = request["iptv"]
+    if iptv is not None:
+        if not isinstance(iptv, dict) or set(iptv) != {"m3u_url", "epg_url"}:
+            raise Refused("bad-request")
+        iptv = iptv_values(iptv)
+    remote_module = load_module("dede_remote", REMOTE_BIN)
+    remote = None if request["remote"] is None else restore_remote(request["remote"], remote_module)
+    ipv6 = request["ipv6"]
+    if ipv6 is not None:
+        if not isinstance(ipv6, dict) or set(ipv6) != {"router", "name"} \
+                or ipv6["router"] not in ROUTERS or not isinstance(ipv6["name"], str) \
+                or (ipv6["name"] and not valid_hostname(ipv6["name"])):
+            raise Refused("bad-request")
+    if language is not None:
+        write_root_file(UI_CONFIG, f"# Sprache von Fernseher und Verwaltung (de, tr, en).\nLANGUAGE={language}\n")
+    write_config(render(channels), sorted(channels, key=lambda c: c["number"]), sync)
+    if iptv is not None:
+        write_iptv(iptv)
+    if remote is not None:
+        write_remote_control(remote_module, remote)
+    if ipv6 is not None:
+        config = read_ipv6_config()
+        config.update(router=ipv6["router"], name=ipv6["name"])
+        write_ipv6_config(config)
+    log(f"backup restored ({len(channels)} own channels), restarting the TV")
+    subprocess.run(RESTART.split(), check=False, timeout=30)
+
+
 def apply(request, sync):
     """Apply one request; returns a new device's configuration, if any."""
     if request.get("kind") == "wireguard-add":
@@ -847,6 +916,8 @@ def apply(request, sync):
         return apply_iptv(request)
     if request.get("kind") == "language":
         return apply_language(request)
+    if request.get("kind") == "restore":
+        return apply_restore(request, sync)
     if request.get("kind") != "virtual-channels":
         raise Refused("unknown-kind")
     refresh = request.get("refresh", False)
