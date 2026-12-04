@@ -45,7 +45,7 @@ import check_qemu_channel as channel_check  # noqa: E402
 from check_qemu_tv_visual import classify as stock_kodi_check, read_ppm  # noqa: E402
 
 FIRST_PICTURE_TIMEOUT = int(os.environ.get("DEDE_E2E_FIRST_PICTURE_TIMEOUT", "240"))
-TOTAL_STEPS = 52
+TOTAL_STEPS = 53
 HANG_TIMEOUT = int(os.environ.get("DEDE_E2E_HANG_TIMEOUT", "420"))
 PAUSE_FLAG = os.environ.get("DEDE_E2E_PAUSE_FLAG", "/tmp/dede-iptv-outage")
 SERIAL_LOG = os.environ.get("DEDE_E2E_SERIAL_LOG", "/dev/null")
@@ -422,6 +422,10 @@ def run(guest):
     # keyboard, the monitor's sendkey keeps using the PS/2 keyboard.
     guest.hmp("device_add usb-kbd,id=remote,bus=xhci.0,display=video0")
     time.sleep(8)
+    # Not learned yet: its power key reaches the system, which must ignore it.
+    guest.remote_key("power")
+    time.sleep(10)
+    check("usb-power-key-ignored", wait_for(guest, "usb-power", "trt1", timeout=30))
     session = admin_session()
     check("remote-learn-volume-up", session is not None and admin_learn(session, guest, "volume-up", "f1"))
     check("remote-learn-channel-up", session is not None and admin_learn(session, guest, "channel-up", "f2"))
