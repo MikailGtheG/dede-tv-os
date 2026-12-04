@@ -239,6 +239,7 @@ jobs:
           python3 -m unittest discover -s tests -p "test_data_setup.py" -v
           python3 -m unittest discover -s tests -p "test_update.py" -v
           python3 -m unittest discover -s tests -p "test_install.py" -v
+          python3 -m unittest discover -s tests -p "test_remote_control.py" -v
           sh -n build/config/hooks/live/0560-dede-update.hook.chroot
           sh -n build/config/hooks/live/0550-dede-data.hook.chroot
           sh -n build/config/hooks/live/0600-dede-boot.hook.binary

@@ -45,7 +45,7 @@ import check_qemu_channel as channel_check  # noqa: E402
 from check_qemu_tv_visual import classify as stock_kodi_check, read_ppm  # noqa: E402
 
 FIRST_PICTURE_TIMEOUT = int(os.environ.get("DEDE_E2E_FIRST_PICTURE_TIMEOUT", "240"))
-TOTAL_STEPS = 40
+TOTAL_STEPS = 47
 HANG_TIMEOUT = int(os.environ.get("DEDE_E2E_HANG_TIMEOUT", "420"))
 PAUSE_FLAG = os.environ.get("DEDE_E2E_PAUSE_FLAG", "/tmp/dede-iptv-outage")
 SERIAL_LOG = os.environ.get("DEDE_E2E_SERIAL_LOG", "/dev/null")
@@ -59,6 +59,25 @@ WG_ENDPOINT = os.environ.get("DEDE_E2E_WG_ENDPOINT", "127.0.0.1:51821")
 WG_DEVICE = "CI Laptop"
 RESTART_TIMEOUT = int(os.environ.get("DEDE_E2E_RESTART_TIMEOUT", "240"))
 SWITCH_TIMEOUT = int(os.environ.get("DEDE_E2E_SWITCH_TIMEOUT", "60"))
+
+
+QMP = os.environ.get("DEDE_E2E_QMP", "")
+
+
+def qmp(command, arguments):
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(5)
+        sock.connect(QMP)
+        reader = sock.makefile("r")
+        reader.readline()  # greeting
+        for request in ({"execute": "qmp_capabilities"}, {"execute": command, "arguments": arguments}):
+            sock.sendall(json.dumps(request).encode() + b"\n")
+            while True:
+                reply = json.loads(reader.readline())
+                if "return" in reply or "error" in reply:
+                    break
+        if "error" in reply:
+            raise RuntimeError(f"QMP {command}: {reply['error'].get('desc')}")
 
 
 class Guest:
@@ -81,6 +100,15 @@ class Guest:
     def key(self, name, settle=1.5):
         print(f"DEDE_E2E: {self.label}: key {name}", flush=True)
         self.hmp(f"sendkey {name}")
+        time.sleep(settle)
+
+    def remote_key(self, qcode, settle=1.5):
+        """Press a key on the USB keyboard "remote" only (QMP input-send-event)."""
+        print(f"DEDE_E2E: {self.label}: remote key {qcode}", flush=True)
+        for down in (True, False):
+            qmp("input-send-event", {"device": "remote", "events": [
+                {"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": qcode}}}]})
+            time.sleep(0.1)
         time.sleep(settle)
 
     def capture(self, name):
@@ -375,6 +403,30 @@ def run(guest):
     check("admin-diagnostics", session is not None and admin_diagnostics(session))
     check("admin-restart-tv", session is not None and admin_maintenance(session, "restart-tv")
           and wait_restart(guest, "trt1"))
+    # Remote control: a USB keyboard plugged in now plays the remote. Its keys
+    # are learned in the console; only they act, and the volume stays under
+    # the maximum.
+    check("remote-start-volume", serial_contains("DEDE_CI_VOLUME: 40", timeout=30))
+    guest.hmp("device_add usb-kbd,id=remote,bus=xhci.0")
+    time.sleep(8)
+    session = admin_session()
+    check("remote-learn-volume-up", session is not None and admin_learn(session, guest, "volume-up", "f1"))
+    check("remote-learn-channel-up", session is not None and admin_learn(session, guest, "channel-up", "f2"))
+    check("remote-volume-limit", session is not None and admin_volume(session, 50, 60))
+    time.sleep(10)  # dede-remote restarts with the new keys and limit
+    before = serial_count("DEDE_CI_VOLUME:")
+    for _ in range(6):
+        guest.remote_key("f1", settle=2)
+    time.sleep(4)
+    seen = volumes_seen()[before:]
+    print(f"DEDE_E2E: remote: volumes after the presses {seen}", flush=True)
+    check("remote-volume-stays-at-max", bool(seen) and seen[-1] == 60 and max(seen) <= 60)
+    guest.remote_key("f2")
+    check("remote-channel-up", wait_for(guest, "remote-ch-up", "atv", timeout=SWITCH_TIMEOUT))
+    # PageDown would switch back to 01; on the remote it is not assigned.
+    guest.remote_key("pgdn")
+    time.sleep(8)
+    check("remote-unassigned-key-ignored", wait_for(guest, "remote-unassigned", "atv", timeout=10))
     return steps
 
 
@@ -864,6 +916,38 @@ def tunnel_reaches_console(timeout):
 
 def tunnel_down():
     subprocess.run(["ip", "link", "delete", TUNNEL], check=False, capture_output=True, timeout=10)
+
+
+def admin_learn(session, guest, action, key):
+    """Assign a key: ask the console, then press it on the remote."""
+    cookies, csrf = session
+    status, location, _, _ = admin_request("POST", "/controls/learn", {"csrf": csrf, "action": action}, cookies)
+    ok = status == 303 and (location or "").startswith("/apply/")
+    if ok:
+        time.sleep(5)
+        guest.remote_key(key)
+        ok = admin_outcome(location, cookies)
+        _, _, page, _ = admin_request("GET", location, cookies=cookies)
+        ok = ok and f"KEY_{key.upper()}" in page
+    print(f"DEDE_E2E: admin: learn {action} = {key} {'PASS' if ok else 'FAIL'} ({status} {location})", flush=True)
+    return ok
+
+
+def admin_volume(session, start, maximum):
+    cookies, csrf = session
+    status, location, _, _ = admin_request("POST", "/controls/volume",
+                                           {"csrf": csrf, "start": str(start), "max": str(maximum)}, cookies)
+    ok = status == 303 and (location or "").startswith("/apply/") and admin_outcome(location, cookies)
+    print(f"DEDE_E2E: admin: volume {start}/{maximum} {'PASS' if ok else 'FAIL'}", flush=True)
+    return ok
+
+
+def volumes_seen():
+    try:
+        text = Path(SERIAL_LOG).read_bytes().decode("utf-8", "replace")
+    except OSError:
+        return []
+    return [int(v) for v in re.findall(r"DEDE_CI_VOLUME: (\d+)", text)]
 
 
 def admin_outcome(location, cookies, timeout=60):
