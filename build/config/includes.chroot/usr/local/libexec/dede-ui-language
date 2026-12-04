@@ -4,7 +4,7 @@
 The administration console is the only place to change the language
 (LANGUAGE=de|tr|en, written by dede-admin-apply). Kodi then picks the
 matching skin texts. German is the default. Kodi's interface sounds are
-always the Dede TV ones (resource.uisounds.dede).
+always the Dede TV ones (resource.uisounds.dede), also while the TV plays.
 """
 import os
 import sys
@@ -41,7 +41,8 @@ def apply(language, settings=SETTINGS):
     root = tree.getroot()
     changed = False
     for key, wanted in (("locale.language", LANGUAGES[language]),
-                        ("lookandfeel.soundskin", SOUNDS)):
+                        ("lookandfeel.soundskin", SOUNDS),
+                        ("audiooutput.guisoundmode", "2")):  # 2 = always, not only when idle
         node = next((s for s in root.iter("setting") if s.get("id") == key), None)
         if node is not None and node.text == wanted and node.get("default") is None:
             continue

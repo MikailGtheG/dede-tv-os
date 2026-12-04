@@ -43,6 +43,8 @@ class UiLanguageTests(unittest.TestCase):
         root = ET.parse(self.settings).getroot()
         sounds = [s for s in root.iter("setting") if s.get("id") == "lookandfeel.soundskin"]
         self.assertEqual([(s.text, s.get("default")) for s in sounds], [("resource.uisounds.dede", None)])
+        mode = [s.text for s in root.iter("setting") if s.get("id") == "audiooutput.guisoundmode"]
+        self.assertEqual(mode, ["2"])
         self.assertFalse(language.apply("de", self.settings))
 
     def test_config_values(self):

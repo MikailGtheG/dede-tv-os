@@ -336,7 +336,7 @@ def run(guest):
     check("admin-channel-07-plays", wait_for(guest, "admin-07", "dedeneu", timeout=90))
     # Languages: German by default; Turkish chosen in the console reaches the TV.
     check("tv-language-german-by-default", serial_contains("DEDE_CI_LANGUAGE: German", timeout=30))
-    check("tv-sounds-dede", serial_contains("DEDE_CI_SOUNDS: resource.uisounds.dede enabled=True",
+    check("tv-sounds-dede", serial_contains("DEDE_CI_SOUNDS: resource.uisounds.dede enabled=True mode=2",
                                             timeout=30))
     session = admin_session()
     check("admin-language-turkish", session is not None and admin_language(session, "tr"))
