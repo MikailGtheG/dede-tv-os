@@ -1,8 +1,9 @@
 [Unit]
 Description=Dede TV DynDNS update (name follows the device's IPv6 address)
 ConditionPathExists=/etc/dede-tv/dyndns.conf
-Wants=network-online.target
-After=network-online.target
+# No wait for network-online.target: a start from the console would hang
+# behind systemd-networkd-wait-online; without an address the timer simply
+# tries again five minutes later.
 
 [Service]
 Type=oneshot
