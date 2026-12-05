@@ -337,7 +337,7 @@ def run(guest):
           serial_contains("DEDE_GUARD: IPTV source reachable again", timeout=180)
           and serial_contains("DEDE_CI_NOTICE: online visible=True", timeout=30))
     check("own-channel-stays", wait_for(guest, "outage-stays-05", "dedefilm", timeout=20))
-    time.sleep(4)
+    after_film_start()
     guest.key("1", settle=0.5)
     if not check("outage-back-to-01", wait_for(guest, "outage-back-01", "trt1", timeout=120)):
         return steps
@@ -359,7 +359,7 @@ def run(guest):
     check("link-up-noted",
           wait_serial_count("DEDE_GUARD: IPTV source reachable again", back + 1, timeout=180)
           and wait_for(guest, "link-up-stays-05", "dedefilm", timeout=20))
-    time.sleep(4)
+    after_film_start()
     guest.key("1", settle=0.5)
     check("link-back-to-01", wait_for(guest, "link-back-01", "trt1", timeout=120))
     # P2: local 24/7 channel "Dede Film" on 05 (three 40 s films).
@@ -1348,6 +1348,14 @@ def wait_serial_count(needle, minimum, timeout=60):
             return False
         time.sleep(2)
     return True
+
+
+def after_film_start():
+    """Wait until the next 40 s film on 05 has started: a key pressed in the
+    very second a film ends can lose against the guard opening the next one."""
+    started = serial_count("DEDE_VIRTUAL: Dede Film ->")
+    wait_serial_count("DEDE_VIRTUAL: Dede Film ->", started + 1, timeout=60)
+    time.sleep(3)
 
 
 def virtual_positions_ok(minimum, timeout=60):

@@ -371,6 +371,8 @@ class FakeTv:
         """The guard's view of the IPTV source; also runs while the E2E
         waits for serial lines (time passes without screen captures)."""
         self.source_ticks += 1
+        if ORDER[self.index] == "dedefilm" and not (self.home or self.down or self.outage):
+            self.serial_line("DEDE_CI_KODI: log| DEDE_VIRTUAL: Dede Film -> film-03.mkv @ 0.3s")
         source_down = not self.link or (self.pause_flag and os.path.exists(self.pause_flag))
         if source_down and not self.offline and not (self.home or self.down):
             # The guard: source unreachable, an own channel (05) instead.
