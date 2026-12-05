@@ -1,0 +1,34 @@
+[Unit]
+Description=Dede TV DynDNS update (name follows the device's IPv6 address)
+ConditionPathExists=/etc/dede-tv/dyndns.conf
+# No wait for network-online.target: a start from the console would hang
+# behind systemd-networkd-wait-online; without an address the timer simply
+# tries again five minutes later.
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/libexec/dede-dyndns
+# Own system user, not DynamicUser=: a dynamic user's preserved runtime
+# directory is not where the console looks for status.json.
+User=dede-dyndns
+Group=dede-dyndns
+# The update URL (with its token) stays root-only; systemd hands it over.
+LoadCredential=dyndns:/etc/dede-tv/dyndns.conf
+RuntimeDirectory=dede-dyndns
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+NoNewPrivileges=true
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictNamespaces=true
+LockPersonality=true
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=64M
+TimeoutStartSec=60

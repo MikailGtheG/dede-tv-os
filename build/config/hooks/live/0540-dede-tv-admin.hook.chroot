@@ -33,3 +33,11 @@ fi
 chmod 0755 /usr/local/libexec/dede-remote /usr/local/libexec/dede-start-volume
 ln -sfn ../dede-remote.service \
   /etc/systemd/system/multi-user.target.wants/dede-remote.service
+# DynDNS for IPv6 remote access (only runs when the console set a URL).
+if ! id dede-dyndns >/dev/null 2>&1; then
+  useradd --system --user-group --no-create-home --home-dir /nonexistent \
+    --shell /usr/sbin/nologin dede-dyndns
+fi
+chmod 0755 /usr/local/libexec/dede-dyndns
+ln -sfn ../dede-dyndns.timer \
+  /etc/systemd/system/timers.target.wants/dede-dyndns.timer

@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""Keep a DynDNS name (AAAA) pointing at this device's stable IPv6 address.
+
+For remote access over IPv6 behind DS-Lite (no own IPv4): the provider may
+change the prefix, the name follows. The update URL comes from
+/etc/dede-tv/dyndns.conf (URL=https://...<ipv6>..., set in the console) as a
+systemd credential; "<ipv6>" is replaced by the address. Updates when the
+address changed, after a failure, or once a day. Status for the console:
+/run/dede-dyndns/status.json.
+"""
+import base64
+import ipaddress
+import json
+import os
+import sys
+import time
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+CREDENTIAL = Path(os.environ.get("CREDENTIALS_DIRECTORY", "/run/credentials/dede-dyndns.service")) / "dyndns"
+STATUS = Path(os.environ.get("DEDE_DYNDNS_STATUS", "/run/dede-dyndns/status.json"))
+IF_INET6 = Path(os.environ.get("DEDE_IF_INET6", "/proc/net/if_inet6"))
+PLACEHOLDER = "<ipv6>"
+REFRESH_S = 24 * 3600
+# Flags of /proc/net/if_inet6 that make an address unsuitable.
+TEMPORARY, DADFAILED, DEPRECATED, TENTATIVE = 0x01, 0x08, 0x20, 0x40
+SKIP_INTERFACES = ("lo", "wg", "tailscale")
+FAILED_ANSWERS = ("badauth", "nohost", "notfqdn", "abuse", "badagent", "911", "dnserr")
+
+
+def stable_address(text):
+    """The device's own global IPv6 address (not temporary, not a tunnel), or None."""
+    for line in text.splitlines():
+        fields = line.split()
+        if len(fields) != 6:
+            continue
+        raw, _, _, scope, flags, name = fields
+        try:
+            address = ipaddress.IPv6Address(int(raw, 16))
+            flags = int(flags, 16)
+        except ValueError:
+            continue
+        if scope != "00" or name.startswith(SKIP_INTERFACES) \
+                or flags & (TEMPORARY | DADFAILED | DEPRECATED | TENTATIVE):
+            continue
+        if address in ipaddress.IPv6Network("2000::/3"):
+            return str(address)
+    return None
+
+
+def read_url(path=CREDENTIAL):
+    """The configured update URL, checked again, or None."""
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        if line.startswith("URL=") and valid_url(line[4:]):
+            return line[4:]
+    return None
+
+
+def valid_url(url):
+    if len(url) > 512 or PLACEHOLDER not in url or any(c.isspace() or not c.isprintable() for c in url):
+        return False
+    parts = urllib.parse.urlsplit(url)
+    return parts.scheme == "https" and bool(parts.hostname) and not parts.fragment
+
+
+def request(url, address):
+    """GET the update URL; credentials in the URL become basic auth."""
+    parts = urllib.parse.urlsplit(url.replace(PLACEHOLDER, address))
+    netloc = parts.hostname if parts.port is None else f"{parts.hostname}:{parts.port}"
+    target = urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, parts.query, ""))
+    headers = {"User-Agent": "dede-tv-dyndns/1"}
+    if parts.username is not None:
+        user = urllib.parse.unquote(parts.username)
+        password = urllib.parse.unquote(parts.password or "")
+        headers["Authorization"] = "Basic " + base64.b64encode(f"{user}:{password}".encode()).decode()
+    return urllib.request.Request(target, headers=headers)
+
+
+def update(url, address, opener=urllib.request.urlopen):
+    """(ok, short answer of the provider)."""
+    try:
+        with opener(request(url, address), timeout=20) as reply:
+            answer = reply.read(512).decode("utf-8", "replace").strip().splitlines()
+    except (OSError, ValueError) as error:
+        code = getattr(error, "code", None)
+        return False, f"HTTP {code}" if code else type(error).__name__
+    first = (answer[0] if answer else "").strip()[:60]
+    return not first.lower().startswith(FAILED_ANSWERS), first
+
+
+def read_status():
+    try:
+        status = json.loads(STATUS.read_text())
+    except (OSError, ValueError):
+        return {}
+    return status if isinstance(status, dict) else {}
+
+
+def write_status(status):
+    temp = STATUS.with_name(f".{STATUS.name}.tmp")
+    temp.write_text(json.dumps(status))
+    os.replace(temp, STATUS)
+
+
+def main(now=None, opener=urllib.request.urlopen):
+    now = time.time() if now is None else now
+    url = read_url()
+    if url is None:
+        print("DEDE_DYNDNS: no valid update URL")
+        return 0
+    try:
+        address = stable_address(IF_INET6.read_text())
+    except OSError:
+        address = None
+    if address is None:
+        write_status({"state": "no-ipv6", "time": int(now)})
+        print("DEDE_DYNDNS: no public IPv6 address on this device")
+        return 0
+    last = read_status()
+    if last.get("state") == "ok" and last.get("address") == address \
+            and now - last.get("time", 0) < REFRESH_S:
+        return 0
+    ok, answer = update(url, address, opener)
+    write_status({"state": "ok" if ok else "failed", "address": address, "answer": answer,
+                  "time": int(now)})
+    print(f"DEDE_DYNDNS: {'updated' if ok else 'update failed'} ({answer})")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
