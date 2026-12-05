@@ -103,7 +103,7 @@ jobs:
       - name: Build pinned administration console
         shell: bash
         env:
-          DEDE_WEB_SHA: 8eee2da53ccca6abfcbc983fe23d24c7a6c8bd5d
+          DEDE_WEB_SHA: 78054d6017125b77fea93d2838a5a14751229ad8
         run: |
           set -euo pipefail
           mkdir -p /tmp/dede-web-source
@@ -1081,6 +1081,7 @@ jobs:
             echo "Testing $mode boot"
             if [ "$mode" = uefi ]; then admin_port=18081; else admin_port=18080; fi
             if [ "$mode" = uefi ]; then wg_port=51822; else wg_port=51821; fi
+            if [ "$mode" = uefi ]; then ssh_port=18023; else ssh_port=18022; fi
             firmware=()
             if [ "$mode" = uefi ]; then
               # Prefer the standard, non-secure-boot OVMF code image.
@@ -1135,7 +1136,7 @@ jobs:
               -audiodev none,id=ci_audio \
               -device ich9-intel-hda \
               -device hda-duplex,audiodev=ci_audio \
-              -nic "user,id=net0,model=e1000e,ipv6-prefix=2001:db8:1::,ipv6-prefixlen=64,hostfwd=tcp:127.0.0.1:$admin_port-:8080,hostfwd=udp:127.0.0.1:$wg_port-:51820" \
+              -nic "user,id=net0,model=e1000e,ipv6-prefix=2001:db8:1::,ipv6-prefixlen=64,hostfwd=tcp:127.0.0.1:$admin_port-:8080,hostfwd=udp:127.0.0.1:$wg_port-:51820,hostfwd=tcp:127.0.0.1:$ssh_port-:22" \
               -monitor "unix:$monitor,server=on,wait=off" -serial stdio \
               -qmp "unix:$PWD/boot-logs/$mode.qmp.sock,server=on,wait=off" \
               -device qemu-xhci,id=xhci \
@@ -1239,6 +1240,7 @@ jobs:
             DEDE_E2E_SERIAL_LOG="$PWD/boot-logs/$mode.log" \
             DEDE_E2E_ADMIN_URL="http://127.0.0.1:$admin_port" \
             DEDE_E2E_WG_ENDPOINT="127.0.0.1:$wg_port" \
+            DEDE_E2E_SSH_PORT="$ssh_port" \
             DEDE_E2E_UPLOAD_FILM="$RUNNER_TEMP/admin-film/film-01.mkv" \
             DEDE_E2E_QMP="$PWD/boot-logs/$mode.qmp.sock" \
             python3 "$GITHUB_WORKSPACE/tests/qemu_tv_e2e.py" "$monitor" \
@@ -1660,7 +1662,11 @@ jobs:
             etc/systemd/system/dede-tv-autoplay.service \
             etc/systemd/system/multi-user.target.wants/dede-tv-autoplay.service \
             etc/systemd/system/dede-kodi.service.wants/dede-tv-autoplay.service \
-            etc/systemd/network/20-dede-wired.network; do
+            etc/systemd/network/20-dede-wired.network \
+            usr/sbin/sshd \
+            usr/share/dede-tv/devmode-sshd_config \
+            etc/systemd/system/dede-devmode-ssh.service \
+            etc/systemd/system/dede-devmode-off.timer; do
             unsquashfs -cat "$squashfs" "$embedded" >/dev/null || {
               echo "Missing TV playback component: $embedded" >&2
               exit 1
@@ -1676,6 +1682,12 @@ jobs:
               exit 1
             }
           done
+          # Developer mode only: Debian's SSH server is masked and no host key
+          # is shared by every device built from this image.
+          for unit in ssh.service ssh.socket; do
+            test "$(unsquashfs -lls "$squashfs" "etc/systemd/system/$unit" | grep -o -- '-> /dev/null')" = '-> /dev/null'
+          done
+          ! unsquashfs -lls "$squashfs" etc/ssh | grep -q ssh_host_
           # Releases trust only the production key; CI images also the test
           # key their update tests sign with.
           if [ -n "$DEDE_RELEASE" ]; then

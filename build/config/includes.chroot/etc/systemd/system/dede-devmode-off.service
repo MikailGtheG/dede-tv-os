@@ -1,0 +1,12 @@
+[Unit]
+Description=Switch the Dede TV developer mode off
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/libexec/dede-admin-apply --devmode-off
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/dede-tv-admin -/run/dede-devmode
+ProtectHome=true
+PrivateNetwork=true

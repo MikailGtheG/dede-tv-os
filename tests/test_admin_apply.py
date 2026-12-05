@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -51,7 +52,9 @@ class ApplyTests(unittest.TestCase):
                "DEDE_KODI_LOG": str(self.tmp / "kodi.log"),
                "DEDE_DURATIONS": str(self.tmp / "durations.json"),
                "DEDE_JOURNALCTL": str(self.fake_journal()),
-               "DEDE_VERSION_FILE": str(self.tmp / "version")}
+               "DEDE_VERSION_FILE": str(self.tmp / "version"),
+               "DEDE_DEVMODE_RUN": str(self.tmp / "devmode"),
+               "DEDE_SSH_KEYGEN": str(self.fake_keygen())}
         old = {k: os.environ.get(k) for k in env}
         os.environ.update(env)
         self.addCleanup(lambda: [os.environ.pop(k) if v is None else os.environ.__setitem__(k, v)
@@ -66,6 +69,15 @@ class ApplyTests(unittest.TestCase):
                         "data = os.urandom(32) if sys.argv[1] == 'genkey' else "
                         "hashlib.sha256(sys.stdin.read().strip().encode()).digest()\n"
                         "print(base64.b64encode(data).decode())\n")
+        path.chmod(0o755)
+        return path
+
+    def fake_keygen(self):
+        """ssh-keygen -f FILE: a private and a public key file."""
+        path = self.tmp / "ssh-keygen"
+        path.write_text("#!/bin/sh\nfor last; do :; done\n"
+                        "printf 'PRIVATE KEY\\n' > \"$last\"\n"
+                        "printf 'ssh-ed25519 AAAAtest dede-tv-dev\\n' > \"$last.pub\"\n")
         path.chmod(0o755)
         return path
 
@@ -385,6 +397,24 @@ class ApplyTests(unittest.TestCase):
         self.assertEqual((self.tmp / "etc" / "tailscale.conf").read_text().splitlines()[1:],
                          ["TS_STATE=Running"])
         self.assertEqual(self.remote("tailscale-login", "f" * 32, x=1)["error"], "bad-request")
+
+    def test_devmode_key_is_answered_once_and_gone_when_off(self):
+        on = self.remote("devmode-on", "d" * 32)
+        self.assertEqual(on["key"], "PRIVATE KEY\n")
+        run = self.tmp / "devmode"
+        self.assertEqual((run / "authorized_keys").read_text(), "ssh-ed25519 AAAAtest dede-tv-dev\n")
+        self.assertEqual((run / "authorized_keys").stat().st_mode & 0o777, 0o600)
+        self.assertAlmostEqual(int((run / "until").read_text()), time.time() + 8 * 3600, delta=60)
+        self.assertIn("restart dede-devmode-ssh.service dede-devmode-off.timer", self.units.read_text())
+        self.assertEqual(self.remote("devmode-on", "c" * 32, x=1)["error"], "bad-request")
+        # Off, also by the timer: SSH stops, the key is forgotten everywhere.
+        self.apply.devmode_off()
+        self.assertIn("stop dede-devmode-ssh.service dede-devmode-off.timer", self.units.read_text())
+        self.assertFalse((run / "authorized_keys").exists() or (run / "until").exists())
+        answer = json.loads((self.state / "results" / f"{'d' * 32}.json").read_text())
+        self.assertTrue(answer["ok"])
+        self.assertNotIn("key", answer)
+        self.assertTrue(self.remote("devmode-off", "e" * 32)["ok"])
 
     def test_diagnostics_report(self):
         (self.tmp / "uptime").write_text("7384.21 1234.00\n")

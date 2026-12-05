@@ -99,6 +99,13 @@ class FakeAdmin(BaseHTTPRequestHandler):
                 return self.reply(200, " ".join(state["channels"]))
             if self.path == "/channels/7":
                 return self.reply(200, " ".join(state["films"]))
+            if self.path == "/system":
+                if state.get("devmode"):
+                    return self.reply(200, '<p class="devmode">An</p> ssh -i dede-tv-dev.key root@127.0.0.1')
+                return self.reply(200, '<form method="post" action="/system/devmode/on">')
+            if self.path == "/apply/" + "e" * 31 + "1" + "?back=/system" and state.get("devmode"):
+                return self.reply(200, '<p class="devmode">An</p><p class="msg ok" role="status">An.</p>'
+                                       f'<form method="post" action="/system/devmode/key/{"e" * 31 + "1"}">')
             if self.path == "/apply/" + "a" * 32 + "?back=/controls":
                 if not state.get("learned"):
                     return self.reply(200, "<p>Bitte warten</p>")
@@ -200,6 +207,22 @@ def _signed_in_post(self, state, body):
         if state["broken"] != "restart-ignored":
             state["on_apply"]()
         return self.reply(303, location="/apply/" + "8" * 32 + "?back=/system")
+    if self.path == "/system/devmode/on":
+        if form.get("password") != state["password"]:
+            return self.reply(200, "Das Passwort stimmt nicht.")
+        state["devmode"], state["dev_key"] = True, "-----BEGIN OPENSSH PRIVATE KEY-----\nx\n"
+        return self.reply(303, location="/apply/" + "e" * 31 + "1" + "?back=/system")
+    if self.path == "/system/devmode/key/" + "e" * 31 + "1":
+        if not state.get("dev_key"):
+            return self.reply(303, location="/system?n=dev-key-gone")
+        key = state["dev_key"]
+        if state["broken"] != "dev-key-twice":
+            state["dev_key"] = None
+        return self.reply(200, key)
+    if self.path == "/system/devmode/off":
+        if state["broken"] != "devmode-stays-on":
+            state["devmode"] = False
+        return self.reply(303, location="/apply/" + "e" * 31 + "2" + "?back=/system")
     if self.path == "/apply":
         state["on_apply"]()
         return self.reply(303, location="/apply/" + "2" * 32 + "?back=/channels/7")
@@ -373,6 +396,15 @@ class FakeTv:
                     self.index = 0
                 self.recovered = True
 
+    def ssh(self, options):
+        """The guest's SSH server as the developer mode should run it."""
+        if not self.admin.get("devmode"):
+            return 255, "Connection closed by 127.0.0.1 port 18022"
+        if "PubkeyAuthentication=no" in options:
+            methods = "publickey,password" if self.broken == "ssh-password" else "publickey"
+            return 255, f"root@127.0.0.1: Permission denied ({methods})."
+        return 0, "dede-ssh-ok\nactive"
+
     def fall_back(self):
         self.index = ORDER.index("dedefilm")
         self.serial_line("DEDE_GUARD: playing own channel id 9 instead of channel id 1")
@@ -541,6 +573,7 @@ class E2ESelfTest(unittest.TestCase):
                      patch.object(e2e, "tunnel_reaches_console",
                                   lambda timeout: bool(tv.admin["devices"]) and tv.broken != "wg-unreachable"), \
                      patch.object(e2e, "tunnel_down", lambda: None), \
+                     patch.object(e2e, "ssh", lambda key, *options, command="true": tv.ssh(options)), \
                      patch("builtins.print"):
                     guest = e2e.Guest(sock, os.path.join(tmp, "shots"), "sim")
                     guest.out.mkdir()
@@ -687,6 +720,20 @@ class E2ESelfTest(unittest.TestCase):
         steps = dict(self.run_against(FakeTv(broken="switches-back")))
         self.assertTrue(steps["source-back-noted"])
         self.assertFalse(steps["own-channel-stays"])
+
+    def test_developer_key_offered_twice_is_caught(self):
+        steps = dict(self.run_against(FakeTv(broken="dev-key-twice")))
+        self.assertTrue(steps["devmode-on-with-password"])
+        self.assertFalse(steps["devmode-key-once"])
+
+    def test_ssh_with_password_is_caught(self):
+        steps = dict(self.run_against(FakeTv(broken="ssh-password")))
+        self.assertFalse(steps["devmode-ssh-key-only"])
+
+    def test_developer_mode_that_stays_on_is_caught(self):
+        steps = dict(self.run_against(FakeTv(broken="devmode-stays-on")))
+        self.assertTrue(steps["devmode-ssh-key-only"])
+        self.assertFalse(steps["devmode-off-closes-ssh"])
 
     def test_missing_hang_recovery_is_caught(self):
         steps = dict(self.run_against(FakeTv(broken="no-watchdog")))
