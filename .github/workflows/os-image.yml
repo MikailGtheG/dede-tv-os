@@ -30,7 +30,7 @@ jobs:
     # Privileged build chroots are ONLY allowed from owner-controlled branch.
     # Never run this job with pull_request or pull_request_target events.
     runs-on: ubuntu-24.04
-    timeout-minutes: 170
+    timeout-minutes: 220
     container:
       image: debian:trixie
       options: --privileged
@@ -103,7 +103,7 @@ jobs:
       - name: Build pinned administration console
         shell: bash
         env:
-          DEDE_WEB_SHA: 78054d6017125b77fea93d2838a5a14751229ad8
+          DEDE_WEB_SHA: 2b86d2c90a61ed26843184b3d2485ca9c27dd5e4
         run: |
           set -euo pipefail
           mkdir -p /tmp/dede-web-source
@@ -507,7 +507,7 @@ jobs:
           ) &
           while true; do
             tail -n0 -F /home/dede/.kodi/temp/kodi.log 2>/dev/null \
-              | grep --line-buffered -aE 'OpenFile|CloseFile|OnPlayBack|CCurlFile|SwitchToChannel|Previous channel|fatal|FATAL|terminate|Exception|error <general>|warning <general>|DEDE_VIRTUAL|PVR|Playback|Player|resolve|plugin:' \
+              | grep --line-buffered -aE 'OpenFile|CloseFile|OnPlayBack|CCurlFile|SwitchToChannel|Previous channel|fatal|FATAL|terminate|Exception|error <general>|warning <general>|DEDE_VIRTUAL|DEDE_AUDIO|PVR|Playback|Player|resolve|plugin:' \
               | grep --line-buffered -avE 'DBus|VDPAU|CAESinkALSA|parentheses|custom window|asked to focus' \
               | redact | sed -u 's/^/DEDE_CI_KODI: log| /' > /dev/ttyS0
             sleep 2
@@ -671,11 +671,17 @@ jobs:
               stamp = datetime.strptime(line[:23], "%Y-%m-%d %H:%M:%S.%f").timestamp()
               film, _, rest = line.split("DEDE_VIRTUAL: Dede Film -> ", 1)[1].partition(" @ ")
               return film.strip(), float(rest.strip().rstrip("s")), stamp
-          checked, last_summary, last_notice = None, None, ""
+          checked, last_summary, last_notice, last_device = None, None, "", None
           epg_ok, epg_logged = False, 0.0
           while True:
               time.sleep(2)
               try:
+                  device = (rpc("Settings.GetSettingValue", {"setting": "audiooutput.audiodevice"})
+                            or {}).get("value")
+                  if device != last_device:
+                      last_device = device
+                      with open("/dev/ttyS0", "w") as console:
+                          console.write(f"DEDE_CI_AUDIO: {device}\n")
                   # The offline/online notice the skin shows top right.
                   notice = (rpc("XBMC.GetInfoLabels", {"labels": ["Window(Home).Property(dede.notice)"]})
                             or {}).get("Window(Home).Property(dede.notice)") or ""
@@ -1437,6 +1443,54 @@ jobs:
             tail -120 boot-logs/disk.log >&2
             exit 1
           fi
+          echo "Testing installation from a stick that already ran Dede TV (UEFI)"
+          # The owner's case: the stick itself got dede-boot and dede-data on
+          # its first start, then Dede TV is installed to the disk from it.
+          stick="$RUNNER_TEMP/dede-stick.img"
+          disk="$RUNNER_TEMP/dede-disk-2.img"
+          rm -f "$stick" "$disk"
+          cp "$iso" "$stick"
+          truncate -s 8G "$stick"
+          truncate -s 10G "$disk"
+          cp "$vars" boot-logs/stick-vars.fd
+          monitor="$PWD/boot-logs/stick.monitor.sock"
+          set +e
+          timeout --signal=TERM --kill-after=5s 3000s \
+            qemu-system-x86_64 -accel tcg -machine q35 -m 2048 -smp 2 \
+            -display none -vga std \
+            -nic "user,id=net0,model=e1000e,hostfwd=tcp:127.0.0.1:18084-:8080" \
+            -monitor "unix:$monitor,server=on,wait=off" -serial stdio \
+            -device ich9-ahci,id=ahci \
+            -drive if=none,id=disk,format=raw,file="$disk" \
+            -device ide-hd,drive=disk,bus=ahci.0,bootindex=1 \
+            -device qemu-xhci,id=xhci \
+            -drive if=none,id=stickimg,format=raw,file="$stick" \
+            -device usb-storage,bus=xhci.0,drive=stickimg,id=stick,removable=on,bootindex=0 \
+            -drive "if=pflash,format=raw,unit=0,readonly=on,file=$ovmf" \
+            -drive "if=pflash,format=raw,unit=1,file=$PWD/boot-logs/stick-vars.fd" \
+            > boot-logs/stick.log 2>&1 &
+          qemu_pid=$!
+          DEDE_E2E_SERIAL_LOG="$PWD/boot-logs/stick.log" \
+          DEDE_E2E_ADMIN_URL="http://127.0.0.1:18084" \
+          python3 "$GITHUB_WORKSPACE/tests/qemu_tv_e2e.py" "$monitor" \
+            "$PWD/boot-logs/e2e-stick" stick stick | tee boot-logs/stick-e2e.log
+          e2e_status=${PIPESTATUS[0]}
+          python3 - "$monitor" <<'PY'
+          import socket, sys
+          with socket.socket(socket.AF_UNIX) as sock:
+              sock.settimeout(5)
+              sock.connect(sys.argv[1])
+              sock.sendall(b"quit\n")
+          PY
+          wait "$qemu_pid"
+          set -e
+          grep -aE 'DEDE_DATA:|DEDE_INSTALL:' boot-logs/stick.log || true
+          if [ "$e2e_status" -ne 0 ]; then
+            echo "stick: installation from a used stick failed" >&2
+            grep -aE 'DEDE_E2E(_SUMMARY)?:' boot-logs/stick-e2e.log >&2 || true
+            tail -120 boot-logs/stick.log >&2
+            exit 1
+          fi
           if [ "${tv_failed:-0}" -ne 0 ]; then
             echo "TV end-to-end acceptance failed (see above)" >&2
             exit 1
@@ -1450,7 +1504,7 @@ jobs:
             echo ""
             echo ""
             echo "## TV end-to-end (QEMU, real screen captures)"
-            for mode in bios uefi disk; do
+            for mode in bios uefi disk stick; do
               grep -ahE '^DEDE_E2E_SUMMARY:' "boot-logs/$mode-e2e.log" | sed 's/^/- /' || true
             done
             echo ""
@@ -1625,6 +1679,8 @@ jobs:
             etc/systemd/system/multi-user.target.wants/dede-tv-admin.service \
             usr/share/kodi/addons/service.dede-setup/addon.xml \
             usr/share/kodi/addons/service.dede-setup/service.py \
+            usr/share/kodi/addons/service.dede-setup/audio.py \
+            usr/share/kodi/addons/service.dede-setup/live.py \
             usr/local/libexec/dede-admin-apply \
             usr/local/libexec/dede-ui-language \
             usr/share/kodi/addons/resource.language.de_de/addon.xml \
