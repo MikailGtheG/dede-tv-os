@@ -72,8 +72,8 @@ class FakeAdmin(BaseHTTPRequestHandler):
             if self.path == "/system/restore/" + "e" * 64:
                 return self.reply(200, "".join(f"07 {n}" for n in state["channels"]))
             if self.path == "/tv/frame.jpg" and state["broken"] != "no-live-picture":
-                state["frames"] = state.get("frames", 0) + 1
-                jpeg = (b"\xff\xd8\xff\xc0\x00\x11\x08" + (400).to_bytes(2, "big") + (640).to_bytes(2, "big")
+                state["frames"] = state.get("frames", 0) + (0 if state["broken"] == "frozen-live-picture" else 1)
+                jpeg = (b"\xff\xd8\xff\xc0\x00\x11\x08" + (360).to_bytes(2, "big") + (640).to_bytes(2, "big")
                         + str(state["frames"]).encode() + b"\xff\xd9")
                 self.send_response(200)
                 self.send_header("Content-Type", "image/jpeg")
@@ -99,6 +99,9 @@ class FakeAdmin(BaseHTTPRequestHandler):
                 return self.reply(200, " ".join(state["channels"]))
             if self.path == "/channels/7":
                 return self.reply(200, " ".join(state["films"]))
+            if self.path == "/controls":
+                return self.reply(200, '<input type="radio" name="output" value="auto" checked>'
+                                       '<input type="radio" name="output" value="internal">')
             if self.path == "/system":
                 if state.get("devmode"):
                     return self.reply(200, '<p class="devmode">An</p> ssh -i dede-tv-dev.key root@127.0.0.1')
@@ -207,6 +210,14 @@ def _signed_in_post(self, state, body):
         if state["broken"] != "restart-ignored":
             state["on_apply"]()
         return self.reply(303, location="/apply/" + "8" * 32 + "?back=/system")
+    if self.path == "/controls/audio" and form.get("output") in ("auto", "internal"):
+        if state["broken"] != "audio-ignored":
+            state["on_audio"]({"internal": "ALSA:@", "auto": None}[form["output"]])
+        return self.reply(303, location="/apply/" + "e" * 31 + "3" + "?back=/controls")
+    if self.path == "/controls/audio/test":
+        if state["broken"] != "no-test-tone":
+            state["on_audio_test"]()
+        return self.reply(303, location="/controls?n=audio-test")
     if self.path == "/system/devmode/on":
         if form.get("password") != state["password"]:
             return self.reply(200, '<p class="msg" role="alert">Şifre yanlış.</p>'
@@ -278,6 +289,8 @@ class FakeTv:
         if self.admin is not None:
             if not self.admin_announced:
                 self.admin_announced = True
+                if self.broken != "no-dns":
+                    self.serial_line("DEDE_CI_DNS: ok /run/systemd/resolve/stub-resolv.conf")
                 self.serial_line("DEDE_CI_LANGUAGE: German")
                 self.serial_line(f"DEDE_CI_VOLUME: {self.volume}")
                 self.serial_line("DEDE_CI_SOUNDS: resource.uisounds.dede enabled=True mode=2")
@@ -301,6 +314,8 @@ class FakeTv:
             self.film_frames = 0
         if playing == "dedefilm":
             self.film_frames += 1
+            if self.broken == "own-channel-live-clock":
+                self.serial_line("DEDE_CI_KODI: log| warning <general>: ActiveAE - large audio sync error: -98073.6")
             # The E2E's waits are patched out, so the guard's "next film"
             # event is emitted at once; the broken variant drops to Home.
             if self.film_frames == 2 and self.broken != "virtual-stops-after-film":
@@ -557,6 +572,9 @@ class E2ESelfTest(unittest.TestCase):
                                       "channels": [], "films": [], "devices": {}, "peer": None,
                                       "on_apply": tv.restart_after_apply,
                                       "on_volume": lambda m: setattr(tv, "volume_max", m),
+                                      "on_audio": lambda d: d and tv.serial_line(f"DEDE_CI_AUDIO: {d}"),
+                                      "on_audio_test": lambda: tv.serial_line(
+                                          "DEDE_CI_KODI: log| info <general>: DEDE_AUDIO: test tone"),
                                       "on_key": lambda a: tv.key({"channel-up": "pgup", "ok": "ret", "back": "esc"}[a])
                                       if a in ("channel-up", "ok", "back") else None}
             threading.Thread(target=admin.serve_forever, daemon=True).start()
@@ -602,6 +620,25 @@ class E2ESelfTest(unittest.TestCase):
         steps = dict(self.run_against(FakeTv(broken="usb-power-off")))
         self.assertFalse(steps["usb-not-a-power-switch"])
         self.assertFalse(steps["usb-power-key-ignored"])
+
+    def test_missing_dns_is_caught(self):
+        steps = dict(self.run_against(FakeTv(broken="no-dns")))
+        self.assertFalse(steps["dns-resolves"])
+
+    def test_frozen_live_picture_is_caught(self):
+        steps = dict(self.run_against(FakeTv(broken="frozen-live-picture")))
+        self.assertFalse(steps["web-live-picture"])
+
+    def test_own_channel_paced_by_the_live_clock_is_caught(self):
+        steps = dict(self.run_against(FakeTv(broken="own-channel-live-clock")))
+        self.assertFalse(steps["own-channel-sound-in-sync"])
+
+    def test_sound_output_and_test_tone_are_checked(self):
+        steps = dict(self.run_against(FakeTv(broken="audio-ignored")))
+        self.assertFalse(steps["audio-output-chosen"])
+        steps = dict(self.run_against(FakeTv(broken="no-test-tone")))
+        self.assertTrue(steps["audio-output-chosen"])
+        self.assertFalse(steps["audio-test-tone"])
 
     def test_missing_live_picture_is_caught(self):
         steps = dict(self.run_against(FakeTv(broken="no-live-picture")))

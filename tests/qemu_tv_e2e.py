@@ -20,12 +20,16 @@ Drives the guest only through its virtual keyboard (QEMU monitor
  11a. Network link down: 05 again until the link is back, then 01 by key
  12. Local 24/7 channel 05: plays at the scheduled position, continues
      with the next film, and its time runs on while the viewer is away
+ 12a. Own channel 05 plays without sound sync errors of seconds
+ 12b. The console's live picture moves (640x360); the sound output
+     chosen in the console reaches Kodi, and a test tone plays
  13. Developer mode: on only with the password, the key once, SSH with
      the key only, and off closes SSH again
  14. No capture shows a stock Kodi dialog or splash
 
-Usage: qemu_tv_e2e.py MONITOR_SOCKET OUTPUT_DIR LABEL [tv|persistence]
-"persistence" runs the disk scenario instead (run_persistence).
+Usage: qemu_tv_e2e.py MONITOR_SOCKET OUTPUT_DIR LABEL [tv|persistence|stick]
+"persistence" runs the disk scenario instead (run_persistence), "stick" the
+installation from a stick that already ran Dede TV (run_stick).
 Prints DEDE_E2E lines; exit status 0 only if every step passed.
 """
 import base64
@@ -50,7 +54,7 @@ import check_qemu_channel as channel_check  # noqa: E402
 from check_qemu_tv_visual import classify as stock_kodi_check, read_ppm  # noqa: E402
 
 FIRST_PICTURE_TIMEOUT = int(os.environ.get("DEDE_E2E_FIRST_PICTURE_TIMEOUT", "240"))
-TOTAL_STEPS = 68
+TOTAL_STEPS = 72
 HANG_TIMEOUT = int(os.environ.get("DEDE_E2E_HANG_TIMEOUT", "420"))
 PAUSE_FLAG = os.environ.get("DEDE_E2E_PAUSE_FLAG", "/tmp/dede-iptv-outage")
 SERIAL_LOG = os.environ.get("DEDE_E2E_SERIAL_LOG", "/dev/null")
@@ -269,6 +273,8 @@ def run(guest):
     check("admin-setup-via-web", admin_setup())
     check("admin-tv-hides-code", serial_contains("DEDE_CI_ADMIN: tv code cleared", timeout=60))
     check("admin-sign-in", admin_sign_in())
+    # Host names resolve (IPTV lists, updates and Tailscale need DNS).
+    check("dns-resolves", serial_contains("DEDE_CI_DNS: ok", timeout=120))
     # Let the channel banner fade so it does not cover the sample regions.
     time.sleep(8)
     guest.key("pgup")
@@ -360,6 +366,7 @@ def run(guest):
     check("link-back-to-01", back_to_01(guest, "link-back-01"))
     # P2: local 24/7 channel "Dede Film" on 05 (three 40 s films).
     time.sleep(6)
+    sync_from = len(serial_lines())
     guest.key("5", settle=0.5)
     if not check("virtual-05-plays", wait_for(guest, "virtual-05", "dedefilm", timeout=90)):
         return steps
@@ -389,6 +396,9 @@ def run(guest):
     back = wait_for(guest, "virtual-back-05", "dedefilm")
     check("virtual-time-runs-while-away",
           away and back and virtual_positions_ok(minimum=before + 1, timeout=120))
+    # Own channels play files, not live streams: Kodi must not pace them by
+    # the live clock (stuttering sound, sync errors of many seconds).
+    check("own-channel-sound-in-sync", own_channel_in_sync(sync_from))
     # P3: an own channel created and filled from the administration console.
     session = admin_session()
     check("admin-create-channel-07", session is not None and admin_create_channel(session))
@@ -480,8 +490,10 @@ def run(guest):
     before = serial_count("DEDE_CI_VOLUME:")
     for _ in range(6):
         guest.remote_key("f1", settle=2)
-    time.sleep(4)
-    seen = volumes_seen()[before:]
+    # The CI guest reports the volume every few seconds, later under load.
+    deadline = time.monotonic() + 20
+    while (seen := volumes_seen()[before:])[-1:] != [60] and time.monotonic() < deadline:
+        time.sleep(2)
     print(f"DEDE_E2E: remote: volumes after the presses {seen}", flush=True)
     check("remote-volume-stays-at-max", bool(seen) and seen[-1] == 60 and max(seen) <= 60)
     guest.remote_key("f2")
@@ -495,6 +507,9 @@ def run(guest):
     check("web-remote-channel-up", session is not None and web_key(session, "channel-up")
           and wait_for(guest, "web-ch-up", "kanald", timeout=SWITCH_TIMEOUT))
     check("web-live-picture", session is not None and live_picture(session, guest))
+    # Sound output chosen in the console; a test tone through Kodi.
+    check("audio-output-chosen", session is not None and admin_audio(session, "internal", "ALSA:@"))
+    check("audio-test-tone", session is not None and admin_audio_test(session))
     # Backup: download, then restore it (preview, confirm); the TV restarts.
     backup = session is not None and backup_download(session)
     check("backup-download", bool(backup))
@@ -599,6 +614,37 @@ def run_persistence(guest):
     check("offline-boot-source-back",
           wait_serial_count("DEDE_GUARD: IPTV source reachable again", back + 1, timeout=180)
           and wait_for(guest, "offline-boot-stays-05", "dedefilm", timeout=20))
+    return steps
+
+
+STICK_STEPS = 5
+
+
+def run_stick(guest):
+    """Started from a writable USB stick: the first start adds dede-boot and
+    dede-data to the stick itself; installing to the disk must still work."""
+    steps = []
+
+    def check(step, ok):
+        steps.append((step, ok))
+        return ok
+
+    if not check("stick-first-start-keeps-data", wait_serial_count(IN_USE, 1, timeout=1200)):
+        return steps
+    if not check("stick-autostart-01", wait_for(guest, "stick-autostart", "trt1",
+                                                timeout=FIRST_PICTURE_TIMEOUT, interval=6)):
+        return steps
+    check("stick-admin-setup", admin_setup())
+    session = admin_session()
+    if not check("stick-installed-to-disk", session is not None and request_install(session, "sda")
+                 and serial_contains("DEDE_INSTALL: installed to /dev/sda", timeout=1500)):
+        return steps
+    in_use = serial_count(IN_USE)
+    guest.hmp("device_del stick")
+    time.sleep(5)
+    guest.hmp("system_reset")
+    check("disk-starts-without-stick", wait_serial_count(IN_USE, in_use + 1, timeout=900)
+          and wait_for(guest, "disk-after-stick", "trt1", timeout=FIRST_PICTURE_TIMEOUT, interval=6))
     return steps
 
 
@@ -1191,23 +1237,70 @@ def live_frame(cookies):
 
 
 def live_picture(session, guest):
-    """The live picture follows the TV: a frame before and after OK opens
-    the channel list differ (the video itself may stand still under TCG).
-    Both are 640 px wide JPEGs."""
+    """The live picture is Kodi's moving video (640x360 JPEGs): two frames
+    two seconds apart differ (the test signal shows a running clock), also
+    while the channel list is open."""
     cookies, _ = session
-    before = live_frame(cookies)
+    first = live_frame(cookies)
+    time.sleep(2)
+    second = live_frame(cookies)
     pressed = web_key(session, "ok") and wait_for(guest, "web-ok-list", "kanald", mode="overlay", timeout=20)
-    after = live_frame(cookies)
     closed = web_key(session, "back") and wait_for(guest, "web-back-closes", "kanald", timeout=20)
-    frames = [before, after]
-    for name, (_, _, data) in zip(("live-before", "live-list"), frames):
+    frames = [first, second]
+    for name, (_, _, data) in zip(("live-first", "live-second"), frames):
         if data.startswith(b"\xff\xd8"):
             print(f"DEDE_E2E_SHOT: {name} {base64.b64encode(data).decode()}", flush=True)
     sizes = [jpeg_size(data) for _, _, data in frames]
     print(f"DEDE_E2E: admin: live picture {[(s, t, len(d)) for s, t, d in frames]} sizes {sizes}", flush=True)
     return (pressed and closed and all(s == 200 and t == "image/jpeg" for s, t, _ in frames)
-            and all(size and size[0] == 640 and 300 <= size[1] <= 480 for size in sizes)
-            and before[2] != after[2])
+            and all(size == (640, 360) for size in sizes) and first[2] != second[2])
+
+
+def serial_lines():
+    try:
+        return Path(SERIAL_LOG).read_bytes().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return []
+
+
+def own_channel_in_sync(start):
+    """No "large audio sync error" of more than 5 s since line `start`."""
+    errors = [float(m.group(1)) for line in serial_lines()[start:]
+              for m in [re.search(r"large audio sync error: (-?[0-9.]+)", line)] if m]
+    big = [e for e in errors if abs(e) > 5000]
+    print(f"DEDE_E2E: own channel sync errors {len(errors)}, of more than 5 s: {big[:5]}", flush=True)
+    return not big
+
+
+def admin_audio(session, output, device):
+    """The controls page offers the outputs; Kodi follows the choice."""
+    cookies, csrf = session
+    _, _, page, _ = admin_request("GET", "/controls", cookies=cookies)
+    if 'name="output" value="auto"' not in page or 'name="output" value="internal"' not in page:
+        print("DEDE_E2E: admin: sound outputs not offered", flush=True)
+        return False
+    status, location, _, _ = admin_request("POST", "/controls/audio", {"csrf": csrf, "output": output}, cookies)
+    ok = status == 303 and (location or "").startswith("/apply/") and admin_outcome(location, cookies)
+    deadline = time.monotonic() + 30
+    while ok:
+        seen = [line.split("DEDE_CI_AUDIO: ", 1)[1].strip() for line in serial_lines() if "DEDE_CI_AUDIO: " in line]
+        if seen and seen[-1] == device:
+            break
+        if time.monotonic() >= deadline:
+            ok = False
+            print(f"DEDE_E2E: admin: Kodi sound output {seen[-1:]} instead of {device}", flush=True)
+        time.sleep(2)
+    print(f"DEDE_E2E: admin: sound output {output} {'PASS' if ok else 'FAIL'} ({status} {location})", flush=True)
+    return ok
+
+
+def admin_audio_test(session):
+    cookies, csrf = session
+    played = serial_count("DEDE_AUDIO: test tone")
+    status, location, _, _ = admin_request("POST", "/controls/audio/test", {"csrf": csrf}, cookies)
+    ok = status == 303 and wait_serial_count("DEDE_AUDIO: test tone", played + 1, timeout=30)
+    print(f"DEDE_E2E: admin: test tone {'PASS' if ok else 'FAIL'} ({status} {location})", flush=True)
+    return ok
 
 
 def admin_raw(method, path, cookies, body=None, headers=None):
@@ -1446,14 +1539,15 @@ def wait_restart(guest, expected, timeout=None):
 
 def main(argv):
     scenario = argv[3] if len(argv) == 4 else "tv"
-    if len(argv) not in (3, 4) or scenario not in ("tv", "persistence"):
+    if len(argv) not in (3, 4) or scenario not in ("tv", "persistence", "stick"):
         print(__doc__, file=sys.stderr)
         return 2
     guest = Guest(*argv[:3])
     guest.out.mkdir(parents=True, exist_ok=True)
-    total = TOTAL_STEPS if scenario == "tv" else PERSISTENCE_STEPS
+    total, scenario_run = {"tv": (TOTAL_STEPS, run), "persistence": (PERSISTENCE_STEPS, run_persistence),
+                           "stick": (STICK_STEPS, run_stick)}[scenario]
     try:
-        steps = run(guest) if scenario == "tv" else run_persistence(guest)
+        steps = scenario_run(guest)
     except (OSError, RuntimeError) as exc:
         print(f"DEDE_E2E: {guest.label}: ERROR {type(exc).__name__}: {exc}", flush=True)
         return 1
