@@ -488,8 +488,10 @@ def run(guest):
     before = serial_count("DEDE_CI_VOLUME:")
     for _ in range(6):
         guest.remote_key("f1", settle=2)
-    time.sleep(4)
-    seen = volumes_seen()[before:]
+    # The CI guest reports the volume every few seconds, later under load.
+    deadline = time.monotonic() + 20
+    while (seen := volumes_seen()[before:])[-1:] != [60] and time.monotonic() < deadline:
+        time.sleep(2)
     print(f"DEDE_E2E: remote: volumes after the presses {seen}", flush=True)
     check("remote-volume-stays-at-max", bool(seen) and seen[-1] == 60 and max(seen) <= 60)
     guest.remote_key("f2")
