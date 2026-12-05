@@ -55,4 +55,4 @@ fi
 # Do not modify the persistent Kodi profile when the required skin is missing.
 export XDG_SESSION_TYPE=x11
 /usr/local/libexec/dede-kodi-profile-init
-exec /usr/bin/xinit /usr/bin/kodi --standalone -- /usr/bin/Xorg :0 -nolisten tcp -noreset vt1
+exec /usr/bin/xinit /usr/local/libexec/dede-kodi-session -- /usr/bin/Xorg :0 -nolisten tcp -noreset vt1

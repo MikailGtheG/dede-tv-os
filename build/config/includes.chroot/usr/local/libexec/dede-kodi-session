@@ -1,0 +1,15 @@
+#!/bin/sh
+# X session of the TV: a laptop with a TV connected shows the picture on
+# the TV only (its built-in screen is switched off), then Kodi starts.
+# Computers without a built-in screen are left as they are.
+set -u
+connected=$(xrandr --query 2>/dev/null | awk '$2 == "connected" { print $1 }')
+internal=$(printf '%s\n' "$connected" | grep -E '^(eDP|LVDS|DSI)')
+external=$(printf '%s\n' "$connected" | grep -Ev '^(eDP|LVDS|DSI)' | grep . | head -n 1)
+if [ -n "$internal" ] && [ -n "$external" ]; then
+  for output in $internal; do
+    xrandr --output "$output" --off || true
+  done
+  xrandr --output "$external" --primary || true
+fi
+exec /usr/bin/kodi --standalone
