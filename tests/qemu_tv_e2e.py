@@ -985,7 +985,7 @@ def ssh(key, *options, command="true"):
         result = subprocess.run(
             ["ssh", "-i", str(identity), "-p", SSH_PORT, "-o", "BatchMode=yes",
              "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
-             "-o", "ConnectTimeout=20", *options, "root@127.0.0.1", command],
+             "-o", "ConnectTimeout=20", "-o", "LogLevel=ERROR", *options, "root@127.0.0.1", command],
             capture_output=True, text=True, timeout=90)
     return result.returncode, (result.stdout + result.stderr).strip()
 
@@ -999,7 +999,7 @@ def devmode_ssh(key):
             break
         time.sleep(5)
     _, refused = ssh(key[1], "-o", "PubkeyAuthentication=no", "-o", "PreferredAuthentications=password")
-    ok = status == 0 and output.split()[-2:] == ["dede-ssh-ok", "active"] \
+    ok = status == 0 and "dede-ssh-ok\nactive" in output \
         and "Permission denied (publickey)" in refused
     print(f"DEDE_E2E: devmode: ssh {'PASS' if ok else 'FAIL'} ({status} {output[-120:]!r} / {refused[-80:]!r})",
           flush=True)
