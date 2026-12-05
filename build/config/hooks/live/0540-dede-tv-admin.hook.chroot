@@ -45,3 +45,8 @@ fi
 chmod 0755 /usr/local/libexec/dede-dyndns
 ln -sfn ../dede-dyndns.timer \
   /etc/systemd/system/timers.target.wants/dede-dyndns.timer
+# Developer mode: Debian's SSH server never starts by itself and no host
+# key is baked into the image (each device makes its own on first use).
+ln -sfn /dev/null /etc/systemd/system/ssh.service
+ln -sfn /dev/null /etc/systemd/system/ssh.socket
+rm -f /etc/ssh/ssh_host_*

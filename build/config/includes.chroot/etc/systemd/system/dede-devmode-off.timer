@@ -1,0 +1,6 @@
+[Unit]
+Description=Dede TV developer mode switches itself off after 8 hours
+
+[Timer]
+OnActiveSec=8h
+AccuracySec=1min

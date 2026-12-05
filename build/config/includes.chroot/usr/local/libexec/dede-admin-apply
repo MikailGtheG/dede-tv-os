@@ -43,6 +43,12 @@ Request kinds:
                     MyFRITZ!, "" for none) in /etc/dede-tv/ipv6.conf.
   dyndns            {url}: https update URL with "<ipv6>" (root-only
                     /etc/dede-tv/dyndns.conf); {"url": ""} switches it off.
+  devmode-on        developer mode: SSH for root with a new key only, from the
+                    home network, WireGuard and Tailscale, for 8 hours. The
+                    private key is answered once ("key"); only its public half
+                    stays, in /run (gone after a restart).
+  devmode-off       stop SSH and forget the key (also run by the 8 h timer:
+                    dede-admin-apply --devmode-off).
 """
 import importlib.machinery
 import importlib.util
@@ -54,6 +60,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
 from pathlib import Path
@@ -111,6 +118,10 @@ IPV6_CONFIG = Path(os.environ.get("DEDE_IPV6_CONFIG", "/etc/dede-tv/ipv6.conf"))
 DYNDNS_CONFIG = Path(os.environ.get("DEDE_DYNDNS_CONFIG", "/etc/dede-tv/dyndns.conf"))
 DYNDNS_BIN = Path(os.environ.get("DEDE_DYNDNS_BIN", "/usr/local/libexec/dede-dyndns"))
 ROUTERS = ("vodafone", "fritzbox")
+DEVMODE_RUN = Path(os.environ.get("DEDE_DEVMODE_RUN", "/run/dede-devmode"))
+DEVMODE_HOURS = 8
+DEVMODE_UNITS = ("dede-devmode-ssh.service", "dede-devmode-off.timer")
+SSH_KEYGEN = os.environ.get("DEDE_SSH_KEYGEN", "ssh-keygen")
 MAX_REQUEST = 64 * 1024
 KEEP_RESULTS = 50
 ID = re.compile(r"[0-9a-f]{32}")
@@ -880,6 +891,44 @@ def apply_restore(request, sync):
     subprocess.run(RESTART.split(), check=False, timeout=30)
 
 
+def devmode_on(request):
+    if set(request) != {"id", "kind"}:
+        raise Refused("bad-request")
+    with tempfile.TemporaryDirectory() as work:
+        key = Path(work) / "key"
+        subprocess.run([SSH_KEYGEN, "-q", "-t", "ed25519", "-N", "", "-C", "dede-tv-dev",
+                        "-f", str(key)], check=True, timeout=30, stdin=subprocess.DEVNULL)
+        private = key.read_text(encoding="ascii")
+        public = (Path(work) / "key.pub").read_text(encoding="ascii").strip()
+    DEVMODE_RUN.mkdir(mode=0o755, exist_ok=True)
+    until = int(time.time()) + DEVMODE_HOURS * 3600
+    write_root_file(DEVMODE_RUN / "authorized_keys", public + "\n", private=True)
+    write_root_file(DEVMODE_RUN / "until", f"{until}\n")
+    # Restarting the timer starts the 8 hours anew.
+    subprocess.run([SYSTEMCTL, "restart", *DEVMODE_UNITS], check=True, timeout=30)
+    log("developer mode on")
+    return {"key": private, "until": until}
+
+
+def devmode_off():
+    subprocess.run([SYSTEMCTL, "stop", *DEVMODE_UNITS], check=False, timeout=30)
+    for name in ("authorized_keys", "until"):
+        (DEVMODE_RUN / name).unlink(missing_ok=True)
+    # A key that was never downloaded must not outlive the mode.
+    for result in (STATE / "results").glob("*.json"):
+        try:
+            data = json.loads(result.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict) and data.pop("key", None) is not None:
+            temp = result.with_name(f".{result.stem}.tmp")
+            temp.write_text(json.dumps(data), encoding="utf-8")
+            os.chmod(temp, 0o600)
+            os.chown(temp, result.stat().st_uid, result.stat().st_gid)
+            os.replace(temp, result)
+    log("developer mode off")
+
+
 def apply(request, sync):
     """Apply one request; returns a new device's configuration, if any."""
     if request.get("kind") == "wireguard-add":
@@ -918,6 +967,12 @@ def apply(request, sync):
         return apply_language(request)
     if request.get("kind") == "restore":
         return apply_restore(request, sync)
+    if request.get("kind") == "devmode-on":
+        return devmode_on(request)
+    if request.get("kind") == "devmode-off":
+        if set(request) != {"id", "kind"}:
+            raise Refused("bad-request")
+        return devmode_off()
     if request.get("kind") != "virtual-channels":
         raise Refused("unknown-kind")
     refresh = request.get("refresh", False)
@@ -955,6 +1010,9 @@ def answer(results, request_id, ok, error=None, owner=None, extra=None):
 
 
 def main():
+    if sys.argv[1:] == ["--devmode-off"]:
+        devmode_off()
+        return 0
     requests = STATE / "requests"
     if not requests.is_dir() or requests.is_symlink():
         return 0
