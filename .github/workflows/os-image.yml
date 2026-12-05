@@ -746,7 +746,7 @@ jobs:
           cat > config/includes.chroot/usr/local/sbin/dede-ci-language <<'SH'
           #!/bin/sh
           exec python3 - <<'PY2'
-          import subprocess, sys, time
+          import os, subprocess, sys, time
           sys.path.insert(0, "/usr/local/lib/dede-tv")
           from dede_kodi_rpc import Connection
           def say(line):
@@ -768,8 +768,25 @@ jobs:
                   say(f"DEDE_CI_LANGUAGE: kodi| {line}")
           connection, last, failing_since, dumped = None, None, None, False
           volume = None
+          dyndns_seen = None
           while True:
               time.sleep(3)
+              # DynDNS: what the unit did once the console configured it.
+              if os.path.exists("/etc/dede-tv/dyndns.conf"):
+                  shown = subprocess.run(
+                      ["systemctl", "show", "dede-dyndns.service", "-p",
+                       "ActiveState,Result,ExecMainStatus,ConditionResult,NRestarts"],
+                      capture_output=True, text=True).stdout.split()
+                  if shown != dyndns_seen:
+                      dyndns_seen = shown
+                      say(f"DEDE_CI_DYNDNS: {' '.join(shown)}")
+                      for path in ("/run/dede-dyndns", "/run/dede-dyndns/status.json"):
+                          say(f"DEDE_CI_DYNDNS: {path} exists={os.path.exists(path)}"
+                              f" mode={oct(os.stat(path).st_mode) if os.path.exists(path) else '-'}")
+                      out = subprocess.run(["journalctl", "-b", "-u", "dede-dyndns.service", "-n", "8",
+                                            "-o", "cat", "--no-pager"], capture_output=True, text=True).stdout
+                      for line in out.splitlines()[-8:]:
+                          say(f"DEDE_CI_DYNDNS: | {line}")
               try:
                   if connection is None:
                       connection = Connection()
