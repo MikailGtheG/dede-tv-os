@@ -234,6 +234,45 @@ class ApplyTests(unittest.TestCase):
         self.assertFalse((self.tmp / "etc" / "iptv.conf").exists())
         self.assertFalse(self.restarted.exists())
 
+    def test_restore_checks_everything_then_writes_and_restarts_once(self):
+        etc = self.tmp / "etc"
+        self.apply.REMOTE_BIN = LIBEXEC / "dede-remote"
+        self.apply.REMOTE_CONTROL_CONFIG = etc / "remote-control.conf"
+        self.apply.IPV6_CONFIG = etc / "ipv6.conf"
+        good = {"language": "tr",
+                "channels": [{"name": "Dede Film", "number": 5, "folder": "film"}],
+                "iptv": {"m3u_url": "https://tv.example/l.m3u?token=t", "epg_url": ""},
+                "remote": {"device": "1d57:ad03", "keys": {"volume-up": 115, "ok": 28},
+                           "start": 30, "max": 70},
+                "ipv6": {"router": "fritzbox", "name": "opa.myfritz.net"}}
+        for part, bad in (("language", "xx"), ("channels", [{"name": "A", "number": 5, "folder": "../x"}]),
+                          ("iptv", {"m3u_url": "http://127.0.0.1/x", "epg_url": ""}),
+                          ("remote", {"device": None, "keys": {"reboot": 1}, "start": 1, "max": 50}),
+                          ("remote", {"device": None, "keys": {}, "start": 60, "max": 50}),
+                          ("ipv6", {"router": "other", "name": ""})):
+            with self.subTest(part=part):
+                answer = self.remote("restore", "2" * 32, **{**good, part: bad})
+                self.assertFalse(answer["ok"])
+                self.assertFalse(etc.exists() and any(etc.iterdir()), "nothing written")
+        self.assertFalse(self.restarted.exists())
+        self.assertEqual(self.remote("restore", "3" * 32, **good, extra=1)["error"], "bad-request")
+
+        self.assertTrue(self.remote("restore", "4" * 32, **good)["ok"])
+        self.assertEqual((etc / "ui.conf").read_text().splitlines()[-1], "LANGUAGE=tr")
+        self.assertIn("[Dede Film]", self.config.read_text())
+        self.assertEqual((etc / "iptv.conf").read_text(), "M3U_URL=https://tv.example/l.m3u?token=t\n")
+        remote = (etc / "remote-control.conf").read_text()
+        self.assertIn("KEY_115=volume-up", remote)
+        self.assertIn("VOLUME_MAX=70", remote)
+        self.assertIn("ROUTER=fritzbox", (etc / "ipv6.conf").read_text())
+        self.assertTrue(self.restarted.exists())
+        # Parts missing in a backup stay as they are.
+        self.restarted.unlink()
+        self.assertTrue(self.remote("restore", "5" * 32, language=None, channels=[], iptv=None,
+                                    remote=None, ipv6=None)["ok"])
+        self.assertIn("LANGUAGE=tr", (etc / "ui.conf").read_text())
+        self.assertNotIn("Dede Film", self.config.read_text())
+
     def remote(self, kind, request_id, **fields):
         body = {"id": request_id, "kind": kind, **fields}
         (self.state / "requests" / f"{request_id}.json").write_text(json.dumps(body))

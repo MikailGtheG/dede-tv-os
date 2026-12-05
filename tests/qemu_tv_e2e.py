@@ -45,7 +45,7 @@ import check_qemu_channel as channel_check  # noqa: E402
 from check_qemu_tv_visual import classify as stock_kodi_check, read_ppm  # noqa: E402
 
 FIRST_PICTURE_TIMEOUT = int(os.environ.get("DEDE_E2E_FIRST_PICTURE_TIMEOUT", "240"))
-TOTAL_STEPS = 54
+TOTAL_STEPS = 57
 HANG_TIMEOUT = int(os.environ.get("DEDE_E2E_HANG_TIMEOUT", "420"))
 PAUSE_FLAG = os.environ.get("DEDE_E2E_PAUSE_FLAG", "/tmp/dede-iptv-outage")
 SERIAL_LOG = os.environ.get("DEDE_E2E_SERIAL_LOG", "/dev/null")
@@ -364,6 +364,8 @@ def run(guest):
     check("admin-channel-07-plays", wait_for(guest, "admin-07", "dedeneu", timeout=90))
     # Languages: German by default; Turkish chosen in the console reaches the TV.
     check("tv-language-german-by-default", serial_contains("DEDE_CI_LANGUAGE: German", timeout=30))
+    check("tv-sounds-dede", serial_contains("DEDE_CI_SOUNDS: resource.uisounds.dede enabled=True mode=2",
+                                            timeout=30))
     session = admin_session()
     check("admin-language-turkish", session is not None and admin_language(session, "tr"))
     turkish = wait_restart(guest, "dedeneu") and serial_contains("DEDE_CI_LANGUAGE: Turkish", timeout=120)
@@ -447,6 +449,11 @@ def run(guest):
     check("web-remote-channel-up", session is not None and web_key(session, "channel-up")
           and wait_for(guest, "web-ch-up", "kanald", timeout=SWITCH_TIMEOUT))
     check("web-live-picture", session is not None and live_picture(session, guest))
+    # Backup: download, then restore it (preview, confirm); the TV restarts.
+    backup = session is not None and backup_download(session)
+    check("backup-download", bool(backup))
+    check("backup-restore", bool(backup) and backup_restore(session, backup)
+          and wait_restart(guest, "kanald"))
     # Last, as it could switch the guest off: the power key of a USB keyboard.
     check("usb-power-key-ignored", usb_power_ignored(guest))
     return steps
@@ -1059,6 +1066,59 @@ def live_picture(session, guest):
     return (pressed and closed and all(s == 200 and t == "image/jpeg" for s, t, _ in frames)
             and all(size and size[0] == 640 and 300 <= size[1] <= 480 for size in sizes)
             and before[2] != after[2])
+
+
+def admin_raw(method, path, cookies, body=None, headers=None):
+    """(status, Location, body bytes) for downloads and uploads."""
+    url = urllib.parse.urlsplit(ADMIN_URL)
+    connection = http.client.HTTPConnection(url.hostname, url.port, timeout=120)
+    try:
+        connection.request(method, path, body=body, headers={
+            **(headers or {}), "Cookie": "; ".join(f"{k}={v}" for k, v in cookies.items())})
+        reply = connection.getresponse()
+        return reply.status, reply.getheader("Location") or "", reply.read()
+    except OSError as error:
+        print(f"DEDE_E2E: admin: {method} {path} {type(error).__name__}: {error}", flush=True)
+        return 0, "", b""
+    finally:
+        connection.close()
+
+
+def backup_download(session):
+    """The backup tar, if it holds the settings with channel 07."""
+    import io
+    import tarfile
+    cookies, _ = session
+    status, _, data = admin_raw("GET", "/system/backup", cookies)
+    try:
+        with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+            manifest = json.load(tar.extractfile("dede-backup.json"))
+    except (tarfile.TarError, KeyError, ValueError, TypeError) as error:
+        print(f"DEDE_E2E: admin: backup {status} unreadable: {error}", flush=True)
+        return None
+    ok = status == 200 and any(c.get("number") == 7 and c.get("name") == "Dede Neu"
+                               for c in manifest.get("channels", []))
+    print(f"DEDE_E2E: admin: backup {status} {len(data)} bytes {'PASS' if ok else 'FAIL'}", flush=True)
+    return data if ok else None
+
+
+def backup_restore(session, backup):
+    cookies, csrf = session
+    boundary = "----dedeE2E" + os.urandom(8).hex()
+    body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"csrf\"\r\n\r\n{csrf}\r\n"
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"backup\"; filename=\"backup.tar\"\r\n"
+            f"Content-Type: application/x-tar\r\n\r\n").encode() + backup + f"\r\n--{boundary}--\r\n".encode()
+    status, preview, _ = admin_raw("POST", "/system/restore", cookies, body, {
+        "Content-Type": f"multipart/form-data; boundary={boundary}", "Origin": ADMIN_URL})
+    _, _, page, _ = admin_request("GET", preview, cookies=cookies) if preview.startswith("/system/restore/") \
+        else (0, None, "", None)
+    shown = "07 Dede Neu" in page
+    status2, location, _, _ = admin_request("POST", preview, {"csrf": csrf}, cookies) if shown \
+        else (0, "", "", None)
+    ok = shown and (location or "").startswith("/apply/") and admin_outcome(location, cookies)
+    print(f"DEDE_E2E: admin: restore {status} {preview} {status2} {location} {'PASS' if ok else 'FAIL'}",
+          flush=True)
+    return ok
 
 
 def admin_volume(session, start, maximum):
