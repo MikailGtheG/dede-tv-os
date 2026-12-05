@@ -991,6 +991,20 @@ jobs:
           UNIT
           ln -sfn ../dede-ci-admin-restarts.service \
             config/includes.chroot/etc/systemd/system/multi-user.target.wants/dede-ci-admin-restarts.service
+          # CI-only: names resolve on the device (QEMU forwards DNS to the runner).
+          cat > config/includes.chroot/etc/systemd/system/dede-ci-dns.service <<'UNIT'
+          [Unit]
+          Description=CI-only check that host names resolve
+          After=network-online.target
+          Wants=network-online.target
+          [Service]
+          Type=oneshot
+          ExecStart=/bin/sh -c 'for i in $(seq 1 24); do if getent hosts github.com >/dev/null; then echo "DEDE_CI_DNS: ok $(readlink /etc/resolv.conf)" > /dev/ttyS0; exit 0; fi; sleep 5; done; echo "DEDE_CI_DNS: fail $(readlink /etc/resolv.conf)" > /dev/ttyS0'
+          [Install]
+          WantedBy=multi-user.target
+          UNIT
+          ln -sfn ../dede-ci-dns.service \
+            config/includes.chroot/etc/systemd/system/multi-user.target.wants/dede-ci-dns.service
           # CI-only IPTV source: the local live test signal served on the
           # runner (QEMU user networking exposes the host as 10.0.2.2).
           # Production images ship without any playlist.
@@ -1719,6 +1733,7 @@ jobs:
             etc/systemd/system/multi-user.target.wants/dede-tv-autoplay.service \
             etc/systemd/system/dede-kodi.service.wants/dede-tv-autoplay.service \
             etc/systemd/network/20-dede-wired.network \
+            etc/tmpfiles.d/dede-resolv.conf \
             usr/sbin/sshd \
             usr/share/dede-tv/devmode-sshd_config \
             etc/systemd/system/dede-devmode-ssh.service \

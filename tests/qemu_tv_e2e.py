@@ -54,7 +54,7 @@ import check_qemu_channel as channel_check  # noqa: E402
 from check_qemu_tv_visual import classify as stock_kodi_check, read_ppm  # noqa: E402
 
 FIRST_PICTURE_TIMEOUT = int(os.environ.get("DEDE_E2E_FIRST_PICTURE_TIMEOUT", "240"))
-TOTAL_STEPS = 71
+TOTAL_STEPS = 72
 HANG_TIMEOUT = int(os.environ.get("DEDE_E2E_HANG_TIMEOUT", "420"))
 PAUSE_FLAG = os.environ.get("DEDE_E2E_PAUSE_FLAG", "/tmp/dede-iptv-outage")
 SERIAL_LOG = os.environ.get("DEDE_E2E_SERIAL_LOG", "/dev/null")
@@ -273,6 +273,8 @@ def run(guest):
     check("admin-setup-via-web", admin_setup())
     check("admin-tv-hides-code", serial_contains("DEDE_CI_ADMIN: tv code cleared", timeout=60))
     check("admin-sign-in", admin_sign_in())
+    # Host names resolve (IPTV lists, updates and Tailscale need DNS).
+    check("dns-resolves", serial_contains("DEDE_CI_DNS: ok", timeout=120))
     # Let the channel banner fade so it does not cover the sample regions.
     time.sleep(8)
     guest.key("pgup")

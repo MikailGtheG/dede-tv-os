@@ -289,6 +289,8 @@ class FakeTv:
         if self.admin is not None:
             if not self.admin_announced:
                 self.admin_announced = True
+                if self.broken != "no-dns":
+                    self.serial_line("DEDE_CI_DNS: ok /run/systemd/resolve/stub-resolv.conf")
                 self.serial_line("DEDE_CI_LANGUAGE: German")
                 self.serial_line(f"DEDE_CI_VOLUME: {self.volume}")
                 self.serial_line("DEDE_CI_SOUNDS: resource.uisounds.dede enabled=True mode=2")
@@ -618,6 +620,10 @@ class E2ESelfTest(unittest.TestCase):
         steps = dict(self.run_against(FakeTv(broken="usb-power-off")))
         self.assertFalse(steps["usb-not-a-power-switch"])
         self.assertFalse(steps["usb-power-key-ignored"])
+
+    def test_missing_dns_is_caught(self):
+        steps = dict(self.run_against(FakeTv(broken="no-dns")))
+        self.assertFalse(steps["dns-resolves"])
 
     def test_frozen_live_picture_is_caught(self):
         steps = dict(self.run_against(FakeTv(broken="frozen-live-picture")))
