@@ -117,9 +117,22 @@ def copy(path, target, size):
                 last = percent - percent % 5
                 write_state("copying", str(last))
         os.fsync(disk.fileno())
+    drop_partitions_behind(target, size)
     # Old partition tables beyond the image must not survive.
     run("blockdev", "--rereadpt", target)
     run("udevadm", "settle")
+
+
+def drop_partitions_behind(target, size):
+    """A stick that already ran Dede TV carries its own dede-boot and
+    dede-data in the copied partition table; they do not exist on the
+    target and would leave no slot for its own."""
+    table = json.loads(run("sfdisk", "-J", target))["partitiontable"]
+    behind = [p["node"] for p in table.get("partitions", [])
+              if p["start"] * setup.SECTOR >= size]
+    numbers = [re.search(r"([0-9]+)$", node).group(1) for node in behind]
+    if numbers:
+        run("sfdisk", "--no-reread", "--no-tell-kernel", "--delete", target, *numbers)
 
 
 def main(argv):
