@@ -1,0 +1,310 @@
+#!/usr/bin/env python3
+"""Dede TV remote control and volume.
+
+Only the learned remote (by USB vendor:product) is taken over (EVIOCGRAB):
+its assigned keys become Kodi actions; its mouse, gyro and unassigned keys
+do nothing. Other input devices are left alone. A learn request (written by
+dede-admin-apply) takes the next key press of any key device and reports it.
+
+Volume is Kodi's own and never goes above the maximum (the start value is
+written before Kodi starts, dede-start-volume). Configuration:
+/etc/dede-tv/remote-control.conf (written by dede-admin-apply).
+"""
+import json
+import os
+import re
+import select
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, os.environ.get("DEDE_TV_LIB", "/usr/local/lib/dede-tv"))
+
+CONFIG = Path(os.environ.get("DEDE_REMOTE_CONTROL_CONFIG", "/etc/dede-tv/remote-control.conf"))
+RUNTIME = Path(os.environ.get("DEDE_REMOTE_RUNTIME", "/run/dede-remote"))
+INPUT_DIR = Path(os.environ.get("DEDE_REMOTE_INPUT", "/dev/input"))
+
+# Action -> (JSON-RPC method, params); "volume" actions are handled here.
+# Keys go through Kodi's keymap (dede-tv.xml) like a keyboard's, so each
+# window reacts as it does to the keyboard: OK opens the channel list over
+# live TV, Up/Down switch channels there and move in lists.
+def key(button):
+    return ("Input.ButtonEvent", {"button": button, "keymap": "KB"})
+
+
+DIGITS = ("zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine")
+ACTIONS = {
+    "up": key("up"),
+    "down": key("down"),
+    "left": key("left"),
+    "right": key("right"),
+    "ok": key("return"),
+    "back": key("escape"),
+    "channel-up": key("pageup"),
+    "channel-down": key("pagedown"),
+    "volume-up": None,
+    "volume-down": None,
+    "mute": ("Application.SetMute", {"mute": "toggle"}),
+}
+ACTIONS.update({f"digit-{n}": key(name) for n, name in enumerate(DIGITS)})
+REPEATING = {"up", "down", "left", "right", "volume-up", "volume-down"}
+VOLUME_STEP = 5
+DEFAULT_START, DEFAULT_MAX = 40, 80
+LEARN_TIMEOUT_S = 20
+RECONNECT_S = 10
+EV_KEY = 1
+KEY_RANGE = range(1, 0x2ff)
+MOUSE_BUTTONS = range(0x110, 0x118)  # BTN_LEFT .. BTN_TASK
+
+
+def log(message):
+    print(f"DEDE_REMOTE: {message}", flush=True)
+
+
+def read_config(path=CONFIG):
+    """{"device": "vvvv:pppp" or None, "keys": {code: action}, "start": n, "max": n}"""
+    config = {"device": None, "keys": {}, "start": DEFAULT_START, "max": DEFAULT_MAX}
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return config
+    for line in lines:
+        key, _, value = line.strip().partition("=")
+        if key == "DEVICE" and re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{4}", value):
+            config["device"] = value
+        elif re.fullmatch(r"KEY_\d{1,3}", key) and value in ACTIONS and int(key[4:]) in KEY_RANGE:
+            config["keys"][int(key[4:])] = value
+        elif key in ("VOLUME_START", "VOLUME_MAX") and value.isdigit() and int(value) <= 100:
+            config["start" if key == "VOLUME_START" else "max"] = int(value)
+    config["start"] = min(config["start"], config["max"])
+    return config
+
+
+def volume_step(current, action, maximum):
+    """Next volume for a volume key, clamped to 0..maximum."""
+    if action == "volume-up":
+        return min(maximum, current + VOLUME_STEP)
+    return max(0, current - VOLUME_STEP)
+
+
+def device_id(device):
+    return f"{device.info.vendor:04x}:{device.info.product:04x}"
+
+
+def key_devices():
+    """All input devices that report keys (keyboards, remotes, mice)."""
+    import evdev
+    devices = []
+    for path in sorted(INPUT_DIR.glob("event*")):
+        try:
+            device = evdev.InputDevice(str(path))
+        except OSError:
+            continue
+        if EV_KEY in device.capabilities():
+            devices.append(device)
+        else:
+            device.close()
+    return devices
+
+
+class Remote:
+    def __init__(self, config):
+        self.config = config
+        self.grabbed = {}
+        self.kodi = None
+        self.last_scan = 0.0
+        self.retry_at = 0.0
+
+    # --- input devices -------------------------------------------------
+    def scan(self):
+        """Grab every interface of the learned remote, also when plugged in later."""
+        self.last_scan = time.monotonic()
+        if not self.config["device"]:
+            return
+        for device in key_devices():
+            if device.path in self.grabbed or device_id(device) != self.config["device"]:
+                device.close()
+                continue
+            try:
+                device.grab()
+            except OSError:
+                device.close()
+                continue
+            self.grabbed[device.path] = device
+            log(f"remote {device_id(device)} taken over ({device.name[:40]})")
+
+    def drop(self, path):
+        device = self.grabbed.pop(path, None)
+        if device is not None:
+            try:
+                device.close()
+            except OSError:
+                pass
+
+    def learn(self, request):
+        """Report the next key press of any key device (also the remote)."""
+        for device in list(self.grabbed.values()):
+            device.ungrab()
+        devices = key_devices()
+        for device in devices:
+            try:
+                device.grab()
+            except OSError:
+                pass
+        found = None
+        deadline = time.monotonic() + LEARN_TIMEOUT_S
+        try:
+            while found is None and time.monotonic() < deadline:
+                readable, _, _ = select.select(devices, [], [], 0.5)
+                for device in readable:
+                    try:
+                        events = list(device.read())
+                    except OSError:
+                        continue
+                    for event in events:
+                        if event.type == EV_KEY and event.value == 1 and event.code in KEY_RANGE \
+                                and event.code not in MOUSE_BUTTONS:
+                            found = (device, event.code)
+                            break
+                    if found:
+                        break
+        finally:
+            answer = {"id": request.get("id")}
+            if found:
+                import evdev
+                device, code = found
+                name = evdev.ecodes.KEY.get(code, f"KEY_{code}")
+                answer.update(code=code, key=name if isinstance(name, str) else name[0],
+                              device=device_id(device), device_name=device.name[:60])
+            write_json(RUNTIME / "learned.json", answer)
+            for device in devices:
+                try:
+                    device.close()
+                except OSError:
+                    pass
+            for device in list(self.grabbed.values()):
+                try:
+                    device.grab()
+                except OSError:
+                    self.drop(device.path)
+        log(f"learned {answer.get('key', 'nothing')}")
+
+    # --- Kodi ------------------------------------------------------------
+    def connect(self):
+        """One long-lived connection: Kodi 21 crashed when helpers opened and
+        closed connections every few seconds, so retry slowly."""
+        from dede_kodi_rpc import Connection
+        if time.monotonic() < self.retry_at:
+            return
+        try:
+            self.kodi = Connection(timeout=3)
+        except OSError:
+            self.kodi = None
+            self.retry_at = time.monotonic() + RECONNECT_S
+            return
+        self.call("Settings.SetSettingValue", {"setting": "input.enablemouse", "value": False})
+        current = self.volume()
+        if current is not None and current > self.config["max"]:
+            self.set_volume(self.config["max"])
+
+    def disconnect(self):
+        if self.kodi is not None:
+            self.kodi.close()
+        self.kodi = None
+        self.retry_at = time.monotonic() + RECONNECT_S
+
+    def call(self, method, params=None):
+        """None on an error reply or timeout; the connection is kept."""
+        from dede_kodi_rpc import RpcError
+        if self.kodi is None:
+            return None
+        try:
+            return self.kodi.call(method, params, timeout=5)
+        except RpcError:
+            return None
+        except OSError:
+            self.disconnect()
+            return None
+
+    def volume(self):
+        result = self.call("Application.GetProperties", {"properties": ["volume"]})
+        return result.get("volume") if isinstance(result, dict) else None
+
+    def set_volume(self, value):
+        self.call("Application.SetVolume", {"volume": int(value)})
+
+    def act(self, action):
+        if action in ("volume-up", "volume-down"):
+            current = self.volume()
+            if current is not None:
+                self.set_volume(volume_step(current, action, self.config["max"]))
+            log(f"{action}: {current} -> {self.volume()}")
+            return
+        method, params = ACTIONS[action]
+        self.call(method, params)
+
+    def handle(self, device):
+        try:
+            events = list(device.read())
+        except OSError:
+            self.drop(device.path)
+            return
+        for event in events:
+            if event.type != EV_KEY or event.value not in (1, 2):
+                continue
+            action = self.config["keys"].get(event.code)
+            if action and (event.value == 1 or action in REPEATING):
+                self.act(action)
+
+    def watch_volume(self):
+        try:
+            notes = self.kodi.notifications(0)
+        except OSError:
+            self.disconnect()
+            return
+        for note in notes:
+            if note.get("method") == "Application.OnVolumeChanged":
+                volume = (note.get("params") or {}).get("data", {}).get("volume")
+                if isinstance(volume, (int, float)) and volume > self.config["max"]:
+                    self.set_volume(self.config["max"])
+
+    def run(self):
+        self.scan()
+        while True:
+            if self.kodi is None:
+                self.connect()
+            learn = RUNTIME / "learn"
+            if learn.exists():
+                try:
+                    request = json.loads(learn.read_text())
+                    learn.unlink()
+                except (OSError, ValueError):
+                    request = {}
+                if isinstance(request, dict):
+                    self.learn(request)
+            if time.monotonic() - self.last_scan > 3:
+                self.scan()
+            sources = list(self.grabbed.values()) + ([self.kodi] if self.kodi else [])
+            readable, _, _ = select.select(sources, [], [], 0.5 if self.kodi else 2)
+            for source in readable:
+                if source is self.kodi:
+                    self.watch_volume()
+                else:
+                    self.handle(source)
+
+
+def write_json(path, document):
+    temp = path.with_name(f".{path.name}.tmp")
+    temp.write_text(json.dumps(document))
+    os.replace(temp, path)
+
+
+def main():
+    config = read_config()
+    log(f"{len(config['keys'])} keys, device {config['device'] or 'not learned'}, "
+        f"volume {config['start']}/{config['max']}")
+    Remote(config).run()
+
+
+if __name__ == "__main__":
+    main()

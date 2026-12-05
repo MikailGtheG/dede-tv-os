@@ -103,7 +103,7 @@ jobs:
       - name: Build pinned administration console
         shell: bash
         env:
-          DEDE_WEB_SHA: fb73df2c4f0c26ca37db5b6ccc3314309ebf88ec
+          DEDE_WEB_SHA: 16d4da38241a9db8f8a8f2190ad3489b169bd11b
         run: |
           set -euo pipefail
           mkdir -p /tmp/dede-web-source
@@ -465,6 +465,10 @@ jobs:
               | redact | sed -u 's/^/DEDE_CI_KODI: unit| /' > /dev/ttyS0
           ) &
           (
+            journalctl -f -n0 -u dede-remote -o cat --no-pager \
+              | sed -u 's/^/DEDE_CI_REMOTE: /' > /dev/ttyS0
+          ) &
+          (
             seen=''
             while true; do
               for crash in /home/dede/kodi_crashlog-*.log; do
@@ -759,12 +763,18 @@ jobs:
               for line in [l for l in log if " error " in l or "JSONRPC" in l or "TCP" in l][-12:]:
                   say(f"DEDE_CI_LANGUAGE: kodi| {line}")
           connection, last, failing_since, dumped = None, None, None, False
+          volume = None
           while True:
               time.sleep(3)
               try:
                   if connection is None:
                       connection = Connection()
                   labels = connection.call("XBMC.GetInfoLabels", {"labels": ["System.Language"]}, timeout=8) or {}
+                  now = (connection.call("Application.GetProperties", {"properties": ["volume"]},
+                                         timeout=8) or {}).get("volume")
+                  if now != volume:
+                      volume = now
+                      say(f"DEDE_CI_VOLUME: {volume}")
                   connection.notifications()
                   failing_since, dumped = None, False
               except Exception as error:
@@ -1039,12 +1049,14 @@ jobs:
             set +e
             timeout --signal=TERM --kill-after=5s 1500s \
               qemu-system-x86_64 -accel tcg -machine q35 -m 2048 -smp 2 \
-              -display none -vga std \
+              -display none -vga none -device VGA,id=video0 \
               -audiodev none,id=ci_audio \
               -device ich9-intel-hda \
               -device hda-duplex,audiodev=ci_audio \
               -nic "user,model=e1000e,hostfwd=tcp:127.0.0.1:$admin_port-:8080,hostfwd=udp:127.0.0.1:$wg_port-:51820" \
               -monitor "unix:$monitor,server=on,wait=off" -serial stdio \
+              -qmp "unix:$PWD/boot-logs/$mode.qmp.sock,server=on,wait=off" \
+              -device qemu-xhci,id=xhci \
               -no-reboot -boot d \
               -device ich9-ahci,id=ahci \
               -drive if=none,id=cdrom,media=cdrom,readonly=on,format=raw,file="$iso" \
@@ -1146,6 +1158,7 @@ jobs:
             DEDE_E2E_ADMIN_URL="http://127.0.0.1:$admin_port" \
             DEDE_E2E_WG_ENDPOINT="127.0.0.1:$wg_port" \
             DEDE_E2E_UPLOAD_FILM="$RUNNER_TEMP/admin-film/film-01.mkv" \
+            DEDE_E2E_QMP="$PWD/boot-logs/$mode.qmp.sock" \
             python3 "$GITHUB_WORKSPACE/tests/qemu_tv_e2e.py" "$monitor" \
               "$PWD/boot-logs/e2e" "$mode" | tee "boot-logs/$mode-e2e.log"
             e2e_status=${PIPESTATUS[0]}

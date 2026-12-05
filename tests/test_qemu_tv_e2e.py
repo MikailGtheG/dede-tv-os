@@ -3,6 +3,7 @@
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.machinery
 import importlib.util
+import json
 import os
 import secrets
 import urllib.parse
@@ -72,6 +73,10 @@ class FakeAdmin(BaseHTTPRequestHandler):
                 return self.reply(200, " ".join(state["channels"]))
             if self.path == "/channels/7":
                 return self.reply(200, " ".join(state["films"]))
+            if self.path == "/apply/" + "a" * 32 + "?back=/controls":
+                if not state.get("learned"):
+                    return self.reply(200, "<p>Bitte warten</p>")
+                return self.reply(200, f'<p class="msg ok" role="status">Erkannt: {state["learned"]}</p>')
             if self.path.startswith("/apply/"):
                 return self.reply(200, '<p class="msg ok" role="status">Fertig.</p>')
         return self.reply(303, location="/login" if state["password"] else "/setup")
@@ -141,6 +146,12 @@ def _signed_in_post(self, state, body):
         if state["broken"] != "wg-not-removed":
             del state["devices"][form["address"]]
         return self.reply(303, location="/apply/" + "6" * 32 + "?back=/remote")
+    if self.path == "/controls/learn" and form.get("action") in ("volume-up", "channel-up"):
+        state["learning"], state["learned"] = form["action"], None
+        return self.reply(303, location="/apply/" + "a" * 32 + "?back=/controls")
+    if self.path == "/controls/volume" and form.get("max", "").isdigit():
+        state["on_volume"](int(form["max"]))
+        return self.reply(303, location="/apply/" + "b" * 32 + "?back=/controls")
     if self.path == "/system/diagnostics" and state["broken"] != "no-diagnostics":
         return self.reply(303, location="/apply/" + "7" * 32 + "?back=/system")
     if self.path == "/system/restart-tv":
@@ -183,6 +194,8 @@ class FakeTv:
         self.custom = False
         self.apply_restart_at = None
         self.pending_language = None
+        self.volume, self.volume_max = 40, 80
+        self.remote_keys = {}
 
     def serial_line(self, line):
         if self.serial:
@@ -195,6 +208,7 @@ class FakeTv:
             if not self.admin_announced:
                 self.admin_announced = True
                 self.serial_line("DEDE_CI_LANGUAGE: German")
+                self.serial_line(f"DEDE_CI_VOLUME: {self.volume}")
                 self.serial_line(f"DEDE_CI_ADMIN_CODE: {FakeAdmin.code}")
                 if self.broken != "admin-code-not-shown":
                     self.serial_line("DEDE_CI_ADMIN: tv shows code url=http://10.0.2.15:8080")
@@ -286,6 +300,24 @@ class FakeTv:
                     with open(self.serial, "a") as log:
                         log.write("DEDE_GUARD: channel id 7 not playing (external stream unavailable)\n")
 
+    def remote_key(self, qcode):
+        """A key on the USB "remote": learned keys act, others do nothing."""
+        learning = self.admin.get("learning")
+        if learning:
+            self.remote_keys = {k: a for k, a in self.remote_keys.items() if a != learning}
+            self.remote_keys[qcode] = learning
+            self.admin["learning"], self.admin["learned"] = None, f"KEY_{qcode.upper()}"
+            return
+        action = self.remote_keys.get(qcode)
+        if action == "volume-up":
+            limit = 100 if self.broken == "volume-unlimited" else self.volume_max
+            self.volume = min(limit, self.volume + 5)
+            self.serial_line(f"DEDE_CI_VOLUME: {self.volume}")
+        elif action == "channel-up":
+            self.key("pgup")
+        elif action is None and self.broken == "remote-not-taken-over":
+            self.key(qcode)
+
     def restart_after_apply(self, language=None):
         self.apply_restart_at = self.frames + 1
         self.pending_language = language
@@ -349,6 +381,33 @@ def serve(sock_path, tv, stop, ready):
     server.close()
 
 
+def serve_qmp(sock_path, tv, stop, ready):
+    server = socket.socket(socket.AF_UNIX)
+    server.bind(sock_path)
+    server.listen(4)
+    ready.set()
+    server.settimeout(0.2)
+    while not stop.is_set():
+        try:
+            conn, _ = server.accept()
+        except (TimeoutError, socket.timeout):
+            continue
+        with conn:
+            conn.sendall(b'{"QMP": {}}\n')
+            reader = conn.makefile("r")
+            for line in reader:
+                request = json.loads(line)
+                if request["execute"] == "input-send-event":
+                    args = request["arguments"]
+                    data = args["events"][0]["data"]
+                    if args["device"] == "video0" and data["down"]:
+                        tv.remote_key(data["key"]["data"])
+                conn.sendall(b'{"return": {}}\n')
+                if request["execute"] != "qmp_capabilities":
+                    break
+    server.close()
+
+
 def _fast_clock():
     """Each call advances 30 s, so any wait loop ends after one retry."""
     now = 0.0
@@ -369,11 +428,16 @@ class E2ESelfTest(unittest.TestCase):
             thread = threading.Thread(target=serve, args=(sock, tv, stop, ready), daemon=True)
             thread.start()
             self.assertTrue(ready.wait(5))
+            qmp_sock, qmp_ready = os.path.join(tmp, "qmp.sock"), threading.Event()
+            qmp_thread = threading.Thread(target=serve_qmp, args=(qmp_sock, tv, stop, qmp_ready), daemon=True)
+            qmp_thread.start()
+            self.assertTrue(qmp_ready.wait(5))
             admin = ThreadingHTTPServer(("127.0.0.1", 0), FakeAdmin)
             admin.state = tv.admin = {"password": None, "sessions": set(), "broken": tv.broken,
                                       "on_password": lambda: tv.serial_line("DEDE_CI_ADMIN: tv code cleared"),
                                       "channels": [], "films": [], "devices": {}, "peer": None,
-                                      "on_apply": tv.restart_after_apply}
+                                      "on_apply": tv.restart_after_apply,
+                                      "on_volume": lambda m: setattr(tv, "volume_max", m)}
             threading.Thread(target=admin.serve_forever, daemon=True).start()
             try:
                 with patch.object(e2e.time, "sleep"), \
@@ -382,6 +446,7 @@ class E2ESelfTest(unittest.TestCase):
                      patch.object(e2e, "RESTART_TIMEOUT", 3000), \
                      patch.object(e2e, "HANG_TIMEOUT", 3000), \
                      patch.object(e2e, "SERIAL_LOG", tv.serial), \
+                     patch.object(e2e, "QMP", qmp_sock), \
                      patch.object(e2e, "ADMIN_URL", f"http://127.0.0.1:{admin.server_port}"), \
                      patch.object(e2e, "UPLOAD_FILM", __file__), \
                      patch.object(e2e, "PAUSE_FLAG", tv.pause_flag), \
@@ -399,11 +464,21 @@ class E2ESelfTest(unittest.TestCase):
                 admin.server_close()
                 stop.set()
                 thread.join()
+                qmp_thread.join()
 
     def test_correct_tv_passes_all_steps(self):
         steps = self.run_against(FakeTv())
         self.assertEqual(len(steps), e2e.TOTAL_STEPS)
         self.assertTrue(all(ok for _, ok in steps), steps)
+
+    def test_remote_without_limit_or_takeover_is_caught(self):
+        steps = dict(self.run_against(FakeTv(broken="volume-unlimited")))
+        self.assertTrue(steps["remote-learn-volume-up"])
+        self.assertFalse(steps["remote-volume-stays-at-max"])
+        self.assertTrue(steps["remote-channel-up"])
+        steps = dict(self.run_against(FakeTv(broken="remote-not-taken-over")))
+        self.assertTrue(steps["remote-volume-stays-at-max"])
+        self.assertFalse(steps["remote-unassigned-key-ignored"])
 
     def test_wireguard_tunnel_not_reaching_the_console_is_caught(self):
         steps = dict(self.run_against(FakeTv(broken="wg-unreachable")))

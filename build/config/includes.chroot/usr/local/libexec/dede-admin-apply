@@ -32,6 +32,12 @@ Request kinds:
   update-install    install it; the device restarts into it.
   install           copy this image to a disk {disk} (dede-install), when the
                     TV was started from a CD, an ISO file or a stick.
+  remote-learn      {action}: dede-remote waits for the next key press; the key is
+                    assigned to the action (/etc/dede-tv/remote-control.conf) and
+                    answered ("key", "device_name").
+  remote-clear      {action} or {"all": true}: forget assigned keys.
+  volume            {start, max} in percent: Kodi's volume after every start and
+                    its upper limit.
 """
 import importlib.machinery
 import importlib.util
@@ -92,6 +98,10 @@ LOG_UNITS = ("dede-kodi.service", "dede-tv-autoplay.service", "dede-tv-guard.ser
              "dede-update-confirm.service", "dede-kodi-watchdog.service")
 LOG_LINES = 150
 UNIT_STATES = ("active", "inactive", "failed", "activating", "deactivating", "reloading")
+REMOTE_BIN = Path(os.environ.get("DEDE_REMOTE_BIN", "/usr/local/libexec/dede-remote"))
+REMOTE_CONTROL_CONFIG = Path(os.environ.get("DEDE_REMOTE_CONTROL_CONFIG", "/etc/dede-tv/remote-control.conf"))
+REMOTE_RUNTIME = Path(os.environ.get("DEDE_REMOTE_RUNTIME", "/run/dede-remote"))
+REMOTE_UNIT = "dede-remote.service"
 MAX_REQUEST = 64 * 1024
 KEEP_RESULTS = 50
 ID = re.compile(r"[0-9a-f]{32}")
@@ -640,6 +650,98 @@ def apply_maintenance(request):
     return None
 
 
+def render_remote_control(config):
+    lines = ["# Fernbedienung und Lautstärke (Verwaltung).",
+             f"VOLUME_START={config['start']}", f"VOLUME_MAX={config['max']}"]
+    if config["device"]:
+        lines.append(f"DEVICE={config['device']}")
+    lines += [f"KEY_{code}={action}" for code, action in sorted(config["keys"].items())]
+    return "\n".join(lines) + "\n"
+
+
+def write_remote_control(remote, config):
+    text = render_remote_control(config)
+
+    def check(temp):
+        if remote.read_config(temp) != config:
+            raise Refused("bad-request")
+    write_root_file(REMOTE_CONTROL_CONFIG, text, check)
+    subprocess.run([SYSTEMCTL, "restart", "--no-block", REMOTE_UNIT], check=False, timeout=30)
+
+
+def learned_key(remote, request_id):
+    """dede-remote's answer to this learn request, checked, or None."""
+    try:
+        learned = json.loads((REMOTE_RUNTIME / "learned.json").read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(learned, dict) or learned.get("id") != request_id:
+        return None
+    code, device = learned.get("code"), learned.get("device")
+    if not isinstance(code, int) or code not in remote.KEY_RANGE \
+            or not isinstance(device, str) or not re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{4}", device):
+        return {"id": request_id}
+    key = learned.get("key") if isinstance(learned.get("key"), str) else ""
+    name = learned.get("device_name") if isinstance(learned.get("device_name"), str) else ""
+    return {"id": request_id, "code": code, "device": device,
+            "key": key if re.fullmatch(r"[A-Z0-9_]{1,32}", key) else f"KEY_{code}",
+            "device_name": "".join(c for c in name if c.isprintable())[:60]}
+
+
+def apply_remote(request):
+    remote = load_module("dede_remote", REMOTE_BIN)
+    config = remote.read_config(REMOTE_CONTROL_CONFIG)
+    kind = request["kind"]
+    if kind == "volume":
+        start, maximum = request.get("start"), request.get("max")
+        if set(request) != {"id", "kind", "start", "max"} \
+                or not all(type(v) is int for v in (start, maximum)) \
+                or not 10 <= maximum <= 100 or not 0 <= start <= maximum:
+            raise Refused("bad-request")
+        config.update(start=start, max=maximum)
+        write_remote_control(remote, config)
+        log(f"volume {start}/{maximum}")
+        return None
+    if kind == "remote-clear":
+        if set(request) == {"id", "kind", "all"} and request["all"] is True:
+            config.update(device=None, keys={})
+        elif set(request) == {"id", "kind", "action"} and request["action"] in remote.ACTIONS:
+            config["keys"] = {c: a for c, a in config["keys"].items() if a != request["action"]}
+        else:
+            raise Refused("bad-request")
+        write_remote_control(remote, config)
+        return None
+    action = request.get("action")
+    if set(request) != {"id", "kind", "action"} or action not in remote.ACTIONS:
+        raise Refused("bad-request")
+    if not REMOTE_RUNTIME.is_dir() or REMOTE_RUNTIME.is_symlink():
+        raise Refused("no-key")
+    (REMOTE_RUNTIME / "learned.json").unlink(missing_ok=True)
+    learn = REMOTE_RUNTIME / ".learn.tmp"
+    fd = os.open(learn, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o640)
+    with os.fdopen(fd, "w", encoding="utf-8") as out:
+        json.dump({"id": request["id"]}, out)
+    owner = REMOTE_RUNTIME.stat()
+    os.chown(learn, owner.st_uid, owner.st_gid)
+    os.replace(learn, REMOTE_RUNTIME / "learn")
+    deadline = time.monotonic() + remote.LEARN_TIMEOUT_S + 5
+    learned = None
+    while learned is None and time.monotonic() < deadline:
+        time.sleep(0.3)
+        learned = learned_key(remote, request["id"])
+    if not learned or "code" not in learned:
+        raise Refused("no-key")
+    if config["device"] != learned["device"]:
+        # Another remote: the keys of the old one do not apply to it.
+        config.update(device=learned["device"], keys={})
+    config["keys"] = {c: a for c, a in config["keys"].items()
+                      if a != action and c != learned["code"]}
+    config["keys"][learned["code"]] = action
+    write_remote_control(remote, config)
+    log(f"key {learned['key']} -> {action}")
+    return {"key": learned["key"], "device_name": learned["device_name"]}
+
+
 def apply(request, sync):
     """Apply one request; returns a new device's configuration, if any."""
     if request.get("kind") == "wireguard-add":
@@ -668,6 +770,8 @@ def apply(request, sync):
                        check=True, timeout=30)
         log(f"{request['kind']} started")
         return None
+    if request.get("kind") in ("remote-learn", "remote-clear", "volume"):
+        return apply_remote(request)
     if request.get("kind") == "iptv":
         return apply_iptv(request)
     if request.get("kind") == "language":

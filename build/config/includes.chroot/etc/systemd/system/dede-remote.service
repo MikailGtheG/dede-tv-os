@@ -1,0 +1,39 @@
+[Unit]
+Description=Dede TV remote control and volume (learned keys, start and maximum volume)
+After=dede-kodi.service
+
+[Service]
+Type=simple
+User=dede-remote
+# Group dede reads /etc/dede-tv; input reads the remote's key events.
+Group=dede
+SupplementaryGroups=input
+UMask=0027
+ExecStart=/usr/bin/python3 /usr/local/libexec/dede-remote
+Restart=always
+RestartSec=3s
+# dede-admin-apply asks for a key here (learn) and reads the answer.
+RuntimeDirectory=dede-remote
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+NoNewPrivileges=true
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+DevicePolicy=closed
+DeviceAllow=char-input r
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictNamespaces=true
+LockPersonality=true
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# Kodi's JSON-RPC on loopback only.
+IPAddressDeny=any
+IPAddressAllow=localhost
+MemoryMax=64M
+
+[Install]
+WantedBy=multi-user.target
