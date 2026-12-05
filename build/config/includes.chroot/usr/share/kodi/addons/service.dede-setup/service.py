@@ -57,7 +57,8 @@ def run():
     home = xbmcgui.Window(HOME_WINDOW)
     shown = None
     player = xbmc.Player()
-    threading.Thread(target=live.run, args=(monitor, xbmc.RenderCapture, player.isPlayingVideo),
+    threading.Thread(target=live.run, args=(monitor, xbmc.RenderCapture, player.isPlayingVideo,
+                                            lambda text: xbmc.log(text, xbmc.LOGINFO)),
                      daemon=True).start()
     tone = os.path.join(xbmcvfs.translatePath("special://temp/"), "dede-test-tone.wav")
     tested, tick = None, 0

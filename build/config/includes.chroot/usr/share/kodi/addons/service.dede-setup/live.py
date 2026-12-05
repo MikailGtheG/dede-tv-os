@@ -49,15 +49,24 @@ def letterbox(image, width, height):
 BLACK = bytes(WIDTH * HEIGHT * 4)
 
 
-def run(monitor, capture_factory, playing):
+def run(monitor, capture_factory, playing, log=print):
     """Send frames while wanted; black (twice a second) without video."""
     sender = None
     capture = None
+    state = None
+
+    def note(new, text):
+        nonlocal state
+        if new != state:
+            state = new
+            log(f"DEDE_LIVE: {text}")
+
     while not monitor.abortRequested():
         if not wanted():
             if sender is not None:
                 sender.close()
                 sender = None
+                note("idle", "stopped, nobody watches")
             if monitor.waitForAbort(0.5):
                 break
             continue
@@ -76,11 +85,17 @@ def run(monitor, capture_factory, playing):
                 image = capture.getImage(1000)
                 if image and len(image) == width * height * 4:
                     frame, pause = letterbox(image, width, height), 1 / FPS
+                    note("video", "sending video")
+                else:
+                    note("empty", f"no video frame ({len(image or b'')} bytes)")
+            else:
+                note("black", "sending black, no video plays")
             sender.sendall(frame)
-        except OSError:
+        except Exception as error:  # a failing capture must not end the feed for good
+            note(f"error {type(error).__name__}", f"{type(error).__name__}: {error}")
             if sender is not None:
                 sender.close()
-            sender, pause = None, 2
+            sender, capture, pause = None, None, 2
         if monitor.waitForAbort(max(0.0, pause - (time.monotonic() - started))):
             break
     if sender is not None:

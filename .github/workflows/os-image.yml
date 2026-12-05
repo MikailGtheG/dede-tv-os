@@ -507,7 +507,7 @@ jobs:
           ) &
           while true; do
             tail -n0 -F /home/dede/.kodi/temp/kodi.log 2>/dev/null \
-              | grep --line-buffered -aE 'OpenFile|CloseFile|OnPlayBack|CCurlFile|SwitchToChannel|Previous channel|fatal|FATAL|terminate|Exception|error <general>|warning <general>|DEDE_VIRTUAL|DEDE_AUDIO|PVR|Playback|Player|resolve|plugin:' \
+              | grep --line-buffered -aE 'OpenFile|CloseFile|OnPlayBack|CCurlFile|SwitchToChannel|Previous channel|fatal|FATAL|terminate|Exception|error <general>|warning <general>|DEDE_VIRTUAL|DEDE_AUDIO|DEDE_LIVE|PVR|Playback|Player|resolve|plugin:' \
               | grep --line-buffered -avE 'DBus|VDPAU|CAESinkALSA|parentheses|custom window|asked to focus' \
               | redact | sed -u 's/^/DEDE_CI_KODI: log| /' > /dev/ttyS0
             sleep 2
@@ -991,6 +991,10 @@ jobs:
           UNIT
           ln -sfn ../dede-ci-admin-restarts.service \
             config/includes.chroot/etc/systemd/system/multi-user.target.wants/dede-ci-admin-restarts.service
+          # CI-only: dede-live's own log on the serial console too.
+          mkdir -p config/includes.chroot/etc/systemd/system/dede-live.service.d
+          printf '[Service]\nStandardOutput=journal+console\n' \
+            > config/includes.chroot/etc/systemd/system/dede-live.service.d/ci-console.conf
           # CI-only: names resolve on the device (QEMU forwards DNS to the runner).
           cat > config/includes.chroot/etc/systemd/system/dede-ci-dns.service <<'UNIT'
           [Unit]
