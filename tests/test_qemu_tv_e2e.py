@@ -209,7 +209,8 @@ def _signed_in_post(self, state, body):
         return self.reply(303, location="/apply/" + "8" * 32 + "?back=/system")
     if self.path == "/system/devmode/on":
         if form.get("password") != state["password"]:
-            return self.reply(200, "Das Passwort stimmt nicht.")
+            return self.reply(200, '<p class="msg" role="alert">Şifre yanlış.</p>'
+                                   '<form method="post" action="/system/devmode/on">')
         state["devmode"], state["dev_key"] = True, "-----BEGIN OPENSSH PRIVATE KEY-----\nx\n"
         return self.reply(303, location="/apply/" + "e" * 31 + "1" + "?back=/system")
     if self.path == "/system/devmode/key/" + "e" * 31 + "1":

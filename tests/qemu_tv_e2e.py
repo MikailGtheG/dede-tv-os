@@ -337,9 +337,7 @@ def run(guest):
           serial_contains("DEDE_GUARD: IPTV source reachable again", timeout=180)
           and serial_contains("DEDE_CI_NOTICE: online visible=True", timeout=30))
     check("own-channel-stays", wait_for(guest, "outage-stays-05", "dedefilm", timeout=20))
-    after_film_start()
-    guest.key("1", settle=0.5)
-    if not check("outage-back-to-01", wait_for(guest, "outage-back-01", "trt1", timeout=120)):
+    if not check("outage-back-to-01", back_to_01(guest, "outage-back-01")):
         return steps
     # The CI guest now freezes Kodi (SIGSTOP): process alive, picture stuck.
     # The watchdog must restart it and channel 01 must return by itself.
@@ -359,9 +357,7 @@ def run(guest):
     check("link-up-noted",
           wait_serial_count("DEDE_GUARD: IPTV source reachable again", back + 1, timeout=180)
           and wait_for(guest, "link-up-stays-05", "dedefilm", timeout=20))
-    after_film_start()
-    guest.key("1", settle=0.5)
-    check("link-back-to-01", wait_for(guest, "link-back-01", "trt1", timeout=120))
+    check("link-back-to-01", back_to_01(guest, "link-back-01"))
     # P2: local 24/7 channel "Dede Film" on 05 (three 40 s films).
     time.sleep(6)
     guest.key("5", settle=0.5)
@@ -949,7 +945,8 @@ def admin_devmode_on(session):
     private key once. Returns (request id, key) or None."""
     cookies, csrf = session
     _, _, page, _ = admin_request("POST", "/system/devmode/on", {"csrf": csrf, "password": "falsch"}, cookies)
-    if "Das Passwort stimmt nicht." not in page:
+    # Language-independent (the console may be in Turkish by now).
+    if 'role="alert"' not in page or 'action="/system/devmode/on"' not in page:
         print("DEDE_E2E: devmode: wrong password was not refused", flush=True)
         return None
     status, location, _, _ = admin_request(
@@ -1350,12 +1347,20 @@ def wait_serial_count(needle, minimum, timeout=60):
     return True
 
 
-def after_film_start():
-    """Wait until the next 40 s film on 05 has started: a key pressed in the
-    very second a film ends can lose against the guard opening the next one."""
+def back_to_01(guest, step):
+    """The viewer leaves 05 with "1". A key pressed in the second a film on
+    05 ends loses against the guard opening the next film (seen under
+    emulation, where a film can hang at its end); the viewer presses again."""
     started = serial_count("DEDE_VIRTUAL: Dede Film ->")
     wait_serial_count("DEDE_VIRTUAL: Dede Film ->", started + 1, timeout=60)
     time.sleep(3)
+    guest.key("1", settle=0.5)
+    if wait_for(guest, step, "trt1", timeout=90):
+        return True
+    print(f"DEDE_E2E: {guest.label}: pressing 1 again (film hand-over)", flush=True)
+    time.sleep(10)
+    guest.key("1", settle=0.5)
+    return wait_for(guest, f"{step}-again", "trt1", timeout=90)
 
 
 def virtual_positions_ok(minimum, timeout=60):
