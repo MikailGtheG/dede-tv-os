@@ -8,7 +8,10 @@ ConditionPathExists=/etc/dede-tv/dyndns.conf
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/python3 /usr/local/libexec/dede-dyndns
-DynamicUser=yes
+# Own system user, not DynamicUser=: a dynamic user's preserved runtime
+# directory is not where the console looks for status.json.
+User=dede-dyndns
+Group=dede-dyndns
 # The update URL (with its token) stays root-only; systemd hands it over.
 LoadCredential=dyndns:/etc/dede-tv/dyndns.conf
 RuntimeDirectory=dede-dyndns
