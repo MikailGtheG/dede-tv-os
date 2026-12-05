@@ -446,7 +446,7 @@ def run(guest):
     session = admin_session()
     check("web-remote-channel-up", session is not None and web_key(session, "channel-up")
           and wait_for(guest, "web-ch-up", "kanald", timeout=SWITCH_TIMEOUT))
-    check("web-live-picture", session is not None and live_picture(session))
+    check("web-live-picture", session is not None and live_picture(session, guest))
     # Last, as it could switch the guest off: the power key of a USB keyboard.
     check("usb-power-key-ignored", usb_power_ignored(guest))
     return steps
@@ -1041,24 +1041,22 @@ def live_frame(cookies):
         connection.close()
 
 
-def live_picture(session):
+def live_picture(session, guest):
     """The live picture follows the TV: a frame before and after OK opens
     the channel list differ (the video itself may stand still under TCG).
     Both are 640 px wide JPEGs."""
     cookies, _ = session
     before = live_frame(cookies)
-    pressed = web_key(session, "ok")
-    time.sleep(4)
+    pressed = web_key(session, "ok") and wait_for(guest, "web-ok-list", "kanald", mode="overlay", timeout=20)
     after = live_frame(cookies)
-    web_key(session, "back")
-    time.sleep(2)
+    closed = web_key(session, "back") and wait_for(guest, "web-back-closes", "kanald", timeout=20)
     frames = [before, after]
     for name, (_, _, data) in zip(("live-before", "live-list"), frames):
         if data.startswith(b"\xff\xd8"):
             print(f"DEDE_E2E_SHOT: {name} {base64.b64encode(data).decode()}", flush=True)
     sizes = [jpeg_size(data) for _, _, data in frames]
     print(f"DEDE_E2E: admin: live picture {[(s, t, len(d)) for s, t, d in frames]} sizes {sizes}", flush=True)
-    return (pressed and all(s == 200 and t == "image/jpeg" for s, t, _ in frames)
+    return (pressed and closed and all(s == 200 and t == "image/jpeg" for s, t, _ in frames)
             and all(size and size[0] == 640 and 300 <= size[1] <= 480 for size in sizes)
             and before[2] != after[2])
 

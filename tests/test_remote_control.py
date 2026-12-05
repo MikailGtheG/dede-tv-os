@@ -117,8 +117,8 @@ class RemoteTests(unittest.TestCase):
             sender.sendto(message, str(path))
             remote.pressed()
         self.assertEqual(remote.kodi.volume, 60)
-        self.assertEqual([p for m, p in remote.kodi.calls if m == "Input.ExecuteAction"],
-                         [{"action": "channelup"}, {"action": "number6"}])
+        self.assertEqual([p["button"] for m, p in remote.kodi.calls if m == "Input.ButtonEvent"],
+                         ["pageup", "six"])
         remote.kodi.calls.clear()
         remote.presses.clear()
         for _ in range(30):

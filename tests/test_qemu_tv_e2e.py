@@ -464,7 +464,8 @@ class E2ESelfTest(unittest.TestCase):
                                       "channels": [], "films": [], "devices": {}, "peer": None,
                                       "on_apply": tv.restart_after_apply,
                                       "on_volume": lambda m: setattr(tv, "volume_max", m),
-                                      "on_key": lambda a: tv.key("pgup") if a == "channel-up" else None}
+                                      "on_key": lambda a: tv.key({"channel-up": "pgup", "ok": "ret", "back": "esc"}[a])
+                                      if a in ("channel-up", "ok", "back") else None}
             threading.Thread(target=admin.serve_forever, daemon=True).start()
             try:
                 with patch.object(e2e.time, "sleep"), \
