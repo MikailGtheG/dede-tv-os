@@ -226,7 +226,12 @@ class FakeTv:
         self.serial = serial
         self.pause_flag = pause_flag
         self.outage = False
-        self.recover_at = None
+        self.offline = False
+        self.back_at = None
+        self.source_ticks = 0
+        self.link = True
+        self.recovered = False
+        self.hang_done = False
         self.hang_at = None
         self.last_playing = None
         self.film_frames = 0
@@ -291,15 +296,11 @@ class FakeTv:
             self.down = False
             if self.broken == "restart-loses-channel":
                 self.index = 0
-        if self.pause_flag and os.path.exists(self.pause_flag):
-            self.outage, self.recover_at = True, None
-        elif self.outage and self.broken != "no-recovery":
-            if self.recover_at is None:
-                self.recover_at = self.frames + 2
-            if self.frames >= self.recover_at:
-                self.outage = False
-                if self.broken != "no-watchdog":
-                    self.hang_at = self.frames + 4
+        self.source_tick()
+        # CI guest: freeze Kodi once the source is back and 01 plays.
+        if self.recovered and not self.hang_done and ORDER[self.index] == "trt1" \
+                and self.broken != "no-watchdog":
+            self.hang_done, self.hang_at = True, self.frames + 4
         if self.hang_at is not None and self.frames == self.hang_at:
             self.down = True
         if self.hang_at is not None and self.frames == self.hang_at + 2:
@@ -342,6 +343,39 @@ class FakeTv:
                 if self.serial:
                     with open(self.serial, "a") as log:
                         log.write("DEDE_GUARD: channel id 7 not playing (external stream unavailable)\n")
+
+    def source_tick(self):
+        """The guard's view of the IPTV source; also runs while the E2E
+        waits for serial lines (time passes without screen captures)."""
+        self.source_ticks += 1
+        source_down = not self.link or (self.pause_flag and os.path.exists(self.pause_flag))
+        if source_down and not self.offline and not (self.home or self.down):
+            # The guard: source unreachable, an own channel (05) instead.
+            self.offline, self.back_at = True, None
+            self.serial_line("DEDE_GUARD: IPTV source unreachable")
+            if self.broken != "no-notice":
+                self.serial_line("DEDE_CI_NOTICE: offline visible=True")
+            if self.broken == "no-fallback":
+                self.outage = True
+            else:
+                self.fall_back()
+        elif self.offline and source_down and ORDER[self.index] != "dedefilm" \
+                and self.broken != "no-fallback":
+            self.fall_back()  # a channel chosen during the outage
+        elif self.offline and not source_down:
+            if self.back_at is None:
+                self.back_at = self.source_ticks + 2
+            if self.source_ticks >= self.back_at and self.broken != "no-recovery":
+                self.offline, self.outage = False, False
+                self.serial_line("DEDE_GUARD: IPTV source reachable again")
+                self.serial_line("DEDE_CI_NOTICE: online visible=True")
+                if self.broken == "switches-back":
+                    self.index = 0
+                self.recovered = True
+
+    def fall_back(self):
+        self.index = ORDER.index("dedefilm")
+        self.serial_line("DEDE_GUARD: playing own channel id 9 instead of channel id 1")
 
     def remote_key(self, qcode):
         """A key on the USB "remote": learned keys act, others do nothing."""
@@ -422,6 +456,8 @@ def serve(sock_path, tv, stop, ready):
                 tv.key(arg)
             elif command == "screendump":
                 Path(arg).write_bytes(tv.frame())
+            elif command == "set_link":
+                tv.link = arg.endswith(" on")
             elif command == "device_add" and "usb-kbd" in arg:
                 tags = ":seat:power-switch:" if tv.broken == "usb-power-off" else ":seat:uaccess:"
                 tv.serial_line(f"DEDE_CI_USB_INPUT: /dev/input/event9 tags={tags}")
@@ -490,7 +526,7 @@ class E2ESelfTest(unittest.TestCase):
                                       if a in ("channel-up", "ok", "back") else None}
             threading.Thread(target=admin.serve_forever, daemon=True).start()
             try:
-                with patch.object(e2e.time, "sleep"), \
+                with patch.object(e2e.time, "sleep", side_effect=lambda _: tv.source_tick()), \
                      patch.object(e2e, "FIRST_PICTURE_TIMEOUT", 0), \
                      patch.object(e2e, "SWITCH_TIMEOUT", 0), \
                      patch.object(e2e, "RESTART_TIMEOUT", 3000), \
@@ -635,12 +671,26 @@ class E2ESelfTest(unittest.TestCase):
 
     def test_missing_outage_recovery_is_caught(self):
         steps = dict(self.run_against(FakeTv(broken="no-recovery")))
-        self.assertTrue(steps["outage-detected"])
-        self.assertFalse(steps["outage-recovers-01"])
+        self.assertTrue(steps["outage-plays-own-channel"])
+        self.assertFalse(steps["source-back-noted"])
+
+    def test_outage_without_own_channel_is_caught(self):
+        steps = dict(self.run_against(FakeTv(broken="no-fallback")))
+        self.assertFalse(steps["outage-plays-own-channel"])
+
+    def test_missing_outage_notice_is_caught(self):
+        steps = dict(self.run_against(FakeTv(broken="no-notice")))
+        self.assertTrue(steps["outage-plays-own-channel"])
+        self.assertFalse(steps["outage-notice-shown"])
+
+    def test_switching_back_by_itself_is_caught(self):
+        steps = dict(self.run_against(FakeTv(broken="switches-back")))
+        self.assertTrue(steps["source-back-noted"])
+        self.assertFalse(steps["own-channel-stays"])
 
     def test_missing_hang_recovery_is_caught(self):
         steps = dict(self.run_against(FakeTv(broken="no-watchdog")))
-        self.assertTrue(steps["outage-recovers-01"])
+        self.assertTrue(steps["outage-back-to-01"])
         self.assertFalse(steps["hang-watchdog-recovers-01"])
 
     def test_wait_for_rejects_transient_stock_kodi_before_valid_tv(self):

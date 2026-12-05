@@ -141,7 +141,7 @@ jobs:
       - name: Package pinned experimental Dede TV skin
         shell: bash
         env:
-          DEDE_SKIN_SHA: 773238b0c16617787f547108a3942f228da09f27
+          DEDE_SKIN_SHA: 6d6d8736ed63e99d325c1a6a26833e44a3fa5579
           DEDE_ESTUARY_SHA: d1a1d48c3cb3722d39264ffdd8132f755ffecd27
         run: |
           set -euo pipefail
@@ -579,10 +579,27 @@ jobs:
               journalctl -b -u dede-tv-autoplay -u dede-kodi-skin -o cat --no-pager | tail -25 | redact | sed 's/^/DEDE_CI_CRASH: units| /'
               grep -a '(EE)' /home/dede/.local/share/xorg/Xorg.0.log 2>/dev/null | tail -10 | sed 's/^/DEDE_CI_CRASH: xorg| /'
             } > /dev/ttyS0 2>&1
-            # Hang simulation for the watchdog step: once the guard reports a
-            # recovered stream (the E2E outage step), freeze Kodi (SIGSTOP).
+            # Hang simulation for the watchdog step: once the source is back
+            # after the E2E outage step and the viewer chose 01 again, freeze
+            # Kodi (SIGSTOP).
             for _ in $(seq 1 500); do
-              if journalctl -b -u dede-tv-guard -o cat --no-pager | grep -q 'recovered after'; then
+              if journalctl -b -u dede-tv-guard -o cat --no-pager | grep -q 'IPTV source reachable again' \
+                  && python3 - <<'PY3'
+          import sys, time
+          sys.path.insert(0, "/usr/local/lib/dede-tv")
+          from dede_kodi_rpc import Connection
+          # One connection for the whole wait (see dede-ci-virtual-check).
+          connection = Connection()
+          deadline = time.monotonic() + 600
+          while time.monotonic() < deadline:
+              item = connection.call("Player.GetItem", {"playerid": 1, "properties": ["channelnumber"]}, timeout=8)
+              connection.notifications()
+              if ((item or {}).get("item") or {}).get("channelnumber") == 1:
+                  raise SystemExit(0)
+              time.sleep(2)
+          raise SystemExit(1)
+          PY3
+              then
                 sleep 10
                 pkill -STOP -x kodi.bin && echo 'DEDE_CI_HANG: kodi.bin frozen (SIGSTOP)' > /dev/ttyS0
                 sleep 240
@@ -654,11 +671,21 @@ jobs:
               stamp = datetime.strptime(line[:23], "%Y-%m-%d %H:%M:%S.%f").timestamp()
               film, _, rest = line.split("DEDE_VIRTUAL: Dede Film -> ", 1)[1].partition(" @ ")
               return film.strip(), float(rest.strip().rstrip("s")), stamp
-          checked, last_summary = None, None
+          checked, last_summary, last_notice = None, None, ""
           epg_ok, epg_logged = False, 0.0
           while True:
               time.sleep(2)
               try:
+                  # The offline/online notice the skin shows top right.
+                  notice = (rpc("XBMC.GetInfoLabels", {"labels": ["Window(Home).Property(dede.notice)"]})
+                            or {}).get("Window(Home).Property(dede.notice)") or ""
+                  if notice != last_notice:
+                      last_notice = notice
+                      if notice:
+                          shown = (rpc("XBMC.GetInfoBooleans", {"booleans": ["Window.IsVisible(1151)"]})
+                                   or {}).get("Window.IsVisible(1151)")
+                          with open("/dev/ttyS0", "w") as console:
+                              console.write(f"DEDE_CI_NOTICE: {notice} visible={shown}\n")
                   players = rpc("Player.GetActivePlayers") or []
                   if not any(p.get("type") == "video" for p in players):
                       continue
@@ -975,6 +1002,11 @@ jobs:
           # Version shown in the console and compared by dede-update.
           if [ -n "$DEDE_RELEASE" ]; then version="${DEDE_RELEASE#v}"; else version="0.0.0-ci.$GITHUB_RUN_NUMBER"; fi
           printf '%s\n' "$version" > config/includes.chroot/usr/share/dede-tv/version
+          # The test key's private half is public (tests/keys): releases must
+          # not accept updates signed with it.
+          if [ -n "$DEDE_RELEASE" ]; then
+            rm -f config/includes.chroot/usr/share/dede-tv/update-keys/dede-test.pem
+          fi
           sh build-image.sh
           test -s live-image-amd64.hybrid.iso
           sha256sum live-image-amd64.hybrid.iso > SHA256SUMS
@@ -1002,11 +1034,6 @@ jobs:
           grep -Eq -- '(^|[[:space:]])-b[[:space:]]|(^|[[:space:]])-e[[:space:]]' iso-boot-options.txt
           # Both firmware modes are mandatory for the target hardware profile.
           grep -Eq -- '(^|[[:space:]])-b[[:space:]]' iso-boot-options.txt
-          # The test key's private half is public (tests/keys): releases must
-          # not accept updates signed with it.
-          if [ -n "$DEDE_RELEASE" ]; then
-            rm -f config/includes.chroot/usr/share/dede-tv/update-keys/dede-test.pem
-          fi
           grep -Eq -- '(^|[[:space:]])-e[[:space:]]' iso-boot-options.txt
           # Unattended boot (both menus time out) and the data partition.
           xorriso -osirrox on -indev live-image-amd64.hybrid.iso \
@@ -1108,7 +1135,7 @@ jobs:
               -audiodev none,id=ci_audio \
               -device ich9-intel-hda \
               -device hda-duplex,audiodev=ci_audio \
-              -nic "user,model=e1000e,ipv6-prefix=2001:db8:1::,ipv6-prefixlen=64,hostfwd=tcp:127.0.0.1:$admin_port-:8080,hostfwd=udp:127.0.0.1:$wg_port-:51820" \
+              -nic "user,id=net0,model=e1000e,ipv6-prefix=2001:db8:1::,ipv6-prefixlen=64,hostfwd=tcp:127.0.0.1:$admin_port-:8080,hostfwd=udp:127.0.0.1:$wg_port-:51820" \
               -monitor "unix:$monitor,server=on,wait=off" -serial stdio \
               -qmp "unix:$PWD/boot-logs/$mode.qmp.sock,server=on,wait=off" \
               -device qemu-xhci,id=xhci \
@@ -1374,7 +1401,7 @@ jobs:
             -audiodev none,id=ci_audio \
             -device ich9-intel-hda \
             -device hda-duplex,audiodev=ci_audio \
-            -nic "user,model=e1000e,hostfwd=tcp:127.0.0.1:18083-:8080" \
+            -nic "user,id=net0,model=e1000e,hostfwd=tcp:127.0.0.1:18083-:8080" \
             -monitor "unix:$monitor,server=on,wait=off" -serial stdio \
             -device ich9-ahci,id=ahci \
             -drive if=none,id=disk,format=raw,file="$disk" \
@@ -1649,6 +1676,13 @@ jobs:
               exit 1
             }
           done
+          # Releases trust only the production key; CI images also the test
+          # key their update tests sign with.
+          if [ -n "$DEDE_RELEASE" ]; then
+            ! unsquashfs -lls "$squashfs" usr/share/dede-tv/update-keys/dede-test.pem | grep -q dede-test.pem
+          else
+            unsquashfs -cat "$squashfs" usr/share/dede-tv/update-keys/dede-test.pem >/dev/null
+          fi
           unsquashfs -cat "$squashfs" etc/passwd | grep -q '^dede:'
           unsquashfs -cat "$squashfs" etc/systemd/system/dede-kodi.service | grep -aFq 'ExecStart=/bin/sh /usr/local/bin/dede-kodi-kiosk'
           unsquashfs -cat "$squashfs" etc/systemd/system/dede-tv-resume.service | grep -aFq 'ConditionFileIsExecutable=/usr/local/bin/dede-tv-core'
@@ -1676,13 +1710,6 @@ jobs:
           if missing:
               raise SystemExit("Missing installed TV packages: " + ", ".join(missing))
           Path("installed-packages.txt").write_text("\n".join(packages) + "\n")
-          # Releases trust only the production key; CI images also the test
-          # key their update tests sign with.
-          if [ -n "$DEDE_RELEASE" ]; then
-            ! unsquashfs -lls "$squashfs" usr/share/dede-tv/update-keys/dede-test.pem | grep -q dede-test.pem
-          else
-            unsquashfs -cat "$squashfs" usr/share/dede-tv/update-keys/dede-test.pem >/dev/null
-          fi
           print(f"Installed packages: {len(packages)}")
           for prefix in ("apache2", "mysql-server", "postgresql", "openssh-server"):
               matches = [p for p in packages if p == prefix or p.startswith(prefix + "-")]
@@ -1743,6 +1770,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ env.DEDE_RELEASE }}
+          SIGNING_KEY: ${{ secrets.DEDE_UPDATE_SIGNING_KEY }}
         run: |
           set -euo pipefail
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[a-z0-9.]+)?$ ]]
@@ -1782,7 +1810,6 @@ jobs:
           Signed with the production key (release.json.sig); check the download against SHA256SUMS.
           Install: write the ISO with balenaEtcher (or dd) to the SSD or USB stick of
           the TV computer and start from it. The first start adds the data partition
-          SIGNING_KEY: ${{ secrets.DEDE_UPDATE_SIGNING_KEY }}
           on the same disk and restarts once.
           EOF
           gh release create "$TAG" "$name" SHA256SUMS release.json release.json.sig --repo "$GITHUB_REPOSITORY" \

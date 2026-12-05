@@ -13,8 +13,11 @@ Drives the guest only through its virtual keyboard (QEMU monitor
   7. Digit 6 switches directly to channel 06
   8. After a Kodi crash (killed by the CI guest) channel 06 returns alone
   9. Dead channel 90: Dede no-picture screen, guard notices, OK plays 01
- 10. Source outage (HTTP 503): picture interrupted, returns alone
+ 10. Source outage (HTTP 503): own channel 05 plays by itself, a channel
+     chosen meanwhile falls back to 05, the loss and the return are noted
+     and 05 stays until the viewer chooses 01
  11. Kodi hung (SIGSTOP by the CI guest): watchdog restart, 01 returns
+ 11a. Network link down: 05 again until the link is back, then 01 by key
  12. Local 24/7 channel 05: plays at the scheduled position, continues
      with the next film, and its time runs on while the viewer is away
  13. No capture shows a stock Kodi dialog or splash
@@ -45,7 +48,7 @@ import check_qemu_channel as channel_check  # noqa: E402
 from check_qemu_tv_visual import classify as stock_kodi_check, read_ppm  # noqa: E402
 
 FIRST_PICTURE_TIMEOUT = int(os.environ.get("DEDE_E2E_FIRST_PICTURE_TIMEOUT", "240"))
-TOTAL_STEPS = 57
+TOTAL_STEPS = 64
 HANG_TIMEOUT = int(os.environ.get("DEDE_E2E_HANG_TIMEOUT", "420"))
 PAUSE_FLAG = os.environ.get("DEDE_E2E_PAUSE_FLAG", "/tmp/dede-iptv-outage")
 SERIAL_LOG = os.environ.get("DEDE_E2E_SERIAL_LOG", "/dev/null")
@@ -302,23 +305,59 @@ def run(guest):
         "DEDE_GUARD: channel id", "external stream unavailable", timeout=30))
     guest.key("ret", settle=1)
     check("home-list-plays-01", wait_for(guest, "home-ok-01", "trt1"))
-    # Network outage: the source answers 503 until the flag is removed.
+    # Source outage (503 until the flag is removed): the TV must switch to an
+    # own channel (05) by itself, note the loss top right, keep 05 when the
+    # source is back and only note that. The viewer then returns with "1".
     time.sleep(6)
     flag = Path(PAUSE_FLAG)
+    notices = serial_count("DEDE_CI_NOTICE: offline visible=True")
+    own = serial_count("DEDE_GUARD: playing own channel")
     try:
         flag.touch()
-        outage = wait_for(guest, "outage", "trt1", mode="not", timeout=120)
-        time.sleep(10)
+        fallback = wait_for(guest, "outage-own-channel", "dedefilm", timeout=240)
+        check("outage-plays-own-channel", fallback
+              and serial_contains("DEDE_GUARD: IPTV source unreachable", timeout=10))
+        check("outage-notice-shown",
+              wait_serial_count("DEDE_CI_NOTICE: offline visible=True", notices + 1, timeout=30))
+        # A channel chosen during the outage cannot play: back to 05 at once.
+        time.sleep(8)
+        guest.key("2", settle=8)
+        check("outage-choice-falls-back",
+              wait_serial_count("DEDE_GUARD: playing own channel", own + 2, timeout=90)
+              and wait_for(guest, "outage-choice-own", "dedefilm", timeout=90)
+              and serial_count("DEDE_CI_NOTICE: offline visible=True") == notices + 1)
     finally:
         # Do not poison later tests when capture/monitor operations fail.
         flag.unlink(missing_ok=True)
-    check("outage-detected", outage)
-    if not check("outage-recovers-01", wait_for(guest, "outage-recovered", "trt1", timeout=240)):
+    check("source-back-noted",
+          serial_contains("DEDE_GUARD: IPTV source reachable again", timeout=180)
+          and serial_contains("DEDE_CI_NOTICE: online visible=True", timeout=30))
+    check("own-channel-stays", wait_for(guest, "outage-stays-05", "dedefilm", timeout=20))
+    time.sleep(4)
+    guest.key("1", settle=0.5)
+    if not check("outage-back-to-01", wait_for(guest, "outage-back-01", "trt1", timeout=120)):
         return steps
     # The CI guest now freezes Kodi (SIGSTOP): process alive, picture stuck.
     # The watchdog must restart it and channel 01 must return by itself.
     if not check("hang-watchdog-recovers-01", wait_restart(guest, "trt1", timeout=HANG_TIMEOUT)):
         return steps
+    # No network at all (cable out): 05 again, and the TV notes the return.
+    time.sleep(10)
+    lost = serial_count("DEDE_GUARD: IPTV source unreachable")
+    back = serial_count("DEDE_GUARD: IPTV source reachable again")
+    guest.hmp("set_link net0 off")
+    try:
+        check("link-down-plays-own-channel",
+              wait_for(guest, "link-down-own", "dedefilm", timeout=240)
+              and wait_serial_count("DEDE_GUARD: IPTV source unreachable", lost + 1, timeout=10))
+    finally:
+        guest.hmp("set_link net0 on")
+    check("link-up-noted",
+          wait_serial_count("DEDE_GUARD: IPTV source reachable again", back + 1, timeout=180)
+          and wait_for(guest, "link-up-stays-05", "dedefilm", timeout=20))
+    time.sleep(4)
+    guest.key("1", settle=0.5)
+    check("link-back-to-01", wait_for(guest, "link-back-01", "trt1", timeout=120))
     # P2: local 24/7 channel "Dede Film" on 05 (three 40 s films).
     time.sleep(6)
     guest.key("5", settle=0.5)
@@ -459,7 +498,7 @@ def run(guest):
     return steps
 
 
-PERSISTENCE_STEPS = 19
+PERSISTENCE_STEPS = 22
 # More than the console's 128 MB memory limit; content does not matter.
 LARGE_FILM = bytes(200 * 1024 * 1024)
 IN_USE = "DEDE_DATA: nothing to do: data partition in use"
@@ -534,6 +573,25 @@ def run_persistence(guest):
                               timeout=900))
     check("rollback-tv-plays-02", wait_for(guest, "rollback-02", "atv", timeout=FIRST_PICTURE_TIMEOUT,
                                            interval=6) and update_failure_reported())
+    # Start without network: the TV must come up on an own channel (05),
+    # never on an empty screen, and note when the source is back.
+    session = admin_session()
+    restarts = serial_count(IN_USE)
+    lost = serial_count("DEDE_GUARD: IPTV source unreachable")
+    back = serial_count("DEDE_GUARD: IPTV source reachable again")
+    rebooting = session is not None and request_reboot(session)
+    guest.hmp("set_link net0 off")
+    try:
+        check("offline-boot-restarts", rebooting and wait_serial_count(IN_USE, restarts + 1, timeout=900))
+        check("offline-boot-plays-own-channel",
+              wait_for(guest, "offline-boot-05", "dedefilm", timeout=FIRST_PICTURE_TIMEOUT + 180,
+                       interval=6)
+              and wait_serial_count("DEDE_GUARD: IPTV source unreachable", lost + 1, timeout=10))
+    finally:
+        guest.hmp("set_link net0 on")
+    check("offline-boot-source-back",
+          wait_serial_count("DEDE_GUARD: IPTV source reachable again", back + 1, timeout=180)
+          and wait_for(guest, "offline-boot-stays-05", "dedefilm", timeout=20))
     return steps
 
 
