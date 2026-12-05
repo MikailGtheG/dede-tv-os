@@ -19,7 +19,7 @@ FPS = 5
 WIDTH = 640
 QUALITY = 10  # ffmpeg -q:v, 2 (best) .. 31
 IDLE_S = 10
-WAIT_S = 5
+WAIT_S = 8  # the first frame after a start can take a few seconds
 RESTART_S = 2
 MAX_CLIENTS = 8
 MAX_FRAME = 2 * 1024 * 1024
@@ -32,7 +32,7 @@ def log(message):
 def command():
     return [FFMPEG, "-nostdin", "-loglevel", "error", "-f", "x11grab", "-draw_mouse", "0",
             "-framerate", str(FPS), "-i", DISPLAY, "-vf", f"scale={WIDTH}:-2",
-            "-q:v", str(QUALITY), "-f", "mjpeg", "-"]
+            "-q:v", str(QUALITY), "-flush_packets", "1", "-f", "mjpeg", "-"]
 
 
 def split_frames(buffer):
