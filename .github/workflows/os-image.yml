@@ -103,7 +103,7 @@ jobs:
       - name: Build pinned administration console
         shell: bash
         env:
-          DEDE_WEB_SHA: 84ecc3b2a0d99da9bfa3140544e8a55967e7720e
+          DEDE_WEB_SHA: 3c661606d404263fa3816bf708f5c312a918f4b0
         run: |
           set -euo pipefail
           mkdir -p /tmp/dede-web-source
@@ -471,6 +471,22 @@ jobs:
           (
             journalctl -f -n0 -u dede-dyndns.service -o cat --no-pager \
               | redact | sed -u 's/^/DEDE_CI_DYNDNS: /' > /dev/ttyS0
+          ) &
+          (
+            # USB keyboards and remotes, with the udev tags logind goes by.
+            seen=''
+            while true; do
+              for node in /dev/input/event*; do
+                case " $seen " in *" $node "*) continue ;; esac
+                props=$(udevadm info -q property -n "$node" 2>/dev/null) || continue
+                printf '%s\n' "$props" | grep -qx 'ID_BUS=usb' || continue
+                printf '%s\n' "$props" | grep -qx 'ID_INPUT_KEY=1' || continue
+                seen="$seen $node"
+                tags=$(printf '%s\n' "$props" | sed -n 's/^CURRENT_TAGS=//p')
+                echo "DEDE_CI_USB_INPUT: $node tags=${tags:-none}" > /dev/ttyS0
+              done
+              sleep 3
+            done
           ) &
           (
             seen=''

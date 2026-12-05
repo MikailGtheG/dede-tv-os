@@ -45,7 +45,7 @@ import check_qemu_channel as channel_check  # noqa: E402
 from check_qemu_tv_visual import classify as stock_kodi_check, read_ppm  # noqa: E402
 
 FIRST_PICTURE_TIMEOUT = int(os.environ.get("DEDE_E2E_FIRST_PICTURE_TIMEOUT", "240"))
-TOTAL_STEPS = 50
+TOTAL_STEPS = 54
 HANG_TIMEOUT = int(os.environ.get("DEDE_E2E_HANG_TIMEOUT", "420"))
 PAUSE_FLAG = os.environ.get("DEDE_E2E_PAUSE_FLAG", "/tmp/dede-iptv-outage")
 SERIAL_LOG = os.environ.get("DEDE_E2E_SERIAL_LOG", "/dev/null")
@@ -422,6 +422,8 @@ def run(guest):
     # keyboard, the monitor's sendkey keeps using the PS/2 keyboard.
     guest.hmp("device_add usb-kbd,id=remote,bus=xhci.0,display=video0")
     time.sleep(8)
+    check("usb-not-a-power-switch", serial_contains("DEDE_CI_USB_INPUT:", timeout=30)
+          and not usb_power_switch())
     session = admin_session()
     check("remote-learn-volume-up", session is not None and admin_learn(session, guest, "volume-up", "f1"))
     check("remote-learn-channel-up", session is not None and admin_learn(session, guest, "channel-up", "f2"))
@@ -440,6 +442,13 @@ def run(guest):
     guest.remote_key("pgdn")
     time.sleep(8)
     check("remote-unassigned-key-ignored", wait_for(guest, "remote-unassigned", "atv", timeout=10))
+    # Remote in the browser: a press from the console and the live picture.
+    session = admin_session()
+    check("web-remote-channel-up", session is not None and web_key(session, "channel-up")
+          and wait_for(guest, "web-ch-up", "kanald", timeout=SWITCH_TIMEOUT))
+    check("web-live-picture", session is not None and live_picture(session, guest))
+    # Last, as it could switch the guest off: the power key of a USB keyboard.
+    check("usb-power-key-ignored", usb_power_ignored(guest))
     return steps
 
 
@@ -972,6 +981,84 @@ def admin_page_contains(session, path, text, timeout=0):
             print(f"DEDE_E2E: admin: {path} without {text!r} ({status}): {shown}", flush=True)
             return False
         time.sleep(10)
+
+
+def usb_power_switch():
+    """True if a USB key device still carries logind's power-switch tag."""
+    try:
+        text = Path(SERIAL_LOG).read_bytes().decode("utf-8", "replace")
+    except OSError:
+        return True
+    lines = re.findall(r"DEDE_CI_USB_INPUT: (\S+) tags=(\S*)", text)
+    print(f"DEDE_E2E: usb input devices {lines}", flush=True)
+    return any("power-switch" in tags for _, tags in lines)
+
+
+def usb_power_ignored(guest):
+    """A second USB keyboard (not the learned, grabbed remote): its power
+    key must not switch the TV off."""
+    try:
+        guest.hmp("device_del remote")
+        guest.hmp("device_add usb-kbd,id=power,bus=xhci.0,display=video0")
+        time.sleep(8)
+        guest.remote_key("power")
+        time.sleep(15)
+        return wait_for(guest, "usb-power", "kanald", timeout=30)
+    except OSError as error:
+        print(f"DEDE_E2E: power key: guest gone ({type(error).__name__})", flush=True)
+        return False
+
+
+def web_key(session, action):
+    cookies, csrf = session
+    status, _, _, _ = admin_request("POST", "/tv/key", {"csrf": csrf, "action": action, "js": "1"}, cookies)
+    print(f"DEDE_E2E: admin: web key {action} {status}", flush=True)
+    return status == 204
+
+
+def jpeg_size(data):
+    """(width, height) from a JPEG's frame header, or None."""
+    if not (data.startswith(b"\xff\xd8") and data.endswith(b"\xff\xd9")):
+        return None
+    for marker in (b"\xff\xc0", b"\xff\xc2"):
+        at = data.find(marker)
+        if at > 0 and len(data) >= at + 9:
+            return int.from_bytes(data[at + 7:at + 9], "big"), int.from_bytes(data[at + 5:at + 7], "big")
+    return None
+
+
+def live_frame(cookies):
+    url = urllib.parse.urlsplit(ADMIN_URL)
+    connection = http.client.HTTPConnection(url.hostname, url.port, timeout=30)
+    try:
+        connection.request("GET", "/tv/frame.jpg",
+                           headers={"Cookie": "; ".join(f"{k}={v}" for k, v in cookies.items())})
+        reply = connection.getresponse()
+        return reply.status, reply.getheader("Content-Type"), reply.read()
+    except OSError as error:
+        return 0, None, str(error).encode()
+    finally:
+        connection.close()
+
+
+def live_picture(session, guest):
+    """The live picture follows the TV: a frame before and after OK opens
+    the channel list differ (the video itself may stand still under TCG).
+    Both are 640 px wide JPEGs."""
+    cookies, _ = session
+    before = live_frame(cookies)
+    pressed = web_key(session, "ok") and wait_for(guest, "web-ok-list", "kanald", mode="overlay", timeout=20)
+    after = live_frame(cookies)
+    closed = web_key(session, "back") and wait_for(guest, "web-back-closes", "kanald", timeout=20)
+    frames = [before, after]
+    for name, (_, _, data) in zip(("live-before", "live-list"), frames):
+        if data.startswith(b"\xff\xd8"):
+            print(f"DEDE_E2E_SHOT: {name} {base64.b64encode(data).decode()}", flush=True)
+    sizes = [jpeg_size(data) for _, _, data in frames]
+    print(f"DEDE_E2E: admin: live picture {[(s, t, len(d)) for s, t, d in frames]} sizes {sizes}", flush=True)
+    return (pressed and closed and all(s == 200 and t == "image/jpeg" for s, t, _ in frames)
+            and all(size and size[0] == 640 and 300 <= size[1] <= 480 for size in sizes)
+            and before[2] != after[2])
 
 
 def admin_volume(session, start, maximum):

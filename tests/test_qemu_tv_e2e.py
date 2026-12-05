@@ -57,6 +57,14 @@ class FakeAdmin(BaseHTTPRequestHandler):
                 return self.reply(200, f'{title} <input type="hidden" name="csrf" value="{"c" * 64}">')
             if self.path == "/iptv":
                 return self.reply(200, state.get("iptv", ""))
+            if self.path == "/tv/frame.jpg" and state["broken"] != "no-live-picture":
+                state["frames"] = state.get("frames", 0) + 1
+                jpeg = (b"\xff\xd8\xff\xc0\x00\x11\x08" + (400).to_bytes(2, "big") + (640).to_bytes(2, "big")
+                        + str(state["frames"]).encode() + b"\xff\xd9")
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.end_headers()
+                return self.wfile.write(jpeg)
             if self.path == "/remote":
                 devices = state["devices"]
                 name = state.get("ipv6_name")
@@ -159,6 +167,9 @@ def _signed_in_post(self, state, body):
     if self.path == "/controls/learn" and form.get("action") in ("volume-up", "channel-up"):
         state["learning"], state["learned"] = form["action"], None
         return self.reply(303, location="/apply/" + "a" * 32 + "?back=/controls")
+    if self.path == "/tv/key" and form.get("js") == "1":
+        state["on_key"](form.get("action"))
+        return self.reply(204)
     if self.path == "/controls/volume" and form.get("max", "").isdigit():
         state["on_volume"](int(form["max"]))
         return self.reply(303, location="/apply/" + "b" * 32 + "?back=/controls")
@@ -325,6 +336,8 @@ class FakeTv:
             self.serial_line(f"DEDE_CI_VOLUME: {self.volume}")
         elif action == "channel-up":
             self.key("pgup")
+        elif qcode == "power" and self.broken == "usb-power-off":
+            self.home, self.index = True, 0  # stand-in for the switched-off TV
         elif action is None and self.broken == "remote-not-taken-over":
             self.key(qcode)
 
@@ -387,6 +400,9 @@ def serve(sock_path, tv, stop, ready):
                 tv.key(arg)
             elif command == "screendump":
                 Path(arg).write_bytes(tv.frame())
+            elif command == "device_add" and "usb-kbd" in arg:
+                tags = ":seat:power-switch:" if tv.broken == "usb-power-off" else ":seat:uaccess:"
+                tv.serial_line(f"DEDE_CI_USB_INPUT: /dev/input/event9 tags={tags}")
             conn.sendall(b"(qemu) ")
     server.close()
 
@@ -447,7 +463,9 @@ class E2ESelfTest(unittest.TestCase):
                                       "on_password": lambda: tv.serial_line("DEDE_CI_ADMIN: tv code cleared"),
                                       "channels": [], "films": [], "devices": {}, "peer": None,
                                       "on_apply": tv.restart_after_apply,
-                                      "on_volume": lambda m: setattr(tv, "volume_max", m)}
+                                      "on_volume": lambda m: setattr(tv, "volume_max", m),
+                                      "on_key": lambda a: tv.key({"channel-up": "pgup", "ok": "ret", "back": "esc"}[a])
+                                      if a in ("channel-up", "ok", "back") else None}
             threading.Thread(target=admin.serve_forever, daemon=True).start()
             try:
                 with patch.object(e2e.time, "sleep"), \
@@ -480,6 +498,16 @@ class E2ESelfTest(unittest.TestCase):
         steps = self.run_against(FakeTv())
         self.assertEqual(len(steps), e2e.TOTAL_STEPS)
         self.assertTrue(all(ok for _, ok in steps), steps)
+
+    def test_usb_power_key_switching_off_is_caught(self):
+        steps = dict(self.run_against(FakeTv(broken="usb-power-off")))
+        self.assertFalse(steps["usb-not-a-power-switch"])
+        self.assertFalse(steps["usb-power-key-ignored"])
+
+    def test_missing_live_picture_is_caught(self):
+        steps = dict(self.run_against(FakeTv(broken="no-live-picture")))
+        self.assertFalse(steps["web-live-picture"])
+        self.assertTrue(steps["web-remote-channel-up"])
 
     def test_dyndns_that_never_runs_is_caught(self):
         with patch.object(e2e.time, "sleep", lambda s: None):

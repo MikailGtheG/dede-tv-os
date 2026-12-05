@@ -33,6 +33,10 @@ fi
 chmod 0755 /usr/local/libexec/dede-remote /usr/local/libexec/dede-start-volume
 ln -sfn ../dede-remote.service \
   /etc/systemd/system/multi-user.target.wants/dede-remote.service
+# Live picture for the remote in the browser (only grabs while watched).
+chmod 0755 /usr/local/libexec/dede-live
+ln -sfn ../dede-live.service \
+  /etc/systemd/system/multi-user.target.wants/dede-live.service
 # DynDNS for IPv6 remote access (only runs when the console set a URL).
 if ! id dede-dyndns >/dev/null 2>&1; then
   useradd --system --user-group --no-create-home --home-dir /nonexistent \

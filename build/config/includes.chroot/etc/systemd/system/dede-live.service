@@ -1,0 +1,37 @@
+[Unit]
+Description=Dede TV live picture for the console's remote in the browser
+After=dede-kodi.service
+
+[Service]
+Type=simple
+# The kiosk's X server (:0) belongs to dede; group dede lets the console
+# connect to live.sock.
+User=dede
+Group=dede
+UMask=0027
+Environment=DISPLAY=:0
+ExecStart=/usr/bin/python3 /usr/local/libexec/dede-live
+Restart=always
+RestartSec=3s
+RuntimeDirectory=dede-live
+RuntimeDirectoryMode=0750
+# The TV picture comes first.
+Nice=10
+CPUWeight=20
+NoNewPrivileges=true
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictNamespaces=true
+LockPersonality=true
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+MemoryMax=128M
+
+[Install]
+WantedBy=multi-user.target
