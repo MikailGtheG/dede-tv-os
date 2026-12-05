@@ -1,10 +1,18 @@
 """Publish to the skin: the administration's setup code and address, and
-the guard's short notice when the internet goes away or comes back."""
+the guard's short notice when the internet goes away or comes back. Also
+keeps the chosen sound output (audio.py) and feeds the console's live
+picture (live.py)."""
+import os
 import re
+import threading
 import time
 
 import xbmc
 import xbmcgui
+import xbmcvfs
+
+import audio
+import live
 
 CODE_FILE = "/run/dede-tv-admin/setup-code"
 PORT = 8080
@@ -48,7 +56,25 @@ def run():
     monitor = xbmc.Monitor()
     home = xbmcgui.Window(HOME_WINDOW)
     shown = None
+    player = xbmc.Player()
+    threading.Thread(target=live.run, args=(monitor, xbmc.RenderCapture, player.isPlayingVideo),
+                     daemon=True).start()
+    tone = os.path.join(xbmcvfs.translatePath("special://temp/"), "dede-test-tone.wav")
+    tested, tick = None, 0
     while not monitor.abortRequested():
+        tick += 1
+        if tick % 2 == 0:
+            try:
+                audio.apply(xbmc.executeJSONRPC, lambda text: xbmc.log(text, xbmc.LOGINFO))
+            except (ValueError, TypeError, AttributeError):
+                pass
+        requested = audio.test_requested(tested)
+        if requested is not None:
+            tested = requested
+            if not os.path.exists(tone):
+                audio.write_tone(tone)
+            xbmc.playSFX(tone, False)
+            xbmc.log("DEDE_AUDIO: test tone", xbmc.LOGINFO)
         code = read_code()
         url = address(xbmc.getIPAddress()) if code else ""
         if (code, url) != shown:

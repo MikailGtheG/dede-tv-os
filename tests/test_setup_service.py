@@ -12,6 +12,8 @@ ROOT = Path(__file__).resolve().parent.parent
 SERVICE = ROOT / "build/config/includes.chroot/usr/share/kodi/addons/service.dede-setup/service.py"
 sys.modules.setdefault("xbmc", types.ModuleType("xbmc"))
 sys.modules.setdefault("xbmcgui", types.ModuleType("xbmcgui"))
+sys.modules.setdefault("xbmcvfs", types.ModuleType("xbmcvfs"))
+sys.path.insert(0, str(SERVICE.parent))
 loader = importlib.machinery.SourceFileLoader("dede_setup_service", str(SERVICE))
 spec = importlib.util.spec_from_loader(loader.name, loader)
 service = importlib.util.module_from_spec(spec)

@@ -43,6 +43,8 @@ Request kinds:
                     MyFRITZ!, "" for none) in /etc/dede-tv/ipv6.conf.
   dyndns            {url}: https update URL with "<ipv6>" (root-only
                     /etc/dede-tv/dyndns.conf); {"url": ""} switches it off.
+  audio             {output}: "auto", "internal" or "hdmi:<card>:<pin>" ->
+                    /etc/dede-tv/audio.conf; Kodi's setup service follows it.
   devmode-on        developer mode: SSH for root with a new key only, from the
                     home network, WireGuard and Tailscale, for 8 hours. The
                     private key is answered once ("key"); only its public half
@@ -118,6 +120,8 @@ IPV6_CONFIG = Path(os.environ.get("DEDE_IPV6_CONFIG", "/etc/dede-tv/ipv6.conf"))
 DYNDNS_CONFIG = Path(os.environ.get("DEDE_DYNDNS_CONFIG", "/etc/dede-tv/dyndns.conf"))
 DYNDNS_BIN = Path(os.environ.get("DEDE_DYNDNS_BIN", "/usr/local/libexec/dede-dyndns"))
 ROUTERS = ("vodafone", "fritzbox")
+AUDIO_CONFIG = Path(os.environ.get("DEDE_AUDIO_CONFIG", "/etc/dede-tv/audio.conf"))
+AUDIO_OUTPUT = re.compile(r"auto|internal|hdmi:[A-Za-z0-9_]{1,16}:[0-9]{1,2}")
 DEVMODE_RUN = Path(os.environ.get("DEDE_DEVMODE_RUN", "/run/dede-devmode"))
 DEVMODE_HOURS = 8
 DEVMODE_UNITS = ("dede-devmode-ssh.service", "dede-devmode-off.timer")
@@ -967,6 +971,14 @@ def apply(request, sync):
         return apply_language(request)
     if request.get("kind") == "restore":
         return apply_restore(request, sync)
+    if request.get("kind") == "audio":
+        output = request.get("output")
+        if set(request) != {"id", "kind", "output"} or not isinstance(output, str) \
+                or not AUDIO_OUTPUT.fullmatch(output):
+            raise Refused("bad-request")
+        write_root_file(AUDIO_CONFIG, f"# Tonausgabe, verwaltet von der Dede TV Verwaltung.\nAUDIO_OUTPUT={output}\n")
+        log(f"sound output {output}")
+        return None
     if request.get("kind") == "devmode-on":
         return devmode_on(request)
     if request.get("kind") == "devmode-off":
