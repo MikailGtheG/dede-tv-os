@@ -103,7 +103,7 @@ jobs:
       - name: Build pinned administration console
         shell: bash
         env:
-          DEDE_WEB_SHA: 6bc4df6bdde27b7250249c30d48dbe2a1f77a067
+          DEDE_WEB_SHA: 5073ce3c80e6bebe676b3632e6b57c15fffbcc04
         run: |
           set -euo pipefail
           mkdir -p /tmp/dede-web-source
