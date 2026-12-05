@@ -27,20 +27,28 @@ RUNTIME = Path(os.environ.get("DEDE_REMOTE_RUNTIME", "/run/dede-remote"))
 INPUT_DIR = Path(os.environ.get("DEDE_REMOTE_INPUT", "/dev/input"))
 
 # Action -> (JSON-RPC method, params); "volume" actions are handled here.
+# Keys go through Kodi's keymap (dede-tv.xml) like a keyboard's, so each
+# window reacts as it does to the keyboard: OK opens the channel list over
+# live TV, Up/Down switch channels there and move in lists.
+def key(button):
+    return ("Input.ButtonEvent", {"button": button, "keymap": "KB"})
+
+
+DIGITS = ("zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine")
 ACTIONS = {
-    "up": ("Input.Up", None),
-    "down": ("Input.Down", None),
-    "left": ("Input.Left", None),
-    "right": ("Input.Right", None),
-    "ok": ("Input.Select", None),
-    "back": ("Input.Back", None),
-    "channel-up": ("Input.ExecuteAction", {"action": "channelup"}),
-    "channel-down": ("Input.ExecuteAction", {"action": "channeldown"}),
+    "up": key("up"),
+    "down": key("down"),
+    "left": key("left"),
+    "right": key("right"),
+    "ok": key("return"),
+    "back": key("escape"),
+    "channel-up": key("pageup"),
+    "channel-down": key("pagedown"),
     "volume-up": None,
     "volume-down": None,
     "mute": ("Application.SetMute", {"mute": "toggle"}),
 }
-ACTIONS.update({f"digit-{n}": ("Input.ExecuteAction", {"action": f"number{n}"}) for n in range(10)})
+ACTIONS.update({f"digit-{n}": key(name) for n, name in enumerate(DIGITS)})
 REPEATING = {"up", "down", "left", "right", "volume-up", "volume-down"}
 VOLUME_STEP = 5
 DEFAULT_START, DEFAULT_MAX = 40, 80

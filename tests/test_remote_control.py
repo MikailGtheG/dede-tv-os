@@ -86,9 +86,11 @@ class RemoteTests(unittest.TestCase):
                                   Event(28, 1), Event(28, 2), Event(30, 1), Event(272, 1),
                                   Event(0, 0, type_=2)]))
         self.assertEqual(remote.kodi.volume, 60)
-        methods = [m for m, _ in remote.kodi.calls if m != "Application.GetProperties"]
-        self.assertEqual(methods, ["Application.SetVolume", "Application.SetVolume",
-                                   "Input.Up", "Input.Up", "Input.Select"])
+        calls = [(m, (p or {}).get("button")) for m, p in remote.kodi.calls
+                 if m != "Application.GetProperties"]
+        self.assertEqual(calls, [("Application.SetVolume", None), ("Application.SetVolume", None),
+                                 ("Input.ButtonEvent", "up"), ("Input.ButtonEvent", "up"),
+                                 ("Input.ButtonEvent", "return")])
 
     def test_error_replies_keep_the_connection(self):
         import dede_kodi_rpc as rpc  # the module dede-remote imports (DEDE_TV_LIB)
@@ -115,8 +117,8 @@ class RemoteTests(unittest.TestCase):
             sender.sendto(message, str(path))
             remote.pressed()
         self.assertEqual(remote.kodi.volume, 60)
-        self.assertEqual([p for m, p in remote.kodi.calls if m == "Input.ExecuteAction"],
-                         [{"action": "channelup"}, {"action": "number6"}])
+        self.assertEqual([p["button"] for m, p in remote.kodi.calls if m == "Input.ButtonEvent"],
+                         ["pageup", "six"])
         remote.kodi.calls.clear()
         remote.presses.clear()
         for _ in range(30):
