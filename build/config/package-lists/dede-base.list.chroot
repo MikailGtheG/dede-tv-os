@@ -15,12 +15,29 @@ kodi-pvr-iptvsimple
 kodi-inputstream-adaptive
 mesa-va-drivers
 mesa-vulkan-drivers
+# Hardware video decoding on Intel: up to 9th generation (e.g. MacBook Pro
+# 2011/2012, HD 3000/4000) and from Broadwell on (thin clients, mini PCs).
+i965-va-driver
+intel-media-va-driver
+# Firmware for common TV computers: Intel and AMD graphics, Intel sound
+# (SOF on newer mini PCs), Realtek network chips, CPU microcode.
+firmware-linux-free
+firmware-intel-graphics
+firmware-intel-sound
+firmware-sof-signed
+firmware-amd-graphics
+firmware-realtek
+firmware-misc-nonfree
+intel-microcode
+amd64-microcode
 alsa-utils
 xserver-xorg-core
 xserver-xorg-video-fbdev
 # Without an input driver Xorg delivers no keyboard/remote events to Kodi.
 xserver-xorg-input-libinput
 xinit
+# xrandr: a laptop shows the TV only, not its own (closed) screen.
+x11-xserver-utils
 systemd-resolved
 # ffprobe measures local 24/7 channel video durations.
 ffmpeg
