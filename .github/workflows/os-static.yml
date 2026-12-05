@@ -236,6 +236,7 @@ jobs:
           python3 -m unittest discover -s tests -p "test_setup_service.py" -v
           python3 -m unittest discover -s tests -p "test_admin_apply.py" -v
           python3 -m unittest discover -s tests -p "test_ui_language.py" -v
+          python3 -m unittest discover -s tests -p "test_ui_sounds.py" -v
           python3 -m unittest discover -s tests -p "test_data_setup.py" -v
           python3 -m unittest discover -s tests -p "test_update.py" -v
           python3 -m unittest discover -s tests -p "test_install.py" -v
