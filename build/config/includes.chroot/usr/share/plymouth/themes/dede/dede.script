@@ -5,8 +5,8 @@ Window.SetBackgroundBottomColor(0.071, 0.071, 0.078);
 
 width = Window.GetWidth();
 height = Window.GetHeight();
-# The design is 1080 lines high; smaller screens get a smaller picture.
-scale = Math.Min(1, height / 1080);
+# The pictures are drawn for 2160 lines (4K); other screens scale them.
+scale = height / 2160;
 
 logo_image = Image("logo.png");
 logo_image = logo_image.Scale(logo_image.GetWidth() * scale, logo_image.GetHeight() * scale);
@@ -18,14 +18,14 @@ word_image = Image("wordmark.png");
 word_image = word_image.Scale(word_image.GetWidth() * scale, word_image.GetHeight() * scale);
 word = Sprite(word_image);
 word.SetX(Window.GetX() + width / 2 - word_image.GetWidth() / 2);
-word.SetY(Window.GetY() + height * 0.42 + 36 * scale);
+word.SetY(Window.GetY() + height * 0.42 + 84 * scale);
 
 dot_image = Image("dot.png");
 dot_image = dot_image.Scale(dot_image.GetWidth() * scale, dot_image.GetHeight() * scale);
 for (i = 0; i < 3; i++) {
   dots[i] = Sprite(dot_image);
-  dots[i].SetX(Window.GetX() + width / 2 + (i - 1) * 28 * scale - dot_image.GetWidth() / 2);
-  dots[i].SetY(Window.GetY() + height * 0.42 + 150 * scale);
+  dots[i].SetX(Window.GetX() + width / 2 + (i - 1) * 56 * scale - dot_image.GetWidth() / 2);
+  dots[i].SetY(Window.GetY() + height * 0.42 + 300 * scale);
   dots[i].SetOpacity(0.25);
 }
 
