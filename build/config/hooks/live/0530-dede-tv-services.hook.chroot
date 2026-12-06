@@ -48,3 +48,7 @@ if [ -f /etc/dede-tv/virtual-channels.conf ]; then
   chown root:dede /etc/dede-tv/virtual-channels.conf
   chmod 0640 /etc/dede-tv/virtual-channels.conf
 fi
+# Data from an older image: back to this image's users before anything reads it.
+chmod 0755 /usr/local/libexec/dede-fix-owners
+ln -sfn ../dede-fix-owners.service \
+  /etc/systemd/system/multi-user.target.wants/dede-fix-owners.service
