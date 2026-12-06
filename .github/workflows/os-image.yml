@@ -1313,7 +1313,8 @@ jobs:
             # Always show the guest timeline (any later check may fail first).
             echo "::group::$mode guest TV timeline"
             grep -aE 'DEDE_CI_KODI:|DEDE_GUARD:|DEDE_AUTOPLAY:|DEDE_WATCHDOG:|DEDE_CI_HANG:|DEDE_CI_CRASH: (channel|kodi)|DEDE_CI_VIRTUAL:|NRestarts' \
-              "boot-logs/$mode.log" | tail -250 || true
+              "boot-logs/$mode.log" \
+              | grep -avE 'timeout waiting for (buffer|render)|stream stalled|checker error' || true
             grep -a 'DEDE_CI_ADMIN_RESTART' "boot-logs/$mode.log" || true
             echo "::endgroup::"
             set -e
