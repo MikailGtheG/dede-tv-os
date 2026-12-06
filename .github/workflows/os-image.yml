@@ -1194,8 +1194,38 @@ jobs:
           PY
             boot_menu_status=$?
             # A boot-menu screenshot cannot demonstrate that the kiosk ran.
-            # Capture the display again after Linux has had time to boot.
-            sleep 65
+            # Capture the display again after Linux has had time to boot;
+            # meanwhile watch for Dede TV's start screen (the E2E reports it).
+            rm -f "boot-logs/$mode-splash-seen.ppm"
+            python3 - "$monitor" "$PWD/boot-logs" "$mode" "$GITHUB_WORKSPACE/tests" <<'PY' || true
+          import socket, sys, time
+          from pathlib import Path
+          sys.path.insert(0, sys.argv[4])
+          from qemu_tv_e2e import is_splash
+          monitor, logs, mode = sys.argv[1:4]
+          shot = Path(logs, f"{mode}-splash.ppm")
+          deadline = time.monotonic() + 65
+          while time.monotonic() < deadline:
+              shot.unlink(missing_ok=True)
+              with socket.socket(socket.AF_UNIX) as sock:
+                  sock.settimeout(5)
+                  sock.connect(monitor)
+                  sock.sendall(f"screendump {shot}\n".encode())
+                  try:
+                      sock.recv(4096)
+                  except TimeoutError:
+                      pass
+              time.sleep(1)
+              try:
+                  if is_splash(shot):
+                      shot.rename(Path(logs, f"{mode}-splash-seen.ppm"))
+                      print("Start screen seen")
+                      break
+              except (OSError, ValueError):
+                  pass
+              time.sleep(2)
+          PY
+            sleep 5
             python3 - "$monitor" "$PWD/boot-logs/$mode-after-boot.ppm" <<'PY'
           import socket
           import sys
@@ -1261,6 +1291,7 @@ jobs:
             # from real screen captures (tests/qemu_tv_e2e.py).
             rm -f /tmp/dede-iptv-outage
             DEDE_E2E_PAUSE_FLAG=/tmp/dede-iptv-outage \
+            DEDE_E2E_SPLASH_SEEN="$PWD/boot-logs/$mode-splash-seen.ppm" \
             DEDE_E2E_SERIAL_LOG="$PWD/boot-logs/$mode.log" \
             DEDE_E2E_ADMIN_URL="http://127.0.0.1:$admin_port" \
             DEDE_E2E_WG_ENDPOINT="127.0.0.1:$wg_port" \

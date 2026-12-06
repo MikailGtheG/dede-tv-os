@@ -4,6 +4,7 @@
 Drives the guest only through its virtual keyboard (QEMU monitor
 "sendkey") and judges every step from real screen captures:
 
+  0. The start screen shows while the device starts
   1. TV starts by itself and shows channel 01 (no key pressed)
   2. CH+ (Page Up) twice -> 02 -> 03, CH- (Page Down) -> 02
   3. Back on live TV keeps the picture (no Kodi navigation)
@@ -54,7 +55,7 @@ import check_qemu_channel as channel_check  # noqa: E402
 from check_qemu_tv_visual import classify as stock_kodi_check, read_ppm  # noqa: E402
 
 FIRST_PICTURE_TIMEOUT = int(os.environ.get("DEDE_E2E_FIRST_PICTURE_TIMEOUT", "240"))
-TOTAL_STEPS = 72
+TOTAL_STEPS = 73
 HANG_TIMEOUT = int(os.environ.get("DEDE_E2E_HANG_TIMEOUT", "420"))
 PAUSE_FLAG = os.environ.get("DEDE_E2E_PAUSE_FLAG", "/tmp/dede-iptv-outage")
 SERIAL_LOG = os.environ.get("DEDE_E2E_SERIAL_LOG", "/dev/null")
@@ -263,6 +264,8 @@ def run(guest):
         steps.append((step, ok))
         return ok
 
+    # While the device starts, its start screen shows (not a black screen).
+    check("boot-splash-shown", saw_splash(guest))
     if not check("autostart-channel-01", wait_for(guest, "autostart", "trt1",
                                                   timeout=FIRST_PICTURE_TIMEOUT, interval=6)):
         return steps  # nothing further can be judged without a picture
@@ -1266,6 +1269,48 @@ def live_picture(session, guest):
     print(f"DEDE_E2E: admin: live picture {[(s, t, len(d)) for s, t, d in frames]} sizes {sizes}", flush=True)
     return (pressed and closed and all(s == 200 and t == "image/jpeg" for s, t, _ in frames)
             and all(size == (640, 360) for size in sizes) and first[2] != second[2])
+
+
+def is_splash(path):
+    """Dede TV's start screen: dark anthracite corners, the light lion in the
+    middle and the gold dots below."""
+    width, height, pixels = read_ppm(path)
+
+    def rgb(fx, fy):
+        at = (int(fy * height) * width + int(fx * width)) * 3
+        return pixels[at:at + 3]
+
+    corners = [rgb(x, y) for x in (0.03, 0.97) for y in (0.03, 0.97)]
+    dark = all(10 <= c <= 30 for pixel in corners for c in pixel)
+    light = sum(1 for x in range(400, 601, 4) for y in range(250, 401, 4)
+                if min(rgb(x / 1000, y / 1000)) > 180)
+    return dark and light >= 40
+
+
+def saw_splash(guest, timeout=150):
+    """Watch the start until the splash shows, or the TV picture comes first.
+    The CI step watches the first minute of the start already."""
+    seen = os.environ.get("DEDE_E2E_SPLASH_SEEN", "")
+    if seen and Path(seen).is_file():
+        print(f"DEDE_E2E: {guest.label}: PASS boot splash (seen while starting)", flush=True)
+        log_preview(guest, Path(seen), "boot-splash")
+        return True
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        path = guest.capture("boot-splash")
+        try:
+            if is_splash(path):
+                print(f"DEDE_E2E: {guest.label}: PASS boot splash", flush=True)
+                log_preview(guest, path, "boot-splash")
+                return True
+            if judge(path, "trt1", "fullscreen")[0]:
+                break
+        finally:
+            path.unlink(missing_ok=True)
+            guest.shots -= 1
+        time.sleep(2)
+    print(f"DEDE_E2E: {guest.label}: FAIL boot splash not seen", flush=True)
+    return False
 
 
 def serial_lines():
