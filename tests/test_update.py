@@ -63,7 +63,16 @@ class UpdateTests(unittest.TestCase):
         fake.chmod(0o755)
         self.kodi = self.tmp / "kodi-active"
         systemctl = self.tmp / "systemctl"
-        systemctl.write_text(f"#!/bin/sh\ntest -e '{self.kodi}'\n")
+        # "show": active while self.kodi exists; NRestarts counts up per call
+        # while self.looping exists (a Kodi restarted again and again).
+        self.looping = self.tmp / "kodi-looping"
+        restarts = self.tmp / "kodi-restarts"
+        systemctl.write_text(
+            "#!/bin/sh\n"
+            f"n=$(cat '{restarts}' 2>/dev/null || echo 0)\n"
+            f"if [ -e '{self.looping}' ]; then n=$((n + 1)); echo $n > '{restarts}'; fi\n"
+            f"if [ -e '{self.kodi}' ]; then echo ActiveState=active; else echo ActiveState=failed; fi\n"
+            "echo NRestarts=$n\n")
         systemctl.chmod(0o755)
         env = {"DEDE_LIB": str(LIB), "DEDE_UPDATE_SOURCE": str(self.tmp / "source.conf"),
                "DEDE_UPDATE_STATE": str(self.tmp / "update.conf"), "DEDE_UPDATE_KEYS": str(keys),
@@ -157,6 +166,19 @@ class UpdateTests(unittest.TestCase):
         self.update.install()
         self.reboots.unlink()
         self.boot_into("a")
+        self.assertEqual(self.update.confirm(), 1)
+        self.assertTrue(self.reboots.exists())
+        self.assertNotIn("dede_good", dede_grubenv.read(self.boot / "grubenv"))
+
+    def test_kodi_restarted_again_and_again_is_not_healthy(self):
+        # 1.0.1 on a MacBook: Kodi failed at once and was restarted thousands
+        # of times, yet "is-active" said active most of the time.
+        self.publish("0.2.0")
+        self.update.install()
+        self.reboots.unlink()
+        self.boot_into("a")
+        self.kodi.touch()
+        self.looping.touch()
         self.assertEqual(self.update.confirm(), 1)
         self.assertTrue(self.reboots.exists())
         self.assertNotIn("dede_good", dede_grubenv.read(self.boot / "grubenv"))

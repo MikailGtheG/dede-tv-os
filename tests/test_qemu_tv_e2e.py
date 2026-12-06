@@ -278,6 +278,7 @@ class FakeTv:
         self.pending_language = None
         self.volume, self.volume_max = 40, 80
         self.remote_keys = {}
+        self.splash_frames = 0
 
     def serial_line(self, line):
         if self.serial:
@@ -457,6 +458,14 @@ class FakeTv:
                 and self.broken not in ("admin-code-not-shown", "admin-card-hidden"))
 
     def frame(self):
+        if self.splash_frames < 1:  # the start screen while the device starts
+            self.splash_frames += 1
+            if self.broken != "no-splash":
+                dark, light = bytes((18, 18, 20)), bytes((237, 230, 220))
+                rows = [dark * W if not H * 0.24 < y < H * 0.41
+                        else dark * int(W * 0.39) + light * (W - 2 * int(W * 0.39)) + dark * int(W * 0.39)
+                        for y in range(H)]
+                return f"P6\n{W} {H}\n255\n".encode() + b"".join(rows)
         self.tick()
         bg = bytes((16, 17, 20))
         panel = bytes((30, 31, 34))
@@ -620,6 +629,11 @@ class E2ESelfTest(unittest.TestCase):
         steps = dict(self.run_against(FakeTv(broken="usb-power-off")))
         self.assertFalse(steps["usb-not-a-power-switch"])
         self.assertFalse(steps["usb-power-key-ignored"])
+
+    def test_black_start_without_splash_is_caught(self):
+        steps = dict(self.run_against(FakeTv(broken="no-splash")))
+        self.assertFalse(steps["boot-splash-shown"])
+        self.assertTrue(steps["autostart-channel-01"])
 
     def test_missing_dns_is_caught(self):
         steps = dict(self.run_against(FakeTv(broken="no-dns")))

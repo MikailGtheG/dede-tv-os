@@ -1,0 +1,12 @@
+[Unit]
+Description=Give data from an older Dede TV image to this image's users
+After=local-fs.target
+Before=dede-kodi.service dede-tv-admin.service dede-live.service dede-remote.service dede-tv-guard.service dede-admin-apply.service dede-virtual-epg.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh /usr/local/libexec/dede-fix-owners
+StandardOutput=journal+console
+
+[Install]
+WantedBy=multi-user.target

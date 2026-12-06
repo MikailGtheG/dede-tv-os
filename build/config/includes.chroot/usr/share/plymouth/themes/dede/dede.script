@@ -1,0 +1,42 @@
+# Dede TV start screen: the lion and the name on anthracite, three dots
+# pulsing below while the device starts (also when it restarts).
+Window.SetBackgroundTopColor(0.071, 0.071, 0.078);
+Window.SetBackgroundBottomColor(0.071, 0.071, 0.078);
+
+width = Window.GetWidth();
+height = Window.GetHeight();
+# The design is 1080 lines high; smaller screens get a smaller picture.
+scale = Math.Min(1, height / 1080);
+
+logo_image = Image("logo.png");
+logo_image = logo_image.Scale(logo_image.GetWidth() * scale, logo_image.GetHeight() * scale);
+logo = Sprite(logo_image);
+logo.SetX(Window.GetX() + width / 2 - logo_image.GetWidth() / 2);
+logo.SetY(Window.GetY() + height * 0.42 - logo_image.GetHeight());
+
+word_image = Image("wordmark.png");
+word_image = word_image.Scale(word_image.GetWidth() * scale, word_image.GetHeight() * scale);
+word = Sprite(word_image);
+word.SetX(Window.GetX() + width / 2 - word_image.GetWidth() / 2);
+word.SetY(Window.GetY() + height * 0.42 + 36 * scale);
+
+dot_image = Image("dot.png");
+dot_image = dot_image.Scale(dot_image.GetWidth() * scale, dot_image.GetHeight() * scale);
+for (i = 0; i < 3; i++) {
+  dots[i] = Sprite(dot_image);
+  dots[i].SetX(Window.GetX() + width / 2 + (i - 1) * 28 * scale - dot_image.GetWidth() / 2);
+  dots[i].SetY(Window.GetY() + height * 0.42 + 150 * scale);
+  dots[i].SetOpacity(0.25);
+}
+
+frame = 0;
+fun refresh() {
+  frame++;
+  # One wave over the three dots every 1.2 s (refresh runs 50 times a second).
+  for (i = 0; i < 3; i++) {
+    wave = Math.Sin(frame / 60 * 2 * Math.Pi - i * 0.9);
+    if (wave < 0) wave = 0;
+    dots[i].SetOpacity(0.25 + 0.75 * wave);
+  }
+}
+Plymouth.SetRefreshFunction(refresh);

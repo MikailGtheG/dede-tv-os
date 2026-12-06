@@ -367,14 +367,27 @@ def _size(path):
         return 0
 
 
+def kodi_state():
+    """(active, restarts) of dede-kodi.service."""
+    shown = subprocess.run([SYSTEMCTL, "show", "dede-kodi.service", "-p", "ActiveState",
+                            "-p", "NRestarts"], capture_output=True, text=True, timeout=10).stdout
+    values = dict(line.split("=", 1) for line in shown.splitlines() if "=" in line)
+    restarts = values.get("NRestarts", "")
+    return values.get("ActiveState") == "active", int(restarts) if restarts.isdigit() else -1
+
+
 def healthy():
-    """The TV runs (Kodi active) without interruption for HEALTH_WAIT seconds."""
+    """The TV runs (Kodi active, not restarted) for HEALTH_WAIT seconds.
+
+    A Kodi that fails and is restarted at once looks "active" most of the
+    time; its restart count gives it away."""
     deadline = time.monotonic() + HEALTH_DEADLINE
-    since = None
+    since, counted = None, None
     while time.monotonic() < deadline:
-        active = subprocess.run([SYSTEMCTL, "is-active", "--quiet", "dede-kodi.service"],
-                                timeout=10).returncode == 0
-        since = (since or time.monotonic()) if active else None
+        active, restarts = kodi_state()
+        steady = active and restarts >= 0 and restarts == counted
+        since = (since or time.monotonic()) if steady else None
+        counted = restarts
         if since is not None and time.monotonic() - since >= HEALTH_WAIT:
             return True
         time.sleep(min(5, HEALTH_WAIT))

@@ -1,0 +1,27 @@
+#!/bin/sh
+# Data on dede-data keeps the numeric owners of the image that wrote it. A
+# newer image can number its system users differently (a new package adds
+# one), and Kodi or the console then cannot open their own files. Give the
+# data back to the users of the running image.
+set -u
+ROOT=${DEDE_OWNERS_ROOT:-}
+TV=${DEDE_OWNERS_TV:-dede}
+ADMIN=${DEDE_OWNERS_ADMIN:-dede-admin}
+GROUP=${DEDE_OWNERS_GROUP:-dede}
+
+fix() {
+  path="$ROOT$1"
+  [ -e "$path" ] || return 0
+  if [ "$(stat -c %U:%G "$path")" != "$2:$3" ]; then
+    chown -R "$2:$3" "$path" && echo "DEDE_OWNERS: $1 now $2:$3"
+  fi
+}
+
+fix /home/dede "$TV" "$GROUP"
+fix /srv/dede-tv/media "$ADMIN" "$GROUP"
+# Settings are root's; those Kodi and the console read belong to group dede.
+if [ -d "$ROOT/etc/dede-tv" ]; then
+  changed=$(find "$ROOT/etc/dede-tv" -xdev ! -gid 0 ! -group "$GROUP" -print -exec chgrp -h "$GROUP" {} \; | wc -l)
+  [ "$changed" -eq 0 ] || echo "DEDE_OWNERS: $changed settings now group dede"
+fi
+exit 0

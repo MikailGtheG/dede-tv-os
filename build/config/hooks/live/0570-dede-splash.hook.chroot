@@ -1,0 +1,7 @@
+#!/bin/sh
+# Start screen: Dede TV's Plymouth theme, also in the initramfs, so it shows
+# from the first second until Kodi takes over the screen.
+set -eu
+plymouth-set-default-theme dede
+grep -q '^Theme=dede$' /etc/plymouth/plymouthd.conf
+update-initramfs -u -k all
