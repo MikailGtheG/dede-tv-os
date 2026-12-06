@@ -392,6 +392,7 @@ def run(guest):
           continued and wait_for(guest, "virtual-next-film", "dedefilm", timeout=60))
     # Leave the channel and come back: its time must have kept running.
     before = serial_count("DEDE_CI_VIRTUAL: ok")
+    sync_to = len(serial_lines())  # channel 06 is a live stream: not counted
     guest.key("pgup")
     away = wait_for(guest, "virtual-away-06", "teskilat")
     time.sleep(25)
@@ -401,7 +402,7 @@ def run(guest):
           away and back and virtual_positions_ok(minimum=before + 1, timeout=120))
     # Own channels play files, not live streams: Kodi must not pace them by
     # the live clock (stuttering sound, sync errors of many seconds).
-    check("own-channel-sound-in-sync", own_channel_in_sync(sync_from))
+    check("own-channel-sound-in-sync", own_channel_in_sync(sync_from, sync_to))
     # P3: an own channel created and filled from the administration console.
     session = admin_session()
     check("admin-create-channel-07", session is not None and admin_create_channel(session))
@@ -1320,9 +1321,10 @@ def serial_lines():
         return []
 
 
-def own_channel_in_sync(start):
-    """No "large audio sync error" of more than 5 s since line `start`."""
-    errors = [float(m.group(1)) for line in serial_lines()[start:]
+def own_channel_in_sync(start, end):
+    """No "large audio sync error" of more than 5 s between the serial lines
+    `start` and `end` (channel 05 only)."""
+    errors = [float(m.group(1)) for line in serial_lines()[start:end]
               for m in [re.search(r"large audio sync error: (-?[0-9.]+)", line)] if m]
     big = [e for e in errors if abs(e) > 5000]
     print(f"DEDE_E2E: own channel sync errors {len(errors)}, of more than 5 s: {big[:5]}", flush=True)
