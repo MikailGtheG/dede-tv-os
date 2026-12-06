@@ -333,7 +333,7 @@ def run(guest):
         check("outage-notice-shown",
               wait_serial_count("DEDE_CI_NOTICE: offline visible=True", notices + 1, timeout=30))
         # A channel chosen during the outage cannot play: back to 05 at once.
-        time.sleep(8)
+        after_film_change()
         guest.key("2", settle=8)
         check("outage-choice-falls-back",
               wait_serial_count("DEDE_GUARD: playing own channel", own + 2, timeout=90)
@@ -1526,13 +1526,29 @@ def wait_serial_count(needle, minimum, timeout=60):
     return True
 
 
+def after_film_change(timeout=180):
+    """Kodi drops a key pressed while 05 changes films (the CI films last
+    about half a minute, so that gap comes often): press 3 s after a film
+    started near its beginning."""
+    needle = "DEDE_VIRTUAL: Dede Film ->"
+    deadline = time.monotonic() + timeout
+    seen = serial_count(needle)
+    while time.monotonic() < deadline:
+        if wait_serial_count(needle, seen + 1, timeout=max(1, deadline - time.monotonic())):
+            text = Path(SERIAL_LOG).read_bytes().decode("utf-8", "replace")
+            last = [line for line in text.splitlines() if needle in line][-1]
+            seen = serial_count(needle)
+            match = re.search(r" @ ([0-9.]+)s", last)
+            if match and float(match.group(1)) <= 10:
+                break
+    time.sleep(3)
+
+
 def back_to_01(guest, step):
     """The viewer leaves 05 with "1". A key pressed in the second a film on
     05 ends loses against the guard opening the next film (seen under
     emulation, where a film can hang at its end); the viewer presses again."""
-    started = serial_count("DEDE_VIRTUAL: Dede Film ->")
-    wait_serial_count("DEDE_VIRTUAL: Dede Film ->", started + 1, timeout=60)
-    time.sleep(3)
+    after_film_change()
     guest.key("1", settle=0.5)
     if wait_for(guest, step, "trt1", timeout=90):
         return True
