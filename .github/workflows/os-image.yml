@@ -1427,7 +1427,7 @@ jobs:
             -audiodev none,id=ci_audio \
             -device ich9-intel-hda \
             -device hda-duplex,audiodev=ci_audio \
-            -nic "user,id=net0,model=e1000e,hostfwd=tcp:127.0.0.1:18083-:8080" \
+            -nic "user,id=net0,model=e1000e,hostfwd=tcp:127.0.0.1:18083-:8080,hostfwd=tcp:127.0.0.1:18085-:22" \
             -monitor "unix:$monitor,server=on,wait=off" -serial stdio \
             -device ich9-ahci,id=ahci \
             -drive if=none,id=disk,format=raw,file="$disk" \
@@ -1440,6 +1440,7 @@ jobs:
           qemu_pid=$!
           DEDE_E2E_SERIAL_LOG="$PWD/boot-logs/disk.log" \
           DEDE_E2E_ADMIN_URL="http://127.0.0.1:18083" \
+          DEDE_E2E_SSH_PORT=18085 \
           DEDE_E2E_UPDATES="$updates" \
           python3 "$GITHUB_WORKSPACE/tests/qemu_tv_e2e.py" "$monitor" \
             "$PWD/boot-logs/e2e-disk" disk persistence | tee boot-logs/disk-e2e.log
@@ -1738,6 +1739,7 @@ jobs:
             etc/systemd/system/dede-kodi.service.wants/dede-tv-autoplay.service \
             etc/systemd/network/20-dede-wired.network \
             etc/tmpfiles.d/dede-resolv.conf \
+            etc/systemd/system/multi-user.target.wants/dede-fix-owners.service \
             usr/sbin/sshd \
             usr/share/dede-tv/devmode-sshd_config \
             etc/systemd/system/dede-devmode-ssh.service \

@@ -520,7 +520,7 @@ def run(guest):
     return steps
 
 
-PERSISTENCE_STEPS = 22
+PERSISTENCE_STEPS = 23
 # More than the console's 128 MB memory limit; content does not matter.
 LARGE_FILM = bytes(200 * 1024 * 1024)
 IN_USE = "DEDE_DATA: nothing to do: data partition in use"
@@ -578,6 +578,16 @@ def run_persistence(guest):
     check("kept-language-turkish", wait_serial_count("DEDE_CI_LANGUAGE: Turkish", turkish + 1,
                                                      timeout=180))
     check("kept-admin-password", kept_admin_password())
+    # The data as an older image with other user numbers left it (1.0.0 ->
+    # 1.0.1 on a MacBook: Kodi could not open its home and the TV stayed
+    # black). Set up over the developer mode's SSH.
+    session = admin_session()
+    key = session is not None and admin_devmode_on(session)
+    shifted = bool(key) and ssh(key[1], command=(
+        "chown -R 4242:4242 /home/dede && chown -R 4243:4242 /srv/dede-tv/media"
+        " && find /etc/dede-tv ! -gid 0 -exec chgrp -h 4242 {} + && echo shifted"))[1].endswith("shifted")
+    if key:
+        admin_devmode_off(session, key)
     # Signed A/B update from the console, then a broken one whose TV never
     # comes up: the TV must come back on the working image by itself.
     offer_update("good")
@@ -587,6 +597,8 @@ def run_persistence(guest):
           and serial_contains("DEDE_UPDATE: slot a confirmed", timeout=900))
     check("update-kept-channel-02", wait_for(guest, "update-02", "atv", timeout=FIRST_PICTURE_TIMEOUT,
                                              interval=6) and kept_admin_password())
+    check("update-repairs-old-user-numbers", shifted
+          and serial_contains("DEDE_OWNERS: /home/dede now dede:dede", timeout=10))
     offer_update("broken")
     check("broken-update-found", update_offered("0.0.2-ci.broken"))
     check("broken-update-rolled-back", install_update()
