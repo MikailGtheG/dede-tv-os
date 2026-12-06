@@ -459,6 +459,9 @@ jobs:
           cat > config/includes.chroot/usr/local/sbin/dede-ci-kodi-events <<'SH'
           #!/bin/sh
           redact() { sed -u -E 's#[a-zA-Z]+://[^ "<]+#<url>#g'; }
+          # Plymouth keeps console output of the early start for itself.
+          journalctl -b -u dede-fix-owners -o cat --no-pager \
+            | sed 's/^/DEDE_CI_OWNERS: /' > /dev/ttyS0
           (
             journalctl -f -n0 -u dede-kodi -o short-monotonic --no-pager \
               | grep --line-buffered -aE 'exited|Failed|signal|core|Scheduled restart|Started|Stopped' \
