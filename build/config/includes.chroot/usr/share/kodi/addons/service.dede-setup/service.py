@@ -1,10 +1,8 @@
 """Publish to the skin: the administration's setup code and address, and
 the guard's short notice when the internet goes away or comes back. Also
-keeps the chosen sound output (audio.py) and feeds the console's live
-picture (live.py)."""
+keeps the chosen sound output (audio.py)."""
 import os
 import re
-import threading
 import time
 
 import xbmc
@@ -12,7 +10,6 @@ import xbmcgui
 import xbmcvfs
 
 import audio
-import live
 
 CODE_FILE = "/run/dede-tv-admin/setup-code"
 PORT = 8080
@@ -56,10 +53,6 @@ def run():
     monitor = xbmc.Monitor()
     home = xbmcgui.Window(HOME_WINDOW)
     shown = None
-    player = xbmc.Player()
-    threading.Thread(target=live.run, args=(monitor, xbmc.RenderCapture, player.isPlayingVideo,
-                                            lambda text: xbmc.log(text, xbmc.LOGINFO)),
-                     daemon=True).start()
     tone = os.path.join(xbmcvfs.translatePath("special://temp/"), "dede-test-tone.wav")
     tested, tick = None, 0
     while not monitor.abortRequested():

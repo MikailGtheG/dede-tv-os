@@ -4,10 +4,11 @@ After=dede-kodi.service
 
 [Service]
 Type=simple
-# The kiosk's X server (:0) belongs to dede; group dede lets the console
-# connect to live.sock.
+# Group dede lets the console connect to live.sock; video and render open
+# the graphics card.
 User=dede
 Group=dede
+SupplementaryGroups=video render
 UMask=0027
 ExecStart=/usr/bin/python3 /usr/local/libexec/dede-live
 Restart=always
@@ -17,20 +18,34 @@ RuntimeDirectoryMode=0750
 # The TV picture comes first.
 Nice=10
 CPUWeight=20
+# kmsgrab reads the picture the graphics card shows; while X is the card's
+# master that needs CAP_SYS_ADMIN. Everything else is closed off: no
+# network, no other device, nothing writable but the runtime directory.
+AmbientCapabilities=CAP_SYS_ADMIN
+CapabilityBoundingSet=CAP_SYS_ADMIN
 NoNewPrivileges=true
-CapabilityBoundingSet=
+DevicePolicy=closed
+DeviceAllow=char-drm rw
 ProtectSystem=strict
 ProtectHome=true
-PrivateDevices=true
+PrivateTmp=true
+PrivateNetwork=true
 ProtectKernelTunables=true
 ProtectKernelModules=true
+ProtectKernelLogs=true
 ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
 RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
 LockPersonality=true
 SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@mount @swap @reboot @module @raw-io @obsolete @cpu-emulation @debug
 RestrictAddressFamilies=AF_UNIX
 IPAddressDeny=any
-MemoryMax=128M
+MemoryMax=256M
 
 [Install]
 WantedBy=multi-user.target
