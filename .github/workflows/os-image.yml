@@ -45,7 +45,7 @@ jobs:
             live-build debootstrap xorriso squashfs-tools \
             grub-pc-bin grub-efi-amd64-bin isolinux syslinux-common \
             ca-certificates python3 qemu-system-x86 ovmf \
-            ffmpeg fonts-dejavu-core wireguard-tools iproute2 openssl openssh-client
+            ffmpeg fonts-dejavu-core wireguard-tools iproute2 openssl openssh-client python3-pil
       - name: Fetch Tailscale from its signed package repository
         shell: bash
         env:
@@ -1730,7 +1730,6 @@ jobs:
             usr/share/kodi/addons/service.dede-setup/addon.xml \
             usr/share/kodi/addons/service.dede-setup/service.py \
             usr/share/kodi/addons/service.dede-setup/audio.py \
-            usr/share/kodi/addons/service.dede-setup/live.py \
             usr/local/libexec/dede-admin-apply \
             usr/local/libexec/dede-ui-language \
             usr/share/kodi/addons/resource.language.de_de/addon.xml \

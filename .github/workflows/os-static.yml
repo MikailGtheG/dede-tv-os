@@ -30,7 +30,6 @@ jobs:
                       Path('build/config/includes.chroot/usr/share/kodi/addons/plugin.video.dede-virtual/default.py'),
                       Path('build/config/includes.chroot/usr/share/kodi/addons/service.dede-setup/service.py'),
                       Path('build/config/includes.chroot/usr/share/kodi/addons/service.dede-setup/audio.py'),
-                      Path('build/config/includes.chroot/usr/share/kodi/addons/service.dede-setup/live.py'),
                       Path('build/config/includes.chroot/usr/local/libexec/dede-admin-apply'),
                       Path('build/config/includes.chroot/usr/local/libexec/dede-ui-language'),
                       Path('build/config/includes.chroot/usr/local/lib/dede-tv/dede_kodi_rpc.py')]
@@ -245,10 +244,14 @@ jobs:
           python3 -m unittest discover -s tests -p "test_remote_control.py" -v
           python3 -m unittest discover -s tests -p "test_dyndns.py" -v
           python3 -m unittest discover -s tests -p "test_live.py" -v
+          python3 -m unittest discover -s tests -p "test_kodi_audio.py" -v
+          python3 -m unittest discover -s tests -p "test_fix_owners.py" -v
           sh -n build/config/hooks/live/0560-dede-update.hook.chroot
           sh -n build/config/hooks/live/0550-dede-data.hook.chroot
           sh -n build/config/hooks/live/0600-dede-boot.hook.binary
           sh -n build/config/hooks/live/0540-dede-tv-admin.hook.chroot
+          sh -n build/config/hooks/live/0570-dede-splash.hook.chroot
+          sh -n build/config/includes.chroot/usr/local/libexec/dede-fix-owners
           systemd-analyze verify \
             build/config/includes.chroot/etc/systemd/system/dede-virtual-epg.service \
             build/config/includes.chroot/etc/systemd/system/dede-virtual-epg.timer \
@@ -256,6 +259,8 @@ jobs:
             build/config/includes.chroot/etc/systemd/system/dede-admin-apply.service
       - name: Regression - QEMU channel classifier and E2E driver self-test
         run: |
+          # The E2E reads the live picture's JPEGs with Pillow.
+          python3 -c "import PIL" || { sudo apt-get update -q && sudo apt-get install -y -q python3-pil; }
           python3 -m unittest discover -s tests -p "test_qemu_channel.py" -v
           python3 -m unittest discover -s tests -p "test_qemu_tv_e2e.py" -v
       - name: Regression - live IPTV test source (playlist, live window, faults)

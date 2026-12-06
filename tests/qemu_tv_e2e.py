@@ -1252,24 +1252,40 @@ def live_frame(cookies):
         connection.close()
 
 
+def panel_mean(jpeg):
+    """Mean colour of the area where the channel list opens (left third)."""
+    import io
+    from PIL import Image, ImageStat
+    image = Image.open(io.BytesIO(jpeg)).convert("RGB")
+    width, height = image.size
+    box = image.crop((int(width * 0.08), int(height * 0.40), int(width * 0.30), int(height * 0.60)))
+    return ImageStat.Stat(box).mean
+
+
 def live_picture(session, guest):
-    """The live picture is Kodi's moving video (640x360 JPEGs): two frames
-    two seconds apart differ (the test signal shows a running clock), also
-    while the channel list is open."""
+    """The live picture is what the TV shows (640x360 JPEGs): it moves (the
+    test signal has a running clock) and shows the channel list too."""
     cookies, _ = session
     first = live_frame(cookies)
     time.sleep(2)
     second = live_frame(cookies)
     pressed = web_key(session, "ok") and wait_for(guest, "web-ok-list", "kanald", mode="overlay", timeout=20)
+    listed = live_frame(cookies)
     closed = web_key(session, "back") and wait_for(guest, "web-back-closes", "kanald", timeout=20)
-    frames = [first, second]
-    for name, (_, _, data) in zip(("live-first", "live-second"), frames):
+    frames = [first, second, listed]
+    for name, (_, _, data) in zip(("live-first", "live-second", "live-list"), frames):
         if data.startswith(b"\xff\xd8"):
             print(f"DEDE_E2E_SHOT: {name} {base64.b64encode(data).decode()}", flush=True)
     sizes = [jpeg_size(data) for _, _, data in frames]
     print(f"DEDE_E2E: admin: live picture {[(s, t, len(d)) for s, t, d in frames]} sizes {sizes}", flush=True)
-    return (pressed and closed and all(s == 200 and t == "image/jpeg" for s, t, _ in frames)
-            and all(size == (640, 360) for size in sizes) and first[2] != second[2])
+    ok = (pressed and closed and all(s == 200 and t == "image/jpeg" for s, t, _ in frames)
+          and all(size == (640, 360) for size in sizes) and first[2] != second[2])
+    if ok:
+        before, during = panel_mean(second[2]), panel_mean(listed[2])
+        change = sum(abs(a - b) for a, b in zip(before, during)) / 3
+        print(f"DEDE_E2E: admin: live picture list area {before} -> {during}", flush=True)
+        ok = change > 30
+    return ok
 
 
 def is_splash(path):
