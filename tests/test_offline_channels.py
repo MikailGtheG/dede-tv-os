@@ -75,9 +75,7 @@ class OfflineTests(unittest.TestCase):
     def test_offline_keymap_and_grey_list(self):
         self.own.update(True)
         root = ET.fromstring(self.keymap.read_text())
-        self.assertEqual(root.find("FullscreenLiveTV/keyboard/up").text, "NotifyAll(dede,own-next)")
-        self.assertEqual(root.find("FullscreenLiveTV/remote/channelminus").text,
-                         "NotifyAll(dede,own-previous)")
+        self.assertIsNone(root.find("FullscreenLiveTV"), "channel keys always go to keys.py")
         self.assertEqual(root.find("PVROSDChannels/keyboard/return").text, "NotifyAll(dede,select)")
         self.assertEqual(self.home.props["dede.offline"], "1")
         self.assertEqual((self.home.props["dede.own.1"], self.home.props["dede.own.2"],
@@ -99,20 +97,20 @@ class OfflineTests(unittest.TestCase):
 
     def test_channel_keys_move_between_own_channels(self):
         self.own.update(True)
-        self.own.handle("own-next")        # from 1 (internet) up: 5
-        self.own.handle("own-next")        # 5 -> 7
-        self.own.handle("own-next")        # 7 -> 5 (around)
-        self.own.handle("own-previous")    # 5 -> 7
+        self.own.step(1)       # from 1 (internet) up: 5
+        self.own.step(1)       # 5 -> 7
+        self.own.step(1)       # 7 -> 5 (around)
+        self.own.step(-1)      # 5 -> 7
         self.assertEqual(self.kodi.opened, [50, 70, 50, 70])
         self.kodi.playing = 6
-        self.own.handle("own-previous")    # from 6 down: 5
+        self.own.step(-1)      # from 6 down: 5
         self.assertEqual(self.kodi.opened[-1], 50)
 
     def test_a_single_own_channel_stays(self):
         self.own.update(True)
         self.own.own = self.own.own[:1]
         self.kodi.playing = 5
-        self.own.handle("own-next")
+        self.own.step(1)
         self.assertEqual(self.kodi.opened, [])
 
     def test_only_own_channels_can_be_chosen(self):
@@ -124,7 +122,6 @@ class OfflineTests(unittest.TestCase):
 
     def test_nothing_happens_online(self):
         self.own.update(False)
-        self.own.handle("own-next")
         self.own.handle("select", "2")
         self.assertEqual(self.kodi.opened, [])
 

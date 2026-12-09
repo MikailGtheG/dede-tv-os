@@ -1,7 +1,8 @@
 """Publish to the skin: the administration's setup code and address, and
 the guard's short notice when the internet goes away or comes back. Also
-keeps the chosen sound output (audio.py), limits the channel keys to the own
-channels while offline (offline.py) and closes an untouched channel list."""
+keeps the chosen sound output (audio.py), handles the channel keys (keys.py,
+own channels only while offline: offline.py) and closes an untouched
+channel list."""
 import os
 import re
 import time
@@ -11,6 +12,7 @@ import xbmcgui
 import xbmcvfs
 
 import audio
+import keys
 import offline
 
 CODE_FILE = "/run/dede-tv-admin/setup-code"
@@ -54,13 +56,15 @@ def read_notice(path=NOTICE_FILE, now=None):
 
 
 class Monitor(xbmc.Monitor):
-    def __init__(self, own):
+    def __init__(self, channel_keys):
         super().__init__()
-        self.own = own
+        self.keys = channel_keys
 
     def onNotification(self, sender, method, data):
         if sender == "dede":
-            self.own.handle(method.partition(".")[2], xbmc.getInfoLabel("ListItem.ChannelNumberLabel"))
+            self.keys.handle(method.partition(".")[2], xbmc.getInfoLabel("ListItem.ChannelNumberLabel"))
+        elif method == "Player.OnPlay":
+            self.keys.on_play(data)
 
 
 def run():
@@ -69,7 +73,10 @@ def run():
         xbmc.executeJSONRPC, xbmc.executebuiltin, home,
         xbmcvfs.translatePath("special://profile/keymaps/dede-offline.xml"),
         lambda text: xbmc.log(text, xbmc.LOGINFO))
-    monitor = Monitor(own)
+    monitor = Monitor(keys.Keys(
+        own, xbmc.executeJSONRPC, xbmc.executebuiltin,
+        lambda: xbmc.getCondVisibility("PVR.IsPlayingTV"),
+        lambda text: xbmc.log(text, xbmc.LOGINFO)))
     shown = None
     tone = os.path.join(xbmcvfs.translatePath("special://temp/"), "dede-test-tone.wav")
     tested, tick = None, 0
