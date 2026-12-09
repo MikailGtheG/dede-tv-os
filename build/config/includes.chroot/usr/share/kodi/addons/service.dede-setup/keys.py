@@ -7,8 +7,12 @@ only between the own channels. Typed digits show in the banner
 (dede.number)."""
 import json
 import threading
+import time
 
 DIGIT_WAIT_S = 1.5
+# A channel still opening is stopped first: Kodi ends a new open that
+# arrives while the previous one is still failing.
+STOP_WAIT_S = 3.0
 
 
 class Keys:
@@ -88,4 +92,13 @@ class Keys:
     def open(self, channel, number):
         self.log(f"DEDE_KEYS: channel {number}")
         self.current = channel
+        players = [p.get("playerid") for p in self.call("Player.GetActivePlayers", {}) or []
+                   if isinstance(p, dict)]
+        picture = (self.call("XBMC.GetInfoBooleans", {"booleans": ["Player.HasVideo"]})
+                   or {}).get("Player.HasVideo")
+        if players and not picture:
+            self.call("Player.Stop", {"playerid": players[0]})
+            deadline = time.monotonic() + STOP_WAIT_S
+            while self.call("Player.GetActivePlayers", {}) and time.monotonic() < deadline:
+                time.sleep(0.1)
         self.call("Player.Open", {"item": {"channelid": channel}})

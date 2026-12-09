@@ -21,6 +21,7 @@ keys.DIGIT_WAIT_S = 0.05
 
 class AllChannels(Kodi):
     """Kodi fake plus the whole line-up: 1 trt1 (10), 2 atv (20), 5 own (50), 7 own (70)."""
+    player, picture, stopped = True, True, 0
 
     def rpc(self, text):
         request = json.loads(text)
@@ -30,8 +31,17 @@ class AllChannels(Kodi):
                 {"channelid": 50, "channelnumber": 5}, {"channelid": 20, "channelnumber": 2}]}})
         if request["method"] == "Player.GetItem" and "properties" not in request["params"]:
             return json.dumps({"result": {"item": {"type": "channel", "id": getattr(self, "rpc_item_id", 0)}}})
+        if request["method"] == "Player.GetActivePlayers":
+            return json.dumps({"result": [{"playerid": 1, "type": "video"}] if self.player else []})
+        if request["method"] == "XBMC.GetInfoBooleans":
+            return json.dumps({"result": {"Player.HasVideo": self.picture}})
+        if request["method"] == "Player.Stop":
+            self.stopped += 1
+            self.player = False
+            return json.dumps({"result": "OK"})
         if request["method"] == "Player.Open":
             self.opened.append(request["params"]["item"]["channelid"])
+            self.player = True
             return json.dumps({"result": "OK"})
         return super().rpc(text)
 
@@ -57,6 +67,15 @@ class KeysTests(unittest.TestCase):
         self.keys.handle("channel-previous")   # 1 -> 7 (around)
         self.assertEqual(self.kodi.opened, [50, 20, 10, 70])
         self.assertEqual(self.kodi.builtins, [])
+
+    def test_a_channel_still_opening_is_stopped_first(self):
+        self.kodi.picture = False
+        self.keys.on_play(json.dumps({"item": {"id": 20, "type": "channel"}}))
+        self.keys.handle("channel-next")
+        self.assertEqual((self.kodi.stopped, self.kodi.opened), (1, [50]))
+        self.kodi.picture = True
+        self.keys.handle("channel-next")
+        self.assertEqual((self.kodi.stopped, self.kodi.opened), (1, [50, 70]))
 
     def test_current_channel_from_kodi_when_unknown(self):
         self.kodi.playing = 2
