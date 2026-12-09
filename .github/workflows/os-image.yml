@@ -141,7 +141,7 @@ jobs:
       - name: Package pinned experimental Dede TV skin
         shell: bash
         env:
-          DEDE_SKIN_SHA: 77136117361b558cc401575b5af82c9d789ecc50
+          DEDE_SKIN_SHA: 3325a636bfd2c9456f19f414b18fd7171437d608
           DEDE_ESTUARY_SHA: d1a1d48c3cb3722d39264ffdd8132f755ffecd27
         run: |
           set -euo pipefail

@@ -73,11 +73,8 @@ def run():
         xbmc.executeJSONRPC, xbmc.executebuiltin, home,
         xbmcvfs.translatePath("special://profile/keymaps/dede-offline.xml"),
         lambda text: xbmc.log(text, xbmc.LOGINFO))
-    monitor = Monitor(keys.Keys(
-        own, xbmc.executeJSONRPC, xbmc.executebuiltin,
-        # While Kodi switches it still names the old channel as playing.
-        lambda: xbmc.getCondVisibility("PVR.IsPlayingTV + Player.HasVideo + !Player.Caching"),
-        lambda text: xbmc.log(text, xbmc.LOGINFO)))
+    monitor = Monitor(keys.Keys(own, xbmc.executeJSONRPC, home,
+                                lambda text: xbmc.log(text, xbmc.LOGINFO)))
     shown = None
     tone = os.path.join(xbmcvfs.translatePath("special://temp/"), "dede-test-tone.wav")
     tested, tick = None, 0
@@ -116,6 +113,7 @@ def run():
     home.clearProperty("dede.setup.code")
     home.clearProperty("dede.setup.url")
     home.clearProperty("dede.notice")
+    home.clearProperty("dede.number")
     own.update(False)
 
 

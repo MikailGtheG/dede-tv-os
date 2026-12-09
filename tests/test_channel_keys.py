@@ -28,6 +28,8 @@ class AllChannels(Kodi):
             return json.dumps({"result": {"channels": [
                 {"channelid": 70, "channelnumber": 7}, {"channelid": 10, "channelnumber": 1},
                 {"channelid": 50, "channelnumber": 5}, {"channelid": 20, "channelnumber": 2}]}})
+        if request["method"] == "Player.GetItem" and "properties" not in request["params"]:
+            return json.dumps({"result": {"item": {"type": "channel", "id": getattr(self, "rpc_item_id", 0)}}})
         if request["method"] == "Player.Open":
             self.opened.append(request["params"]["item"]["channelid"])
             return json.dumps({"result": "OK"})
@@ -36,45 +38,49 @@ class AllChannels(Kodi):
 
 class KeysTests(unittest.TestCase):
     def setUp(self):
-        self.kodi, self.logs, self.is_playing = AllChannels(), [], True
+        self.kodi, self.logs, self.home = AllChannels(), [], Home()
         tmp = tempfile.mkdtemp()
-        self.own = offline.Offline(self.kodi.rpc, self.kodi.builtins.append, Home(),
+        self.own = offline.Offline(self.kodi.rpc, self.kodi.builtins.append, self.home,
                                    f"{tmp}/keymaps/dede-offline.xml", self.logs.append)
-        self.keys = keys.Keys(self.own, self.kodi.rpc, self.kodi.builtins.append,
-                              lambda: self.is_playing, self.logs.append)
+        self.keys = keys.Keys(self.own, self.kodi.rpc, self.home, self.logs.append)
 
     def wait_digits(self):
         timer = self.keys.timer
         if timer is not None:
             timer.join(2)
 
-    def test_while_playing_kodi_switches(self):
-        self.keys.handle("channel-next")
-        self.keys.handle("channel-previous")
-        self.keys.handle("digit-3")
-        self.assertEqual(self.kodi.builtins, ["Action(ChannelUp)", "Action(ChannelDown)", "Action(Number3)"])
-        self.assertEqual(self.kodi.opened, [])
-
-    def test_while_a_channel_opens_the_keys_still_switch(self):
-        self.is_playing = False
+    def test_channel_keys_switch_at_once(self):
         self.keys.on_play(json.dumps({"item": {"id": 20, "type": "channel"}, "player": {"playerid": 1}}))
         self.keys.handle("channel-next")       # 2 -> 5
         self.keys.handle("channel-previous")   # 5 -> 2
-        self.assertEqual(self.kodi.opened, [50, 20])
+        self.keys.handle("channel-previous")   # 2 -> 1
+        self.keys.handle("channel-previous")   # 1 -> 7 (around)
+        self.assertEqual(self.kodi.opened, [50, 20, 10, 70])
+        self.assertEqual(self.kodi.builtins, [])
+
+    def test_current_channel_from_kodi_when_unknown(self):
+        self.kodi.playing = 2
+        self.kodi.rpc_item_id = 20
+        self.keys.handle("channel-next")
+        self.assertEqual(self.kodi.opened, [50])
+
+    def test_digits_show_and_switch(self):
         self.keys.handle("digit-0")
+        self.assertEqual(self.home.props["dede.number"], "0")
         self.keys.handle("digit-7")
+        self.assertEqual(self.home.props["dede.number"], "07")
         self.wait_digits()
-        self.assertEqual(self.kodi.opened[-1], 70)
+        self.assertNotIn("dede.number", self.home.props)
+        self.assertEqual(self.kodi.opened, [70])
         self.keys.handle("digit-9")
         self.wait_digits()
-        self.assertEqual(self.kodi.opened[-1], 70, "no channel 9")
+        self.assertEqual(self.kodi.opened, [70], "no channel 9")
         self.assertIn("DEDE_KEYS: no channel 9", self.logs)
-        self.assertEqual(self.kodi.builtins, [])
 
     def test_offline_only_own_channels(self):
         self.own.update(True)
-        self.kodi.playing = 1
-        self.keys.handle("channel-next")       # 1 -> 5
+        self.keys.on_play(json.dumps({"item": {"id": 10, "type": "channel"}}))
+        self.keys.handle("channel-next")       # 1 -> 5 (own only)
         self.keys.handle("digit-2")            # internet channel: nothing
         self.wait_digits()
         self.keys.handle("digit-7")

@@ -402,6 +402,8 @@ class FakeTv:
             self.list_open, self.highlight = True, self.index
         elif name == "esc" and self.broken == "back-leaves-tv":
             self.home = True
+        elif name.isdigit() and own_only:
+            self.serial_line(f"DEDE_CI_KODI: log| DEDE_KEYS: no channel {name}")
         elif name.isdigit() and self.broken != "no-number-entry":
             self.entry += name
             if self.entry == "07":

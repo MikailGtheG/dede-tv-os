@@ -1,8 +1,10 @@
-"""Channel keys of live TV (the keymap sends them here).
+"""Channel keys of live TV and Home (the keymap sends them here).
 
-While a channel plays, they go on to Kodi unchanged. While a channel is
-still opening (or a film change on an own channel), Kodi drops them, so
-they switch from here; while offline only between the own channels."""
+Kodi drops channel keys and digits while a channel is still opening, so a
+slow or unreachable channel held the remote for its whole timeout. Here they
+always switch at once (Player.Open also ends a hanging open); while offline
+only between the own channels. Typed digits show in the banner
+(dede.number)."""
 import json
 import threading
 
@@ -10,8 +12,8 @@ DIGIT_WAIT_S = 1.5
 
 
 class Keys:
-    def __init__(self, own, rpc, builtin, playing, log):
-        self.own, self.rpc, self.builtin, self.playing, self.log = own, rpc, builtin, playing, log
+    def __init__(self, own, rpc, home, log):
+        self.own, self.rpc, self.home, self.log = own, rpc, home, log
         self.current = None
         self.digits = ""
         self.timer = None
@@ -45,29 +47,18 @@ class Keys:
         if message == "select":
             self.own.handle("select", focused_number)
         elif message in ("channel-next", "channel-previous"):
-            direction = 1 if message == "channel-next" else -1
-            playing = self.playing()
-            if not playing:
-                self.log(f"DEDE_KEYS: {message} while nothing plays")
-            if self.own.active:
-                self.own.step(direction)
-            elif playing:
-                self.builtin("Action(ChannelUp)" if direction > 0 else "Action(ChannelDown)")
-            else:
-                self.step(direction)
+            self.step(1 if message == "channel-next" else -1)
         elif message.startswith("digit-") and message[6:].isdigit() and len(message) == 7:
-            playing = self.playing()
-            if not playing:
-                self.log(f"DEDE_KEYS: {message} while nothing plays")
-            if playing and not self.own.active:
-                self.builtin(f"Action(Number{message[6]})")
-            else:
-                self.type_digit(message[6])
+            self.type_digit(message[6])
 
     def step(self, direction):
         channels = self.channels()
         if not channels:
             return
+        if self.current is None:
+            item = (self.call("Player.GetItem", {"playerid": 1}) or {}).get("item") or {}
+            if item.get("type") == "channel" and type(item.get("id")) is int:
+                self.current = item["id"]
         ids = [channel for channel, _ in channels]
         index = (ids.index(self.current) + direction) % len(ids) if self.current in ids \
             else (0 if direction > 0 else len(ids) - 1)
@@ -78,6 +69,7 @@ class Keys:
             if self.timer is not None:
                 self.timer.cancel()
             self.digits = (self.digits + digit)[-3:]
+            self.home.setProperty("dede.number", self.digits)
             self.timer = threading.Timer(DIGIT_WAIT_S, self.number_done)
             self.timer.daemon = True
             self.timer.start()
@@ -85,6 +77,7 @@ class Keys:
     def number_done(self):
         with self.lock:
             digits, self.digits, self.timer = self.digits, "", None
+            self.home.clearProperty("dede.number")
         number = int(digits) if digits else None
         channel = next((c for c in self.channels() if c[1] == number), None)
         if channel is None:

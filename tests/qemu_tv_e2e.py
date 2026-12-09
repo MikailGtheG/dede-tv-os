@@ -339,7 +339,6 @@ def run(guest):
     time.sleep(6)
     flag = Path(PAUSE_FLAG)
     notices = serial_count("DEDE_CI_NOTICE: offline visible=True")
-    own = serial_count("DEDE_GUARD: playing own channel")
     try:
         flag.touch()
         fallback = wait_for(guest, "outage-own-channel", "dedefilm", timeout=240)
@@ -363,13 +362,14 @@ def run(guest):
               serial_contains("DEDE_OFFLINE: channel 4 not available", timeout=15)
               and wait_for(guest, "outage-grey", "dedefilm", mode="overlay", timeout=15))
         guest.key("esc", settle=2)
-        own = serial_count("DEDE_GUARD: playing own channel") - 1
-        # A channel chosen during the outage cannot play: back to 05 at once.
+        # The number of an internet channel does nothing during the outage.
         after_film_change()
+        fallen = serial_count("DEDE_GUARD: playing own channel")
         guest.key("2", settle=8)
-        check("outage-choice-falls-back",
-              wait_serial_count("DEDE_GUARD: playing own channel", own + 2, timeout=90)
-              and wait_for(guest, "outage-choice-own", "dedefilm", timeout=90)
+        check("outage-number-ignored",
+              serial_contains("DEDE_KEYS: no channel 2", timeout=15)
+              and wait_for(guest, "outage-number-own", "dedefilm", timeout=20)
+              and serial_count("DEDE_GUARD: playing own channel") == fallen
               and serial_count("DEDE_CI_NOTICE: offline visible=True") == notices + 1)
     finally:
         # Do not poison later tests when capture/monitor operations fail.
