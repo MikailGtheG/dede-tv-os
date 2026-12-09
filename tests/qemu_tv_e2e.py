@@ -1042,7 +1042,7 @@ def admin_measurement(session, timeout=300):
     cookies, csrf = session
     status, location, _, _ = admin_request("POST", "/system/measure", {"csrf": csrf}, cookies)
     ok = status == 303 and (location or "").startswith("/apply/") and admin_outcome(location, cookies)
-    report = ""
+    report, status = "", None
     deadline = time.monotonic() + timeout
     while ok and time.monotonic() < deadline:
         status, _, report, _ = admin_request("GET", "/system/measure.txt", cookies=cookies)
@@ -1050,7 +1050,8 @@ def admin_measurement(session, timeout=300):
             break
         time.sleep(10)
     ok = ok and "Sender in der Liste" in report and "== TRT 1" in report and "Fertig" in report
-    print(f"DEDE_E2E: admin: measurement {'PASS' if ok else 'FAIL'}: {report[-600:]!r}", flush=True)
+    print(f"DEDE_E2E: admin: measurement {'PASS' if ok else 'FAIL'} (HTTP {status}): {report[-600:]!r}",
+          flush=True)
     return ok
 
 
