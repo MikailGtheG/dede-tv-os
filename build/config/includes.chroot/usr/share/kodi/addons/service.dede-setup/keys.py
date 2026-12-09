@@ -46,14 +46,20 @@ class Keys:
             self.own.handle("select", focused_number)
         elif message in ("channel-next", "channel-previous"):
             direction = 1 if message == "channel-next" else -1
+            playing = self.playing()
+            if not playing:
+                self.log(f"DEDE_KEYS: {message} while nothing plays")
             if self.own.active:
                 self.own.step(direction)
-            elif self.playing():
+            elif playing:
                 self.builtin("Action(ChannelUp)" if direction > 0 else "Action(ChannelDown)")
             else:
                 self.step(direction)
         elif message.startswith("digit-") and message[6:].isdigit() and len(message) == 7:
-            if self.playing() and not self.own.active:
+            playing = self.playing()
+            if not playing:
+                self.log(f"DEDE_KEYS: {message} while nothing plays")
+            if playing and not self.own.active:
                 self.builtin(f"Action(Number{message[6]})")
             else:
                 self.type_digit(message[6])
@@ -87,6 +93,6 @@ class Keys:
         self.open(*channel)
 
     def open(self, channel, number):
-        self.log(f"DEDE_KEYS: channel {number} while nothing plays")
+        self.log(f"DEDE_KEYS: channel {number}")
         self.current = channel
         self.call("Player.Open", {"item": {"channelid": channel}})

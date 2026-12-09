@@ -75,7 +75,8 @@ def run():
         lambda text: xbmc.log(text, xbmc.LOGINFO))
     monitor = Monitor(keys.Keys(
         own, xbmc.executeJSONRPC, xbmc.executebuiltin,
-        lambda: xbmc.getCondVisibility("PVR.IsPlayingTV"),
+        # While Kodi switches it still names the old channel as playing.
+        lambda: xbmc.getCondVisibility("PVR.IsPlayingTV + Player.HasVideo + !Player.Caching"),
         lambda text: xbmc.log(text, xbmc.LOGINFO)))
     shown = None
     tone = os.path.join(xbmcvfs.translatePath("special://temp/"), "dede-test-tone.wav")
