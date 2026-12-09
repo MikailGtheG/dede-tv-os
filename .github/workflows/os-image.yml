@@ -692,8 +692,13 @@ jobs:
                   if notice != last_notice:
                       last_notice = notice
                       if notice:
-                          shown = (rpc("XBMC.GetInfoBooleans", {"booleans": ["Window.IsVisible(1151)"]})
-                                   or {}).get("Window.IsVisible(1151)")
+                          # The dialog opens a few frames after the property.
+                          for _ in range(6):
+                              shown = (rpc("XBMC.GetInfoBooleans", {"booleans": ["Window.IsVisible(1151)"]})
+                                       or {}).get("Window.IsVisible(1151)")
+                              if shown:
+                                  break
+                              time.sleep(0.5)
                           with open("/dev/ttyS0", "w") as console:
                               console.write(f"DEDE_CI_NOTICE: {notice} visible={shown}\n")
                   players = rpc("Player.GetActivePlayers") or []
