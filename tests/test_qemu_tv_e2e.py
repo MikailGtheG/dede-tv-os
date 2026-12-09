@@ -798,7 +798,7 @@ class E2ESelfTest(unittest.TestCase):
 
     def test_hanging_channel_holding_the_remote_is_caught(self):
         steps = dict(self.run_against(FakeTv(broken="hang-blocks-keys")))
-        self.assertFalse(steps["hanging-channel-left-at-once"])
+        self.assertFalse(steps["unreachable-channel-left-at-once"])
 
     def test_internet_channels_reachable_offline_are_caught(self):
         steps = dict(self.run_against(FakeTv(broken="offline-keys-ignored")))

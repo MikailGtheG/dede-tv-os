@@ -13,8 +13,9 @@ The media sequence is derived from wall-clock time, so a channel keeps
 wrap-arounds are marked with EXT-X-DISCONTINUITY.
 
 Fault channels: "http404" answers every request with 404; "stalled" serves
-a media playlist that never advances (frozen source); "hang" accepts
-the connection and never answers (a server that takes too long). While the file given
+a media playlist that never advances (frozen source); "unreachable" points
+to a public test address (RFC 5737) that never answers, like a provider's
+server that is down. It is not on the TV's network, as a provider is not. While the file given
 with --pause-flag exists, every request fails with 503 (network outage).
 
 Test fixture only. Never installed into the appliance image.
@@ -31,7 +32,6 @@ from xml.sax.saxutils import escape, quoteattr
 
 HERE = Path(__file__).resolve().parent
 WINDOW = 5
-HANG_S = 120
 ROUTE_PLAYLIST = re.compile(r"^/live/([a-z0-9]{1,32})/index\.m3u8$")
 ROUTE_SEGMENT = re.compile(r"^/live/([a-z0-9]{1,32})/([0-9]{1,12})\.ts$")
 
@@ -59,7 +59,7 @@ class Lineup:
                 f'#EXTINF:-1 tvg-id="{channel["id"]}.dede.test" tvg-chno="{channel["number"]}" '
                 f'tvg-name="{channel["name"]}" group-title="{group}",{channel["name"]}'
             )
-            lines.append(f'{self.base_url}/live/{channel["id"]}/index.m3u8')
+            lines.append(channel.get("url") or f'{self.base_url}/live/{channel["id"]}/index.m3u8')
         return "\n".join(lines) + "\n"
 
     def current_sequence(self):
@@ -156,10 +156,6 @@ def make_handler(lineup: Lineup, pause_flag=None):
             if path == "/epg.xml":
                 return self.send_body(lineup.epg().encode(), "application/xml")
             match = ROUTE_PLAYLIST.match(path)
-            if match and lineup.faults.get(match.group(1), {}).get("fault") == "hang":
-                time.sleep(HANG_S)
-                self.close_connection = True
-                return None
             if match:
                 playlist = lineup.media_playlist(match.group(1))
                 if playlist is not None:

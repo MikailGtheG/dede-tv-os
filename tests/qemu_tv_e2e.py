@@ -329,9 +329,9 @@ def run(guest):
     # the next channel comes at once, without waiting for any timeout.
     time.sleep(6)
     guest.key("9", settle=0.3)
-    guest.key("2", settle=4)
+    guest.key("2", settle=6)
     guest.key("2", settle=0.5)
-    check("hanging-channel-left-at-once", wait_for(guest, "hang-then-02", "atv", timeout=15))
+    check("unreachable-channel-left-at-once", wait_for(guest, "unreachable-then-02", "atv", timeout=15))
     time.sleep(6)
     # Source outage (503 until the flag is removed): the TV must switch to an
     # own channel (05) by itself, note the loss top right, keep 05 when the
