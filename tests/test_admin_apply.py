@@ -456,7 +456,7 @@ class ApplyTests(unittest.TestCase):
         self.assertIn(report["boot"]["medium"], ("cd", "image-file", "disk", "unknown"))
 
     def test_update_requests_start_the_update_services(self):
-        for kind in ("update-check", "update-install"):
+        for kind in ("update-check", "update-install", "measure"):
             self.assertTrue(self.remote(kind, "c" * 32)["ok"])
             self.assertTrue(self.units.read_text().endswith(f"start --no-block dede-{kind}.service\n"))
         self.assertEqual(self.remote("update-install", "c" * 32, x=1)["error"], "bad-request")

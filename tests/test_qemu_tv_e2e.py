@@ -57,6 +57,9 @@ class FakeAdmin(BaseHTTPRequestHandler):
                 return self.reply(200, f'{title} <input type="hidden" name="csrf" value="{"c" * 64}">')
             if self.path == "/iptv":
                 return self.reply(200, state.get("iptv", ""))
+            if self.path == "/system/measure.txt" and state.get("measured"):
+                return self.reply(200, "Dede TV 1.0.4\n8 Sender in der Liste\n\n== TRT 1  (Server 10.0.2.2)"
+                                       "\n  HLS mit 1 Qualitaeten\n\nFertig 12:00:00.\n")
             if self.path == "/system/backup":
                 import io
                 import tarfile
@@ -211,6 +214,9 @@ def _signed_in_post(self, state, body):
     if self.path == "/controls/volume" and form.get("max", "").isdigit():
         state["on_volume"](int(form["max"]))
         return self.reply(303, location="/apply/" + "b" * 32 + "?back=/controls")
+    if self.path == "/system/measure":
+        state["measured"] = state["broken"] != "no-measurement"
+        return self.reply(303, location="/apply/" + "6" * 32 + "?back=/system")
     if self.path == "/system/diagnostics" and state["broken"] != "no-diagnostics":
         return self.reply(303, location="/apply/" + "7" * 32 + "?back=/system")
     if self.path == "/system/restart-tv":
@@ -719,6 +725,11 @@ class E2ESelfTest(unittest.TestCase):
         steps = dict(self.run_against(FakeTv(broken="wg-not-removed")))
         self.assertTrue(steps["remote-wireguard-tunnel"])
         self.assertFalse(steps["remote-wireguard-removed"])
+
+    def test_missing_measurement_is_caught(self):
+        steps = dict(self.run_against(FakeTv(broken="no-measurement")))
+        self.assertTrue(steps["admin-diagnostics"])
+        self.assertFalse(steps["admin-measurement"])
 
     def test_missing_diagnostics_and_ignored_restart_are_caught(self):
         steps = dict(self.run_against(FakeTv(broken="no-diagnostics")))

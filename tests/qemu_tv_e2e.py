@@ -55,7 +55,7 @@ import check_qemu_channel as channel_check  # noqa: E402
 from check_qemu_tv_visual import classify as stock_kodi_check, read_ppm  # noqa: E402
 
 FIRST_PICTURE_TIMEOUT = int(os.environ.get("DEDE_E2E_FIRST_PICTURE_TIMEOUT", "240"))
-TOTAL_STEPS = 78
+TOTAL_STEPS = 79
 HANG_TIMEOUT = int(os.environ.get("DEDE_E2E_HANG_TIMEOUT", "420"))
 PAUSE_FLAG = os.environ.get("DEDE_E2E_PAUSE_FLAG", "/tmp/dede-iptv-outage")
 SERIAL_LOG = os.environ.get("DEDE_E2E_SERIAL_LOG", "/dev/null")
@@ -488,6 +488,7 @@ def run(guest):
     # Diagnostics and "restart the TV" from the console.
     session = admin_session()
     check("admin-diagnostics", session is not None and admin_diagnostics(session))
+    check("admin-measurement", session is not None and admin_measurement(session))
     check("admin-restart-tv", session is not None and admin_maintenance(session, "restart-tv")
           and wait_restart(guest, "trt1"))
     # Developer mode: on only with the password, key once, SSH key-only, off.
@@ -1032,6 +1033,24 @@ def admin_diagnostics(session):
     rows = re.findall(r'<div class="row film"><span>([^<]*)</span><span class="size">([^<]*)</span>', page)
     ok = ok and len(rows) >= 7 and {"Tailscale", "WireGuard"} <= {label for label, _ in rows}
     print(f"DEDE_E2E: admin: diagnostics {'PASS' if ok else 'FAIL'} {rows}", flush=True)
+    return ok
+
+
+def admin_measurement(session, timeout=300):
+    """Channel start measurement: started from the console, the report comes
+    as a download and names the test channels."""
+    cookies, csrf = session
+    status, location, _, _ = admin_request("POST", "/system/measure", {"csrf": csrf}, cookies)
+    ok = status == 303 and (location or "").startswith("/apply/") and admin_outcome(location, cookies)
+    report = ""
+    deadline = time.monotonic() + timeout
+    while ok and time.monotonic() < deadline:
+        status, _, report, _ = admin_request("GET", "/system/measure.txt", cookies=cookies)
+        if status == 200 and "Fertig" in report:
+            break
+        time.sleep(10)
+    ok = ok and "Sender in der Liste" in report and "== TRT 1" in report and "Fertig" in report
+    print(f"DEDE_E2E: admin: measurement {'PASS' if ok else 'FAIL'}: {report[-600:]!r}", flush=True)
     return ok
 
 
