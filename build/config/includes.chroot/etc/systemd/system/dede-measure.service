@@ -7,9 +7,10 @@ Wants=network-online.target
 Type=oneshot
 ExecStart=/usr/bin/python3 /usr/local/libexec/dede-measure
 TimeoutStartSec=900
-# Reads the IPTV address (group dede), writes only its report.
-DynamicUser=yes
-SupplementaryGroups=dede
+StandardOutput=journal+console
+# The console's user: reads the IPTV address (group dede), writes only its report.
+User=dede-admin
+Group=dede
 RuntimeDirectory=dede-measure
 RuntimeDirectoryMode=0755
 RuntimeDirectoryPreserve=yes
