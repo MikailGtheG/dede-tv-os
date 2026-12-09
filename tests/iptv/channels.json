@@ -51,6 +51,12 @@
       "number": 91,
       "name": "Test Stillstand",
       "fault": "stalled"
+    },
+    {
+      "id": "hanging",
+      "number": 92,
+      "name": "Test Keine Antwort",
+      "fault": "hang"
     }
   ],
   "virtual_channels": [

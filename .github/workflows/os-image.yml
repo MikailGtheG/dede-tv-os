@@ -141,7 +141,7 @@ jobs:
       - name: Package pinned experimental Dede TV skin
         shell: bash
         env:
-          DEDE_SKIN_SHA: 6d6d8736ed63e99d325c1a6a26833e44a3fa5579
+          DEDE_SKIN_SHA: 77136117361b558cc401575b5af82c9d789ecc50
           DEDE_ESTUARY_SHA: d1a1d48c3cb3722d39264ffdd8132f755ffecd27
         run: |
           set -euo pipefail
@@ -510,7 +510,7 @@ jobs:
           ) &
           while true; do
             tail -n0 -F /home/dede/.kodi/temp/kodi.log 2>/dev/null \
-              | grep --line-buffered -aE 'OpenFile|CloseFile|OnPlayBack|CCurlFile|SwitchToChannel|Previous channel|fatal|FATAL|terminate|Exception|error <general>|warning <general>|DEDE_VIRTUAL|DEDE_AUDIO|DEDE_LIVE|PVR|Playback|Player|resolve|plugin:' \
+              | grep --line-buffered -aE 'OpenFile|CloseFile|OnPlayBack|CCurlFile|SwitchToChannel|Previous channel|fatal|FATAL|terminate|Exception|error <general>|warning <general>|DEDE_VIRTUAL|DEDE_AUDIO|DEDE_LIVE|DEDE_OFFLINE|DEDE_LIST|PVR|Playback|Player|resolve|plugin:' \
               | grep --line-buffered -avE 'DBus|VDPAU|CAESinkALSA|parentheses|custom window|asked to focus' \
               | redact | sed -u 's/^/DEDE_CI_KODI: log| /' > /dev/ttyS0
             sleep 2

@@ -38,6 +38,7 @@ class LiveSourceTests(unittest.TestCase):
         self.assertIn(",Teşkilat TV\n", m3u)
         self.assertNotIn("offline", m3u)
         self.assertIn("/live/offline/index.m3u8", self.lineup.m3u(with_faults=True))
+        self.assertIn("/live/hanging/stream", self.lineup.m3u(with_faults=True))
 
     def test_live_window_advances_with_wall_clock(self):
         first = media_lines(self.lineup.media_playlist("kanald"))

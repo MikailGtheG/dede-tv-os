@@ -55,7 +55,7 @@ import check_qemu_channel as channel_check  # noqa: E402
 from check_qemu_tv_visual import classify as stock_kodi_check, read_ppm  # noqa: E402
 
 FIRST_PICTURE_TIMEOUT = int(os.environ.get("DEDE_E2E_FIRST_PICTURE_TIMEOUT", "240"))
-TOTAL_STEPS = 73
+TOTAL_STEPS = 78
 HANG_TIMEOUT = int(os.environ.get("DEDE_E2E_HANG_TIMEOUT", "420"))
 PAUSE_FLAG = os.environ.get("DEDE_E2E_PAUSE_FLAG", "/tmp/dede-iptv-outage")
 SERIAL_LOG = os.environ.get("DEDE_E2E_SERIAL_LOG", "/dev/null")
@@ -299,6 +299,13 @@ def run(guest):
     check("ok-reopens-list", wait_for(guest, "list-reopen", "kanald", mode="overlay", timeout=20))
     guest.key("esc", settle=2)
     check("back-closes-list", wait_for(guest, "list-closed", "kanald", timeout=15))
+    # Left open without a key, the list closes by itself after 20 s.
+    time.sleep(4)
+    guest.key("ret", settle=2)
+    check("list-closes-by-itself",
+          wait_for(guest, "list-idle-open", "kanald", mode="overlay", timeout=15)
+          and wait_for(guest, "list-idle-closed", "kanald", timeout=40)
+          and serial_contains("DEDE_LIST: closed after 20 s", timeout=10))
     time.sleep(6)
     # Direct channel number entry switches by itself after a short pause.
     guest.key("6", settle=0.5)
@@ -318,6 +325,14 @@ def run(guest):
         "DEDE_GUARD: channel id", "external stream unavailable", timeout=30))
     guest.key("ret", settle=1)
     check("home-list-plays-01", wait_for(guest, "home-ok-01", "trt1"))
+    # A channel whose server never answers (92) must not hold the remote:
+    # the next channel comes at once, without waiting for any timeout.
+    time.sleep(6)
+    guest.key("9", settle=0.3)
+    guest.key("2", settle=4)
+    guest.key("2", settle=0.5)
+    check("hanging-channel-left-at-once", wait_for(guest, "hang-then-02", "atv", timeout=15))
+    time.sleep(6)
     # Source outage (503 until the flag is removed): the TV must switch to an
     # own channel (05) by itself, note the loss top right, keep 05 when the
     # source is back and only note that. The viewer then returns with "1".
@@ -332,6 +347,23 @@ def run(guest):
               and serial_contains("DEDE_GUARD: IPTV source unreachable", timeout=10))
         check("outage-notice-shown",
               wait_serial_count("DEDE_CI_NOTICE: offline visible=True", notices + 1, timeout=30))
+        # Only own channels while offline: Up stays on 05 (the only one),
+        # and a grey channel in the list cannot be chosen.
+        check("outage-own-channels-only",
+              serial_contains("DEDE_OFFLINE: only own channels", timeout=20))
+        after_film_change()
+        fallen = serial_count("DEDE_GUARD: playing own channel")
+        guest.key("up", settle=8)
+        check("outage-up-stays-own", wait_for(guest, "outage-up", "dedefilm", timeout=20)
+              and serial_count("DEDE_GUARD: playing own channel") == fallen)
+        guest.key("ret", settle=2)
+        guest.key("up", settle=1)
+        guest.key("ret", settle=2)
+        check("outage-grey-not-chosen",
+              serial_contains("DEDE_OFFLINE: channel 4 not available", timeout=15)
+              and wait_for(guest, "outage-grey", "dedefilm", mode="overlay", timeout=15))
+        guest.key("esc", settle=2)
+        own = serial_count("DEDE_GUARD: playing own channel") - 1
         # A channel chosen during the outage cannot play: back to 05 at once.
         after_film_change()
         guest.key("2", settle=8)

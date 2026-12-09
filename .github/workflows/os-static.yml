@@ -245,6 +245,7 @@ jobs:
           python3 -m unittest discover -s tests -p "test_dyndns.py" -v
           python3 -m unittest discover -s tests -p "test_live.py" -v
           python3 -m unittest discover -s tests -p "test_kodi_audio.py" -v
+          python3 -m unittest discover -s tests -p "test_offline_channels.py" -v
           python3 -m unittest discover -s tests -p "test_fix_owners.py" -v
           sh -n build/config/hooks/live/0560-dede-update.hook.chroot
           sh -n build/config/hooks/live/0550-dede-data.hook.chroot

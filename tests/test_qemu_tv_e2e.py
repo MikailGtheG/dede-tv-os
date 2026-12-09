@@ -286,6 +286,8 @@ class FakeTv:
         self.volume, self.volume_max = 40, 80
         self.remote_keys = {}
         self.splash_frames = 0
+        self.list_idle = 0
+        self.hanging = False
 
     def serial_line(self, line):
         if self.serial:
@@ -331,7 +333,7 @@ class FakeTv:
                 self.serial_line("DEDE_CI_KODI: log| DEDE_VIRTUAL: Dede Film -> film-02.mkv @ 0.4s")
                 verdict = "mismatch" if self.broken == "virtual-wrong-position" else "ok"
                 self.serial_line(f"DEDE_CI_VIRTUAL: {verdict} file=film-02.mkv drift=-0.2s")
-            if self.film_frames == 3 and self.broken == "virtual-stops-after-film":
+            if self.film_frames == 3 and self.broken == "virtual-stops-after-film" and not self.offline:
                 self.home = True
         self.last_playing = playing
         if self.crash_at is None and ORDER[self.index] == "teskilat" and not self.list_open \
@@ -343,6 +345,12 @@ class FakeTv:
             self.down = False
             if self.broken == "restart-loses-channel":
                 self.index = 0
+        # The list closes when untouched (a frame with it open is seen first).
+        if self.list_open and self.broken != "list-stays-open":
+            self.list_idle += 1
+            if self.list_idle >= 2:
+                self.list_open = False
+                self.serial_line("DEDE_CI_KODI: log| DEDE_LIST: closed after 20 s without a key")
         self.source_tick()
         # CI guest: freeze Kodi once the source is back and 01 plays.
         if self.recovered and not self.hang_done and ORDER[self.index] == "trt1" \
@@ -355,11 +363,20 @@ class FakeTv:
         self.frames += 1
 
     def key(self, name):
+        self.list_idle = 0
+        own_only = self.offline and self.broken != "offline-keys-ignored"
+        if self.hanging and self.broken == "hang-blocks-keys":
+            return
         if name in ("pgup", "pgdn") or (self.list_open and name == "ret"):
             self.custom = False
         if self.list_open:
             if name == "down":
                 self.highlight = min(self.highlight + 1, len(ORDER) - 1)
+            elif name == "up":
+                self.highlight = max(self.highlight - 1, 0)
+            elif name == "ret" and own_only and ORDER[self.highlight] != "dedefilm":
+                self.serial_line(f"DEDE_CI_KODI: log| DEDE_OFFLINE: channel {self.highlight + 1} "
+                                 "not available")
             elif name == "ret":
                 self.index, self.list_open = self.highlight, False
             elif name == "esc":
@@ -369,9 +386,11 @@ class FakeTv:
             if name == "ret" and self.broken != "home-list-empty":
                 self.home, self.index = False, 0
             return
-        if name == "pgup":
+        if own_only and name in ("up", "down", "pgup", "pgdn"):
+            return  # the only own channel is 05
+        if name in ("pgup", "up"):
             self.index = min(self.index + 1, len(ORDER) - 1)
-        elif name == "pgdn":
+        elif name in ("pgdn", "down"):
             self.index = max(self.index - 1, 0)
         elif name == "ret":
             self.list_open, self.highlight = True, self.index
@@ -385,6 +404,9 @@ class FakeTv:
             numbers = {"1": 0, "2": 1, "3": 2, "4": 3, "5": 4, "6": 5}
             if self.entry.lstrip("0") in numbers:
                 self.index, self.entry, self.custom = numbers[self.entry.lstrip("0")], "", False
+                self.hanging = False
+            elif self.entry == "92":
+                self.entry, self.hanging = "", True
             elif self.entry == "90":
                 self.entry, self.home = "", True
                 if self.serial:
@@ -402,6 +424,7 @@ class FakeTv:
             # The guard: source unreachable, an own channel (05) instead.
             self.offline, self.back_at = True, None
             self.serial_line("DEDE_GUARD: IPTV source unreachable")
+            self.serial_line("DEDE_CI_KODI: log| DEDE_OFFLINE: only own channels")
             if self.broken != "no-notice":
                 self.serial_line("DEDE_CI_NOTICE: offline visible=True")
             if self.broken == "no-fallback":
@@ -767,6 +790,21 @@ class E2ESelfTest(unittest.TestCase):
     def test_empty_home_list_is_caught(self):
         steps = dict(self.run_against(FakeTv(broken="home-list-empty")))
         self.assertFalse(steps["home-list-plays-01"])
+
+    def test_list_that_never_closes_is_caught(self):
+        steps = dict(self.run_against(FakeTv(broken="list-stays-open")))
+        self.assertFalse(steps["list-closes-by-itself"])
+        self.assertTrue(steps["back-closes-list"])
+
+    def test_hanging_channel_holding_the_remote_is_caught(self):
+        steps = dict(self.run_against(FakeTv(broken="hang-blocks-keys")))
+        self.assertFalse(steps["hanging-channel-left-at-once"])
+
+    def test_internet_channels_reachable_offline_are_caught(self):
+        steps = dict(self.run_against(FakeTv(broken="offline-keys-ignored")))
+        self.assertTrue(steps["outage-plays-own-channel"])
+        self.assertFalse(steps["outage-up-stays-own"])
+        self.assertFalse(steps["outage-grey-not-chosen"])
 
     def test_missing_outage_recovery_is_caught(self):
         steps = dict(self.run_against(FakeTv(broken="no-recovery")))

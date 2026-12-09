@@ -11,6 +11,8 @@ import unittest
 ROOT = Path(__file__).resolve().parent.parent
 SERVICE = ROOT / "build/config/includes.chroot/usr/share/kodi/addons/service.dede-setup/service.py"
 sys.modules.setdefault("xbmc", types.ModuleType("xbmc"))
+if not hasattr(sys.modules["xbmc"], "Monitor"):
+    sys.modules["xbmc"].Monitor = object
 sys.modules.setdefault("xbmcgui", types.ModuleType("xbmcgui"))
 sys.modules.setdefault("xbmcvfs", types.ModuleType("xbmcvfs"))
 sys.path.insert(0, str(SERVICE.parent))
