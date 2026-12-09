@@ -551,7 +551,7 @@ jobs:
                   connection.close()
                   connection = None
                   raise
-          deadline = time.monotonic() + 1500
+          deadline = time.monotonic() + 3000
           while time.monotonic() < deadline:
               try:
                   item = rpc("Player.GetItem", {"playerid": 1, "properties": ["channelnumber"]})

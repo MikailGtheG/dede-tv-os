@@ -65,6 +65,8 @@ class Monitor(xbmc.Monitor):
             self.keys.handle(method.partition(".")[2], xbmc.getInfoLabel("ListItem.ChannelNumberLabel"))
         elif method == "Player.OnPlay":
             self.keys.on_play(data)
+        elif method == "Player.OnAVStart":
+            self.keys.on_av_start()
 
 
 def run():

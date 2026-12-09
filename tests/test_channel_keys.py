@@ -69,13 +69,14 @@ class KeysTests(unittest.TestCase):
         self.assertEqual(self.kodi.builtins, [])
 
     def test_a_channel_still_opening_is_stopped_first(self):
-        self.kodi.picture = False
         self.keys.on_play(json.dumps({"item": {"id": 20, "type": "channel"}}))
-        self.keys.handle("channel-next")
+        self.keys.handle("channel-next")        # 2 still opening: stop, then 5
         self.assertEqual((self.kodi.stopped, self.kodi.opened), (1, [50]))
-        self.kodi.picture = True
-        self.keys.handle("channel-next")
+        self.keys.on_av_start()
+        self.keys.handle("channel-next")        # 5 plays: straight to 7
         self.assertEqual((self.kodi.stopped, self.kodi.opened), (1, [50, 70]))
+        self.keys.handle("channel-next")        # 7 has not started yet
+        self.assertEqual((self.kodi.stopped, self.kodi.opened), (2, [50, 70, 10]))
 
     def test_current_channel_from_kodi_when_unknown(self):
         self.kodi.playing = 2
