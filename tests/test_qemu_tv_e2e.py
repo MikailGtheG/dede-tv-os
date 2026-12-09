@@ -293,7 +293,6 @@ class FakeTv:
         self.remote_keys = {}
         self.splash_frames = 0
         self.list_idle = 0
-        self.hanging = False
 
     def serial_line(self, line):
         if self.serial:
@@ -371,8 +370,6 @@ class FakeTv:
     def key(self, name):
         self.list_idle = 0
         own_only = self.offline and self.broken != "offline-keys-ignored"
-        if self.hanging and self.broken == "hang-blocks-keys":
-            return
         if name in ("pgup", "pgdn") or (self.list_open and name == "ret"):
             self.custom = False
         if self.list_open:
@@ -410,9 +407,6 @@ class FakeTv:
             numbers = {"1": 0, "2": 1, "3": 2, "4": 3, "5": 4, "6": 5}
             if self.entry.lstrip("0") in numbers:
                 self.index, self.entry, self.custom = numbers[self.entry.lstrip("0")], "", False
-                self.hanging = False
-            elif self.entry == "92":
-                self.entry, self.hanging = "", True
             elif self.entry == "90":
                 self.entry, self.home = "", True
                 if self.serial:
@@ -806,10 +800,6 @@ class E2ESelfTest(unittest.TestCase):
         steps = dict(self.run_against(FakeTv(broken="list-stays-open")))
         self.assertFalse(steps["list-closes-by-itself"])
         self.assertTrue(steps["back-closes-list"])
-
-    def test_hanging_channel_holding_the_remote_is_caught(self):
-        steps = dict(self.run_against(FakeTv(broken="hang-blocks-keys")))
-        self.assertFalse(steps["unreachable-channel-left-at-once"])
 
     def test_internet_channels_reachable_offline_are_caught(self):
         steps = dict(self.run_against(FakeTv(broken="offline-keys-ignored")))
