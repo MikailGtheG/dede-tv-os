@@ -81,7 +81,7 @@ jobs:
           grep -qx 'RuntimeDirectory=dede-tv' "$unit"
           grep -qx 'RuntimeDirectoryMode=0700' "$unit"
           grep -qx 'Environment=XDG_RUNTIME_DIR=/run/dede-tv' "$unit"
-          grep -qx 'ReadWritePaths=/home/dede /run/dede-tv' "$unit"
+          grep -qx 'ReadWritePaths=/home/dede /run/dede-tv -/srv/dede-tv/lineup' "$unit"
           grep -qx 'ExecStart=/bin/sh /usr/local/bin/dede-kodi-kiosk' "$unit"
           grep -q 'useradd --system --user-group' "$hook"
           ! grep -q -- '--uid 1000' "$hook"
