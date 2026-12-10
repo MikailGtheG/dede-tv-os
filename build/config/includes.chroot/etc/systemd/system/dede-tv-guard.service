@@ -18,8 +18,8 @@ RestartSec=5s
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=read-only
-# Dead channels, read by the skin service and the console.
-ReadWritePaths=-/srv/dede-tv/lineup
+# Dead channels and viewing statistics, read by Kodi and the console.
+ReadWritePaths=-/srv/dede-tv/lineup -/srv/dede-tv/stats
 PrivateTmp=true
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 # Kodi on loopback; the IPTV source (outside) only to see whether it answers.
