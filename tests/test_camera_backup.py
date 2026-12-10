@@ -8,6 +8,7 @@ import os
 import shutil
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 from pathlib import Path
@@ -135,11 +136,12 @@ class HelperTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "requests").mkdir()
-            (root / "requests" / "a.json").write_text(json.dumps({"camera": "Hof", "start": DAY0,
-                                                                   "end": DAY0 + 60}))
+            local = time.strftime("%Y-%m-%dT%H:%M", time.localtime(DAY0))
+            (root / "requests" / "a.json").write_text(json.dumps({"camera": "Hof", "local": local,
+                                                                   "minutes": 1}))
             (root / "requests" / "b.json").write_text("kaputt")
-            (root / "requests" / "c.json").write_text(json.dumps({"camera": "Hof", "start": DAY0,
-                                                                   "end": DAY0 + 5 * 3600}))
+            (root / "requests" / "c.json").write_text(json.dumps({"camera": "Hof", "local": local,
+                                                                   "minutes": 300}))
             camera = FakeCamera(0.5, [])
             disk = shutil._ntuple_diskusage(100 * GB, 50 * GB, 50 * GB)
             with mock.patch.object(cam.shutil, "disk_usage", return_value=disk):

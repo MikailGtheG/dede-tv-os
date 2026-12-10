@@ -55,7 +55,7 @@ import check_qemu_channel as channel_check  # noqa: E402
 from check_qemu_tv_visual import classify as stock_kodi_check, read_ppm  # noqa: E402
 
 FIRST_PICTURE_TIMEOUT = int(os.environ.get("DEDE_E2E_FIRST_PICTURE_TIMEOUT", "240"))
-TOTAL_STEPS = 89
+TOTAL_STEPS = 90
 HANG_TIMEOUT = int(os.environ.get("DEDE_E2E_HANG_TIMEOUT", "420"))
 PAUSE_FLAG = os.environ.get("DEDE_E2E_PAUSE_FLAG", "/tmp/dede-iptv-outage")
 SERIAL_LOG = os.environ.get("DEDE_E2E_SERIAL_LOG", "/dev/null")
@@ -593,6 +593,15 @@ def run(guest):
     check("stats-records-viewing", session is not None
           and admin_page_contains(session, "/stats", "<td>TRT 1</td>")
           and admin_page_contains(session, "/stats/viewing.csv", ",iptv:trt1.dede.test,TRT 1"))
+    # Camera module: switched on with a camera that is not there; the
+    # service reports it and the console never shows the password.
+    session = admin_session()
+    check("camera-module-reports", session is not None
+          and admin_form(session, "/cameras", {"enabled": "1", "nc_url": "", "nc_user": "", "nc_password": "",
+                                               "nc_folder": "", "cam_name_0": "Hof", "cam_host_0": "127.0.0.1",
+                                               "cam_password_0": "kamera-geheim"})
+          and admin_page_contains(session, "/cameras", 'class="warn"', timeout=180)
+          and not admin_page_contains(session, "/cameras", "kamera-geheim"))
     # Channel list: ATV moved before TRT 1, Show TV blocked; the TV restarts
     # with the new numbers (1 ATV, 4 Dede Film) and kanald keeps its 3.
     session = admin_session()

@@ -270,15 +270,18 @@ def round_for(name, camera, store, cloud, now=None, limit_for=buffer_limit):
 
 def relay(cameras, root=ROOT):
     """Recordings asked for in the console: requests/<id>.json with camera,
-    start, end -> fetched into <camera>/relay/, kept for a day."""
+    local (YYYY-MM-DDTHH:MM, this machine's time) and minutes -> fetched into
+    <camera>/relay/, kept for a day."""
     for old in root.glob("*/relay/*.mp4"):
         if time.time() - old.stat().st_mtime > MAX_AGE_S:
             old.unlink(missing_ok=True)
     for request in sorted((root / "requests").glob("*.json")):
         try:
             wanted = json.loads(request.read_text())
-            name, start, end = wanted["camera"], int(wanted["start"]), int(wanted["end"])
-        except (OSError, ValueError, KeyError, TypeError):
+            name = wanted["camera"]
+            start = int(time.mktime(time.strptime(wanted["local"], "%Y-%m-%dT%H:%M")))
+            end = start + 60 * int(wanted["minutes"])
+        except (OSError, ValueError, KeyError, TypeError, OverflowError):
             request.unlink(missing_ok=True)
             continue
         request.unlink(missing_ok=True)
@@ -318,7 +321,7 @@ def main():
             except Exception as error:  # noqa: BLE001 - one camera must not stop the others
                 log(f"{name}: {type(error).__name__}")
                 report.append({"name": name, "error": "camera"})
-        save_status({"at": int(time.time()), "cameras": report})
+        save_status({"at": int(time.time()), "utc_offset": time.localtime().tm_gmtoff, "cameras": report})
         deadline = time.monotonic() + ROUND_S
         while time.monotonic() < deadline:
             relay(cameras)
