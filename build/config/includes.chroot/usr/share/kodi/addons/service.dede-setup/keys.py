@@ -6,7 +6,6 @@ always switch at once (Player.Open also ends a hanging open); while offline
 only between the own channels. Typed digits show in the banner
 (dede.number)."""
 import json
-import threading
 import time
 
 DIGIT_WAIT_S = 1.5
@@ -21,8 +20,7 @@ class Keys:
         self.current = None
         self.started = True
         self.digits = ""
-        self.timer = None
-        self.lock = threading.Lock()
+        self.digits_due = None
 
     def call(self, method, params):
         reply = json.loads(self.rpc(json.dumps({"jsonrpc": "2.0", "id": 1, "method": method,
@@ -73,20 +71,17 @@ class Keys:
             else (0 if direction > 0 else len(ids) - 1)
         self.open(*channels[index])
 
-    def type_digit(self, digit):
-        with self.lock:
-            if self.timer is not None:
-                self.timer.cancel()
-            self.digits = (self.digits + digit)[-3:]
-            self.home.setProperty("dede.number", self.digits)
-            self.timer = threading.Timer(DIGIT_WAIT_S, self.number_done)
-            self.timer.daemon = True
-            self.timer.start()
+    def type_digit(self, digit, now=None):
+        self.digits = (self.digits + digit)[-3:]
+        self.digits_due = (time.monotonic() if now is None else now) + DIGIT_WAIT_S
+        self.home.setProperty("dede.number", self.digits)
 
-    def number_done(self):
-        with self.lock:
-            digits, self.digits, self.timer = self.digits, "", None
-            self.home.clearProperty("dede.number")
+    def tick(self, now):
+        """Switches to the typed number once no digit came for DIGIT_WAIT_S."""
+        if self.digits_due is None or now < self.digits_due:
+            return
+        digits, self.digits, self.digits_due = self.digits, "", None
+        self.home.clearProperty("dede.number")
         number = int(digits) if digits else None
         channel = next((c for c in self.channels() if c[1] == number), None)
         if channel is None:

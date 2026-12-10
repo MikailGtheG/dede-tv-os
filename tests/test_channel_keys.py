@@ -5,6 +5,7 @@ import importlib.util
 import json
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -16,7 +17,6 @@ from test_offline_channels import Home, Kodi, offline  # noqa: E402
 loader = importlib.machinery.SourceFileLoader("dede_keys", str(ADDON / "keys.py"))
 keys = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
 loader.exec_module(keys)
-keys.DIGIT_WAIT_S = 0.05
 
 
 class AllChannels(Kodi):
@@ -55,9 +55,7 @@ class KeysTests(unittest.TestCase):
         self.keys = keys.Keys(self.own, self.kodi.rpc, self.home, self.logs.append)
 
     def wait_digits(self):
-        timer = self.keys.timer
-        if timer is not None:
-            timer.join(2)
+        self.keys.tick(time.monotonic() + keys.DIGIT_WAIT_S)
 
     def test_channel_keys_switch_at_once(self):
         self.keys.on_play(json.dumps({"item": {"id": 20, "type": "channel"}, "player": {"playerid": 1}}))
@@ -89,6 +87,8 @@ class KeysTests(unittest.TestCase):
         self.assertEqual(self.home.props["dede.number"], "0")
         self.keys.handle("digit-7")
         self.assertEqual(self.home.props["dede.number"], "07")
+        self.keys.tick(time.monotonic())
+        self.assertEqual(self.kodi.opened, [], "waits for more digits")
         self.wait_digits()
         self.assertNotIn("dede.number", self.home.props)
         self.assertEqual(self.kodi.opened, [70])
