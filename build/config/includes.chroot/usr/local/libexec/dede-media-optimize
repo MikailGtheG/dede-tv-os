@@ -1,0 +1,433 @@
+#!/usr/bin/python3
+"""Dede TV film optimiser: films of the own channels are made even in
+loudness and playable by the graphics card, in the background.
+
+Uploaded films play at once as they are. This service then, film by film:
+  1. evens out the sound (EBU R128 loudness, two passes, AAC); the picture
+     is copied, so this takes minutes;
+  2. converts the picture to what this machine's graphics decode
+     (H.265 if it can, else H.264), with its encoder (VAAPI) where it has
+     one, else on the CPU. H.264 already in a decodable form stays.
+The result is checked (length, both streams, the last seconds decode) and
+then replaces the film under the same name (.mkv for containers that cannot
+hold H.264/AAC); the original is not kept. A film whose conversion fails is
+tried again a day later.
+
+It runs with the lowest CPU and disk priority (systemd: SCHED_IDLE, idle
+I/O), so the TV always comes first; it also pauses the converter while the
+rest of the system keeps the CPU busy, and resumes once it is quiet again.
+Progress for the console: /run/dede-media/status.json.
+"""
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+MEDIA = Path(os.environ.get("DEDE_MEDIA_ROOT", "/srv/dede-tv/media"))
+STATUS = Path(os.environ.get("DEDE_MEDIA_STATUS", "/run/dede-media/status.json"))
+STATE = MEDIA / ".dede-media-state.json"
+FFMPEG = os.environ.get("DEDE_FFMPEG", "ffmpeg")
+FFPROBE = os.environ.get("DEDE_FFPROBE", "ffprobe")
+VAINFO = os.environ.get("DEDE_VAINFO", "vainfo")
+RENDER = os.environ.get("DEDE_RENDER_NODE", "/dev/dri/renderD128")
+EXTENSIONS = {".mp4", ".mkv", ".mov", ".m4v", ".webm", ".avi", ".ts"}
+# Containers that hold H.264/H.265 with AAC; other films become .mkv.
+KEEP_CONTAINER = {".mp4": "mp4", ".m4v": "mp4", ".mov": "mov", ".mkv": "matroska"}
+ORDER_FILE = ".dede-order"
+TAG = "dede-tv"
+# Target loudness: louder than EBU broadcast (-23 LUFS), as the internet
+# channels usually are.
+LOUDNESS = "I=-16:TP=-1.5:LRA=11"
+AUDIO_RATE = "192k"
+SETTLE_S = 120          # a film must be unchanged this long before it is touched
+SCAN_EVERY_S = 120
+RETRY_AFTER_S = 24 * 3600
+# Pause the converter when the rest of the system uses more than BUSY of the
+# CPU for BUSY_FOR seconds; resume after QUIET_FOR seconds below QUIET.
+BUSY, BUSY_FOR, QUIET, QUIET_FOR = 0.80, 6, 0.50, 30
+SAMPLE_S = 2
+MIN_FREE = 1 << 30
+
+
+def log(message):
+    print(f"DEDE_MEDIA: {message}", flush=True)
+
+
+def run(args, timeout=None):
+    return subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=False)
+
+
+# -- what the machine can do -------------------------------------------------
+
+def capabilities(vainfo_output=None):
+    """{"decode": {codec...}, "encode": {codec...}} from vainfo."""
+    if vainfo_output is None:
+        try:
+            vainfo_output = run([VAINFO, "--display", "drm", "--device", RENDER], timeout=30).stdout
+        except (OSError, subprocess.SubprocessError):
+            vainfo_output = ""
+    found = {"decode": set(), "encode": set()}
+    for profile, entry in re.findall(r"VAProfile(\w+)\s*:\s*VAEntrypoint(\w+)", vainfo_output):
+        codec = "hevc" if profile.startswith("HEVCMain") and profile in ("HEVCMain", "HEVCMain10") \
+            else "h264" if profile.startswith("H264") and "Stereo" not in profile and "MultiviewHigh" not in profile \
+            else None
+        if codec is None:
+            continue
+        if entry == "VLD":
+            found["decode"].add(codec)
+        elif entry.startswith("EncSlice"):
+            found["encode"].add(codec)
+    return found
+
+
+def plan(caps):
+    """(target codec, ffmpeg video encoder options)."""
+    target = "hevc" if "hevc" in caps["decode"] else "h264"
+    if target in caps["encode"]:
+        return target, ["-vaapi_device", RENDER, "-vf", "format=nv12,hwupload",
+                        "-c:v", f"{target}_vaapi", "-rc_mode", "CQP", "-qp", "22"]
+    if target == "hevc":
+        return target, ["-c:v", "libx265", "-preset", "medium", "-crf", "23", "-pix_fmt", "yuv420p"]
+    return target, ["-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p",
+                    "-profile:v", "high"]
+
+
+# -- films -------------------------------------------------------------------
+
+def probe(path):
+    result = run([FFPROBE, "-v", "error", "-print_format", "json", "-show_format", "-show_streams",
+                  str(path)], timeout=120)
+    if result.returncode != 0:
+        return None
+    try:
+        info = json.loads(result.stdout)
+    except ValueError:
+        return None
+    streams = info.get("streams") or []
+    video = next((s for s in streams if s.get("codec_type") == "video"
+                  and not (s.get("disposition") or {}).get("attached_pic")), None)
+    audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    tags = {k.lower(): v for k, v in ((info.get("format") or {}).get("tags") or {}).items()}
+    try:
+        duration = float((info.get("format") or {}).get("duration") or 0)
+    except ValueError:
+        duration = 0.0
+    comment = str(tags.get("comment", ""))
+    return {"video": video and video.get("codec_name"), "pix_fmt": video and video.get("pix_fmt"),
+            "audio": audio and audio.get("codec_name"), "duration": duration,
+            # What this service already did, e.g. "a1+v-h264".
+            "done": comment[len(TAG) + 1:] if comment.startswith(f"{TAG}:") else ""}
+
+
+def needs(info, target):
+    """(sound to even out, picture to convert)."""
+    sound = info["audio"] is not None and "a1" not in info["done"].split("+")
+    video, pix_fmt = info["video"], info["pix_fmt"]
+    # Graphics decode 8-bit 4:2:0 H.264, and H.265 (also 10 bit) where they can.
+    playable = (video == "h264" and pix_fmt in ("yuv420p", "yuvj420p")) or \
+        (video == "hevc" and target == "hevc" and pix_fmt in ("yuv420p", "yuvj420p", "yuv420p10le"))
+    return sound, video is not None and not playable
+
+
+def films(root=MEDIA):
+    """The own channels' films; folders this service may not change (not
+    made by the console) are left out."""
+    for folder in sorted(p for p in root.iterdir() if p.is_dir() and not p.is_symlink()
+                         and not p.name.startswith(".") and os.access(p, os.W_OK)):
+        for entry in sorted(folder.iterdir()):
+            if entry.is_file() and not entry.is_symlink() and not entry.name.startswith(".") \
+                    and entry.suffix.lower() in EXTENSIONS:
+                yield entry
+
+
+def settled(path, now=None):
+    return (now or time.time()) - path.stat().st_mtime >= SETTLE_S
+
+
+# -- converting --------------------------------------------------------------
+
+def loudness(path):
+    """The first pass: measured loudness values for the second."""
+    result = run([FFMPEG, "-hide_banner", "-nostdin", "-i", str(path), "-map", "0:a:0", "-vn",
+                  "-af", f"loudnorm={LOUDNESS}:print_format=json", "-f", "null", "-"])
+    found = re.findall(r"\{[^{}]*\"input_i\"[^{}]*\}", result.stderr)
+    if result.returncode != 0 or not found:
+        return None
+    values = json.loads(found[-1])
+    if values.get("input_i") in ("-inf", "inf"):
+        return None
+    return (f"loudnorm={LOUDNESS}:measured_I={values['input_i']}:measured_TP={values['input_tp']}"
+            f":measured_LRA={values['input_lra']}:measured_thresh={values['input_thresh']}"
+            f":offset={values['target_offset']}:linear=true")
+
+
+def command(source, target_file, container, video_args, audio_filter, done):
+    """ffmpeg call for one pass; video_args None copies the picture."""
+    args = [FFMPEG, "-hide_banner", "-nostdin", "-y", "-progress", "pipe:1", "-nostats"]
+    if video_args and "-vaapi_device" in video_args:
+        index = video_args.index("-vaapi_device")
+        args += video_args[index:index + 2]
+        video_args = video_args[:index] + video_args[index + 2:]
+    args += ["-i", str(source), "-map", "0:v:0", "-map", "0:a:0?", "-map_metadata", "0"]
+    args += video_args if video_args else ["-c:v", "copy"]
+    if audio_filter:
+        args += ["-af", audio_filter, "-c:a", "aac", "-b:a", AUDIO_RATE, "-ar", "48000"]
+    else:
+        args += ["-c:a", "copy"]
+    if container == "mp4":
+        args += ["-movflags", "+faststart"]
+    args += ["-metadata", f"comment={TAG}:{done}", "-f", container, str(target_file)]
+    return args
+
+
+def cpu_times(pid=None):
+    """(busy, total) jiffies of the machine, or (busy) of one process tree."""
+    if pid is None:
+        values = [int(v) for v in Path("/proc/stat").read_text().split("\n", 1)[0].split()[1:]]
+        idle = values[3] + (values[4] if len(values) > 4 else 0)
+        return sum(values) - idle, sum(values)
+    fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+    return int(fields[11]) + int(fields[12]) + int(fields[13]) + int(fields[14])
+
+
+class Throttle:
+    """Pauses the converter while others need the CPU."""
+
+    def __init__(self, sample=cpu_times):
+        self.sample, self.last, self.paused = sample, None, False
+        self.busy_for = self.quiet_for = 0
+
+    def step(self, pid):
+        """Called every SAMPLE_S; returns True while the converter should rest."""
+        try:
+            busy, total = self.sample()
+            own = self.sample(pid)
+        except (OSError, ValueError, IndexError):
+            return self.paused
+        if self.last is not None:
+            d_total = max(total - self.last[1], 1)
+            others = max(busy - self.last[0] - (own - self.last[2]), 0) / d_total
+            if others > BUSY:
+                self.busy_for += SAMPLE_S
+                self.quiet_for = 0
+            elif others < QUIET:
+                self.quiet_for += SAMPLE_S
+                self.busy_for = 0
+            if not self.paused and self.busy_for >= BUSY_FOR:
+                self.paused = True
+            elif self.paused and self.quiet_for >= QUIET_FOR:
+                self.paused = False
+        self.last = (busy, total, own)
+        return self.paused
+
+
+def convert(args, duration, report, throttle=None):
+    """Runs ffmpeg, reporting progress (0..1) and pausing it as needed."""
+    process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    throttle = throttle or Throttle()
+    os.set_blocking(process.stdout.fileno(), False)
+    paused, buffer, next_sample = False, "", 0.0
+    try:
+        while process.poll() is None:
+            time.sleep(0.5)
+            try:
+                buffer += process.stdout.read() or ""
+            except (OSError, TypeError):
+                pass
+            for line in buffer.split("\n")[:-1]:
+                if line.startswith("out_time_us=") and line[12:].isdigit() and duration > 0:
+                    report(min(int(line[12:]) / 1e6 / duration, 1.0), paused)
+            buffer = buffer.rsplit("\n", 1)[-1]
+            if time.monotonic() >= next_sample:
+                next_sample = time.monotonic() + SAMPLE_S
+                rest = throttle.step(process.pid)
+                if rest != paused:
+                    process.send_signal(signal.SIGSTOP if rest else signal.SIGCONT)
+                    paused = rest
+                    log("paused, the TV needs the processor" if rest else "continuing")
+                    report(None, paused)
+    finally:
+        if process.poll() is None:
+            process.send_signal(signal.SIGCONT)
+            process.kill()
+            process.wait()
+    return process.returncode == 0
+
+
+def verified(source_info, path, target, audio_done):
+    info = probe(path)
+    if info is None or info["video"] is None:
+        return False
+    if source_info["audio"] is not None and info["audio"] != ("aac" if audio_done else source_info["audio"]):
+        return False
+    if target and info["video"] != target:
+        return False
+    if abs(info["duration"] - source_info["duration"]) > max(1.0, source_info["duration"] * 0.005):
+        return False
+    tail = max(info["duration"] - 3, 0)
+    check = run([FFMPEG, "-v", "error", "-nostdin", "-ss", f"{tail:.1f}", "-i", str(path), "-t", "2",
+                 "-f", "null", "-"], timeout=300)
+    return check.returncode == 0 and not check.stderr.strip()
+
+
+def rename_in_order(folder, old, new):
+    path = folder / ORDER_FILE
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return
+    if old not in lines:
+        return
+    fd, temp = tempfile.mkstemp(prefix=".order-", suffix=".tmp", dir=folder)
+    with os.fdopen(fd, "w", encoding="utf-8") as out:
+        out.write("\n".join(new if line == old else line for line in lines) + "\n")
+    os.chmod(temp, 0o640)
+    os.replace(temp, path)
+
+
+def optimise(path, target, video_args, report, throttle=None):
+    """One pass on one film (sound first, then the picture). Returns
+    "sound", "picture", "fine" or "failed"."""
+    info = probe(path)
+    if info is None:
+        return "failed"
+    sound, picture = needs(info, target)
+    if not sound and not picture:
+        return "fine"
+    if shutil.disk_usage(path.parent).free < path.stat().st_size * 1.2 + MIN_FREE:
+        log(f"{path.name}: not enough free space")
+        return "failed"
+    container = KEEP_CONTAINER.get(path.suffix.lower(), "matroska")
+    final = path if path.suffix.lower() in KEEP_CONTAINER else path.with_suffix(".mkv")
+    if final != path and final.exists():
+        return "failed"
+    done = [d for d in info["done"].split("+") if d]
+    audio_filter = None
+    if sound:
+        audio_filter = loudness(path)
+        if audio_filter is None:
+            return "failed"
+        done.append("a1")
+    elif picture:
+        done.append(f"v-{target}")
+    source = path.stat()
+    work = path.with_name(f".dede-work-{path.stem}{final.suffix}.part")
+    args = command(path, work, container, video_args if not sound else None, audio_filter,
+                   "+".join(dict.fromkeys(done)))
+    try:
+        ok = convert(args, info["duration"], report, throttle) \
+            and verified(info, work, None if sound else target, sound)
+        if not ok:
+            return "failed"
+        before = path.stat()
+        if (before.st_size, before.st_mtime) != (source.st_size, source.st_mtime):
+            return "failed"  # changed or replaced meanwhile (console)
+        os.chmod(work, before.st_mode & 0o777)
+        os.replace(work, final)
+        if final != path:
+            path.unlink(missing_ok=True)
+            rename_in_order(path.parent, path.name, final.name)
+        log(f"{final.parent.name}/{final.name}: {'sound evened out' if sound else 'picture now ' + target}")
+        return "sound" if sound else "picture"
+    except FileNotFoundError:
+        return "failed"  # deleted meanwhile (console)
+    finally:
+        work.unlink(missing_ok=True)
+
+
+# -- service loop --------------------------------------------------------------
+
+def load_state():
+    try:
+        value = json.loads(STATE.read_text(encoding="utf-8"))
+        return value if isinstance(value, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save(path, value, mode=0o640):
+    fd, temp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    with os.fdopen(fd, "w", encoding="utf-8") as out:
+        json.dump(value, out, ensure_ascii=False)
+    os.chmod(temp, mode)
+    os.replace(temp, path)
+
+
+def main():
+    caps = capabilities()
+    target, video_args = plan(caps)
+    hardware = "vaapi" if "-vaapi_device" in video_args else "cpu"
+    log(f"target {target}, encoder {hardware}, graphics decode {sorted(caps['decode']) or 'none'}")
+    status = {"target": target, "encoder": hardware, "decode": sorted(caps["decode"])}
+
+    def publish(**values):
+        status.update(values)
+        try:
+            save(STATUS, status, mode=0o644)
+        except OSError:
+            pass
+
+    while True:
+        state = load_state()
+        now = time.time()
+        queue, ready, total = [], 0, 0
+        for path in films():
+            total += 1
+            stat = path.stat()
+            key = str(path.relative_to(MEDIA))
+            entry = state.get(key) or {}
+            if entry.get("size") == stat.st_size and entry.get("mtime") == stat.st_mtime \
+                    and entry.get("target") == target:
+                if entry.get("result") == "fine":
+                    ready += 1
+                    continue
+                if entry.get("result") == "failed" and now - entry.get("at", 0) < RETRY_AFTER_S:
+                    continue
+            if settled(path, now):
+                queue.append(path)
+        failed = sorted(k for k, v in state.items() if isinstance(v, dict) and v.get("result") == "failed")
+        publish(films=total, ready=ready, waiting=len(queue), failed=failed, current=None, paused=False)
+        # Sound of every film first (quick), then the pictures.
+        for path in queue:
+            key = str(path.relative_to(MEDIA))
+            publish(current={"name": key, "progress": 0.0})
+
+            def report(progress, paused, key=key):
+                if progress is not None:
+                    status["current"] = {"name": key, "progress": round(progress, 3)}
+                publish(paused=paused)
+
+            try:
+                result = optimise(path, target, video_args, report)
+            except (OSError, subprocess.SubprocessError) as error:
+                log(f"{key}: {type(error).__name__}")
+                result = "failed"
+            if result == "failed":
+                log(f"{key}: not converted, trying again in a day")
+            final = path if path.exists() else path.with_suffix(".mkv")
+            if final.exists():
+                stat = final.stat()
+                state = load_state()
+                state.pop(key, None)
+                state[str(final.relative_to(MEDIA))] = {
+                    "size": stat.st_size, "mtime": stat.st_mtime, "at": time.time(), "target": target,
+                    "result": "fine" if result == "fine" else "failed" if result == "failed" else "again"}
+                save(STATE, state)
+            if result in ("sound", "picture"):
+                break  # look again: the picture of this film may be next
+        else:
+            publish(current=None, paused=False)
+            time.sleep(SCAN_EVERY_S)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        pass

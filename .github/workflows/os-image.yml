@@ -103,7 +103,7 @@ jobs:
       - name: Build pinned administration console
         shell: bash
         env:
-          DEDE_WEB_SHA: 931facd99bc4aa1dfa4e649a07592253d7d0dda5
+          DEDE_WEB_SHA: 3738649cacefc0126ba5e91d2d2cf12ac31b1226
         run: |
           set -euo pipefail
           mkdir -p /tmp/dede-web-source
@@ -1729,6 +1729,10 @@ jobs:
             usr/local/lib/dede-tv/dede_kodi_rpc.py \
             usr/local/lib/dede-tv/dede_lineup.py \
             usr/local/libexec/dede-lineup-apply \
+            usr/local/libexec/dede-media-optimize \
+            etc/systemd/system/dede-media.service \
+            etc/systemd/system/multi-user.target.wants/dede-media.service \
+            usr/bin/vainfo \
             etc/tmpfiles.d/dede-lineup.conf \
             etc/systemd/system/dede-tv-guard.service \
             usr/local/libexec/dede-kodi-watchdog \
