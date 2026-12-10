@@ -54,6 +54,7 @@ class ApplyTests(unittest.TestCase):
                "DEDE_JOURNALCTL": str(self.fake_journal()),
                "DEDE_VERSION_FILE": str(self.tmp / "version"),
                "DEDE_DEVMODE_RUN": str(self.tmp / "devmode"),
+               "DEDE_AUDIO_CONFIG": str(self.tmp / "etc" / "audio.conf"),
                "DEDE_SSH_KEYGEN": str(self.fake_keygen())}
         old = {k: os.environ.get(k) for k in env}
         os.environ.update(env)
@@ -397,6 +398,14 @@ class ApplyTests(unittest.TestCase):
         self.assertEqual((self.tmp / "etc" / "tailscale.conf").read_text().splitlines()[1:],
                          ["TS_STATE=Running"])
         self.assertEqual(self.remote("tailscale-login", "f" * 32, x=1)["error"], "bad-request")
+
+    def test_sound_output_is_validated_and_written(self):
+        self.assertTrue(self.remote("audio", "a" * 31 + "1", output="hdmi:PCH:0")["ok"])
+        self.assertIn("AUDIO_OUTPUT=hdmi:PCH:0\n", (self.tmp / "etc" / "audio.conf").read_text())
+        for bad in ("hdmi:PCH:0\nX=1", "hdmi:../x:0", "speaker", 3):
+            with self.subTest(output=bad):
+                self.assertEqual(self.remote("audio", "a" * 31 + "2", output=bad)["error"], "bad-request")
+        self.assertIn("AUDIO_OUTPUT=hdmi:PCH:0\n", (self.tmp / "etc" / "audio.conf").read_text())
 
     def test_devmode_key_is_answered_once_and_gone_when_off(self):
         on = self.remote("devmode-on", "d" * 32)

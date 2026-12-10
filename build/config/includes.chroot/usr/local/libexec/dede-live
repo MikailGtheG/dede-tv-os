@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Dede TV live picture for the console's remote in the browser.
 
-Each connection to live.sock gets the next JPEG of the TV picture (640 px
-wide, 5 frames/s) and is closed. ffmpeg grabs the screen only while frames
-are asked for and stops a few seconds after the last request.
+Each connection to live.sock gets the next JPEG of the TV picture (640x360,
+10 frames/s) and is closed. Kodi itself hands over the video frames
+(service.dede-setup, RenderCapture) on feed.sock while the file "wanted" is
+fresh; a screen grab only saw a frozen buffer once Kodi flips pages on real
+graphics. ffmpeg turns the frames into JPEGs and stops a few seconds after
+the last request.
 """
 import os
 import socket
@@ -13,10 +16,11 @@ import time
 from pathlib import Path
 
 RUNTIME = Path(os.environ.get("DEDE_LIVE_RUNTIME", "/run/dede-live"))
+WANTED = RUNTIME / "wanted"
 FFMPEG = os.environ.get("DEDE_LIVE_FFMPEG", "ffmpeg")
-DISPLAY = os.environ.get("DISPLAY", ":0")
-FPS = 5
-WIDTH = 640
+FPS = 10
+WIDTH, HEIGHT = 640, 360
+FRAME_BYTES = WIDTH * HEIGHT * 4  # BGRA from Kodi
 QUALITY = 10  # ffmpeg -q:v, 2 (best) .. 31
 IDLE_S = 10
 WAIT_S = 8  # the first frame after a start can take a few seconds
@@ -30,8 +34,8 @@ def log(message):
 
 
 def command():
-    return [FFMPEG, "-nostdin", "-loglevel", "error", "-f", "x11grab", "-draw_mouse", "0",
-            "-framerate", str(FPS), "-i", DISPLAY, "-vf", f"scale={WIDTH}:-2",
+    return [FFMPEG, "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "bgra",
+            "-s", f"{WIDTH}x{HEIGHT}", "-r", str(FPS), "-i", "-",
             "-q:v", str(QUALITY), "-flush_packets", "1", "-f", "mjpeg", "-"]
 
 
@@ -63,6 +67,10 @@ class Grabber:
     def next_frame(self, timeout=WAIT_S):
         """The first frame newer than this call, or None."""
         deadline = time.monotonic() + timeout
+        try:
+            WANTED.touch()  # Kodi sends frames while this is fresh
+        except OSError:
+            pass
         with self.lock:
             self.wanted = time.monotonic()
             seen = self.seq
@@ -79,7 +87,7 @@ class Grabber:
             return
         self.started = time.monotonic()
         try:
-            self.process = subprocess.Popen(self.argv, stdin=subprocess.DEVNULL,
+            self.process = subprocess.Popen(self.argv, stdin=subprocess.PIPE,
                                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         except OSError as error:
             log(f"cannot start ffmpeg: {error}")
@@ -103,6 +111,18 @@ class Grabber:
             if self.process is process:
                 self.process = None
         log(f"picture stopped ({process.returncode})")
+
+    def feed(self, frame):
+        """One raw frame from Kodi into ffmpeg (dropped while it is not running)."""
+        with self.lock:
+            process = self.process
+        if process is None:
+            return
+        try:
+            process.stdin.write(frame)
+            process.stdin.flush()
+        except (OSError, ValueError):
+            pass
 
     def stop_when_idle(self):
         with self.lock:
@@ -144,6 +164,28 @@ def serve(grabber, path):
         threading.Thread(target=answer, args=(conn,), daemon=True).start()
 
 
+def receive(grabber, path):
+    """Kodi's frames: exactly FRAME_BYTES each, one sender at a time."""
+    path.unlink(missing_ok=True)
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(str(path))
+    os.chmod(path, 0o660)
+    server.listen(1)
+    while True:
+        conn, _ = server.accept()
+        with conn:
+            conn.settimeout(30)
+            buffer = bytearray()
+            try:
+                while chunk := conn.recv(1 << 20):
+                    buffer += chunk
+                    while len(buffer) >= FRAME_BYTES:
+                        grabber.feed(bytes(buffer[:FRAME_BYTES]))
+                        del buffer[:FRAME_BYTES]
+            except OSError:
+                pass
+
+
 def main():
     grabber = Grabber()
 
@@ -152,6 +194,7 @@ def main():
             time.sleep(2)
             grabber.stop_when_idle()
     threading.Thread(target=idle_watch, daemon=True).start()
+    threading.Thread(target=receive, args=(grabber, RUNTIME / "feed.sock"), daemon=True).start()
     serve(grabber, RUNTIME / "live.sock")
 
 

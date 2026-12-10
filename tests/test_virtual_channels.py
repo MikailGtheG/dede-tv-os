@@ -180,6 +180,8 @@ class SyncTests(Fixture):
         self.assertEqual([c["name"] for c in applied], ["Dede Film"])
         m3u = self.sync.PLAYLIST.read_text()
         self.assertIn('tvg-chno="5"', m3u)
+        # A file, not a live stream: Kodi must not pace it by the live clock.
+        self.assertIn('group-title="Eigene Sender" realtime="false",Dede Film', m3u)
         self.assertIn(",Dede Film\nplugin://plugin.video.dede-virtual/?channel=Dede%20Film\n", m3u)
         settings = {s.get("id"): s.text for s in ET.parse(self.sync.INSTANCE).getroot()}
         self.assertEqual(settings["m3uPathType"], "0")

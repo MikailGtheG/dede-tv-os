@@ -258,8 +258,11 @@ def render_playlist(channels):
     lines = ["#EXTM3U"]
     for channel in sorted(channels, key=lambda c: c["number"]):
         query = urllib.parse.urlencode({"channel": channel["name"]}, quote_via=urllib.parse.quote)
+        # realtime="false": a file, not a live stream. Kodi otherwise paces it
+        # by the live clock and keeps resyncing the sound (stutter).
         lines.append(f'#EXTINF:-1 tvg-id="{tvg_id(channel["name"])}" tvg-chno="{channel["number"]}" '
-                     f'tvg-name="{channel["name"]}" group-title="Eigene Sender",{channel["name"]}')
+                     f'tvg-name="{channel["name"]}" group-title="Eigene Sender" realtime="false",'
+                     f'{channel["name"]}')
         lines.append(f"{PLUGIN}?{query}")
     return "\n".join(lines) + "\n"
 

@@ -67,6 +67,7 @@ class InstallTests(unittest.TestCase):
         self.answer(
             findmnt={"": "/dev/loop0"},
             losetup={"": str(self.iso)},
+            sfdisk={"-J": json.dumps({"partitiontable": {"label": "dos", "partitions": []}})},
             lsblk={
                 "-J -o NAME,TYPE,PKNAME /dev/loop0": json.dumps({"blockdevices": [{"name": "loop0", "type": "loop"}]}),
                 "-J -b -o NAME,TYPE,PKNAME,RO,RM,SIZE /dev/loop0": json.dumps(
@@ -87,6 +88,20 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(data[:size], self.iso.read_bytes()[:size])
         self.assertEqual(data[size:], b"\xff" * (100 * 2048 - size))
         self.assertIn("blockdev --rereadpt", self.calls.read_text())
+
+    def test_partitions_of_a_used_stick_behind_the_image_are_dropped(self):
+        # Real sfdisk on a disk file: the image's partition stays, the
+        # stick's own dede-boot and dede-data behind it go.
+        (self.bin / "sfdisk").unlink()
+        disk = self.tmp / "stick.img"
+        disk.write_bytes(bytes(64 << 20))
+        subprocess.run(["sfdisk", "-q", str(disk)], check=True, input=(
+            "label: dos\nstart=2048, size=8192, type=83\n"
+            "start=20480, size=20480, type=83\nstart=40960, size=40960, type=83\n"), text=True)
+        self.install.drop_partitions_behind(str(disk), 10 * 1024 * 1024)
+        parts = json.loads(subprocess.run(["sfdisk", "-J", str(disk)], capture_output=True,
+                                          text=True, check=True).stdout)["partitiontable"]["partitions"]
+        self.assertEqual([p["start"] for p in parts], [2048])
 
     def test_unsuitable_targets_are_refused(self):
         for kwargs, reason in (({"target_size": 4 * GIB}, "target-too-small"),

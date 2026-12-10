@@ -39,6 +39,8 @@ xinit
 # xrandr: a laptop shows the TV only, not its own (closed) screen.
 x11-xserver-utils
 systemd-resolved
+# Clock from the internet: old laptops and thin clients often keep a wrong one.
+systemd-timesyncd
 # ffprobe measures local 24/7 channel video durations.
 ffmpeg
 # Remote access over WireGuard (wg-quick needs ip from iproute2).
