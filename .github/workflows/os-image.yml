@@ -1804,6 +1804,10 @@ jobs:
           for unit in ssh.service ssh.socket; do
             test "$(unsquashfs -lls "$squashfs" "etc/systemd/system/$unit" | grep -o -- '-> /dev/null')" = '-> /dev/null'
           done
+          # Only systemd-networkd configures the network.
+          for unit in networking.service ifup@.service; do
+            test "$(unsquashfs -lls "$squashfs" "etc/systemd/system/$unit" | grep -o -- '-> /dev/null')" = '-> /dev/null'
+          done
           ! unsquashfs -lls "$squashfs" etc/ssh | grep -q ssh_host_
           # Releases trust only the production key; CI images also the test
           # key their update tests sign with.

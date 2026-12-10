@@ -55,7 +55,7 @@ import check_qemu_channel as channel_check  # noqa: E402
 from check_qemu_tv_visual import classify as stock_kodi_check, read_ppm  # noqa: E402
 
 FIRST_PICTURE_TIMEOUT = int(os.environ.get("DEDE_E2E_FIRST_PICTURE_TIMEOUT", "240"))
-TOTAL_STEPS = 79
+TOTAL_STEPS = 80
 HANG_TIMEOUT = int(os.environ.get("DEDE_E2E_HANG_TIMEOUT", "420"))
 PAUSE_FLAG = os.environ.get("DEDE_E2E_PAUSE_FLAG", "/tmp/dede-iptv-outage")
 SERIAL_LOG = os.environ.get("DEDE_E2E_SERIAL_LOG", "/dev/null")
@@ -497,6 +497,7 @@ def run(guest):
     check("devmode-on-with-password", bool(key))
     check("devmode-key-once", bool(key) and devmode_key_gone(session, key))
     check("devmode-ssh-key-only", bool(key) and devmode_ssh(key))
+    check("network-one-dhcp-client", bool(key) and one_dhcp_client(key))
     check("devmode-off-closes-ssh", bool(key) and admin_devmode_off(session, key))
     # IPv6 remote access: the guest gets 2001:db8:1::/64 from QEMU. The name
     # is suggested for new WireGuard devices; DynDNS runs in its sandbox and
@@ -1117,6 +1118,17 @@ def devmode_ssh(key):
     ok = status == 0 and "dede-ssh-ok\nactive" in output \
         and "Permission denied (publickey)" in refused
     print(f"DEDE_E2E: devmode: ssh {'PASS' if ok else 'FAIL'} ({status} {output[-120:]!r} / {refused[-80:]!r})",
+          flush=True)
+    return ok
+
+
+def one_dhcp_client(key):
+    """Only systemd-networkd configures the network: ifupdown's dhcpcd is off."""
+    status, output = ssh(key[1], command="pidof dhcpcd >/dev/null && echo dhcpcd-running; "
+                                         "systemctl is-enabled networking.service; "
+                                         "networkctl list --no-legend | grep -c configured")
+    ok = status == 0 and output.split() == ["masked", "1"]
+    print(f"DEDE_E2E: network: one dhcp client {'PASS' if ok else 'FAIL'} ({status} {output[-120:]!r})",
           flush=True)
     return ok
 
