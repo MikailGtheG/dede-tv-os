@@ -257,9 +257,12 @@ class KeymapHookTests(unittest.TestCase):
             with self.subTest(device=device):
                 self.assertEqual(action("FullscreenLiveTV", device, ok),
                                  "ActivateWindow(PVROSDChannels)")
-                self.assertEqual(action("FullscreenLiveTV", device, chup), "ChannelUp")
+                self.assertEqual(action("FullscreenLiveTV", device, chup), "NotifyAll(dede,channel-next)")
+                self.assertEqual(action("FullscreenLiveTV", device, "five"), "NotifyAll(dede,digit-5)")
                 self.assertEqual(action("FullscreenLiveTV", device, back), "noop")
-        self.assertEqual(action("FullscreenLiveTV", "remote", "channelminus"), "ChannelDown")
+        self.assertEqual(action("FullscreenLiveTV", "remote", "channelminus"),
+                         "NotifyAll(dede,channel-previous)")
+        self.assertEqual(action("FullscreenLiveTV", "keyboard", "numpadzero"), "NotifyAll(dede,digit-0)")
         # Back must still close the channel list (global binding, not overridden).
         self.assertIsNone(action("PVROSDChannels", "remote", "back"))
         self.assertEqual(action("global", "remote", "back"), "Back")

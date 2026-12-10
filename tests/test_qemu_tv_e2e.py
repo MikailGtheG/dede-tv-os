@@ -293,6 +293,7 @@ class FakeTv:
         self.remote_keys = {}
         self.splash_frames = 0
         self.list_idle = 0
+        self.opening = False
 
     def serial_line(self, line):
         if self.serial:
@@ -370,6 +371,8 @@ class FakeTv:
     def key(self, name):
         self.list_idle = 0
         own_only = self.offline and self.broken != "offline-keys-ignored"
+        if self.opening and self.broken == "opening-drops-keys":
+            return
         if name in ("pgup", "pgdn") or (self.list_open and name == "ret"):
             self.custom = False
         if self.list_open:
@@ -399,6 +402,8 @@ class FakeTv:
             self.list_open, self.highlight = True, self.index
         elif name == "esc" and self.broken == "back-leaves-tv":
             self.home = True
+        elif name.isdigit() and own_only:
+            self.serial_line(f"DEDE_CI_KODI: log| DEDE_KEYS: no channel {name}")
         elif name.isdigit() and self.broken != "no-number-entry":
             self.entry += name
             if self.entry == "07":
@@ -407,6 +412,9 @@ class FakeTv:
             numbers = {"1": 0, "2": 1, "3": 2, "4": 3, "5": 4, "6": 5}
             if self.entry.lstrip("0") in numbers:
                 self.index, self.entry, self.custom = numbers[self.entry.lstrip("0")], "", False
+                self.opening = False
+            elif self.entry == "92":
+                self.entry, self.opening = "", True
             elif self.entry == "90":
                 self.entry, self.home = "", True
                 if self.serial:
@@ -800,6 +808,10 @@ class E2ESelfTest(unittest.TestCase):
         steps = dict(self.run_against(FakeTv(broken="list-stays-open")))
         self.assertFalse(steps["list-closes-by-itself"])
         self.assertTrue(steps["back-closes-list"])
+
+    def test_keys_dropped_while_a_channel_opens_are_caught(self):
+        steps = dict(self.run_against(FakeTv(broken="opening-drops-keys")))
+        self.assertFalse(steps["unreachable-channel-left-at-once"])
 
     def test_internet_channels_reachable_offline_are_caught(self):
         steps = dict(self.run_against(FakeTv(broken="offline-keys-ignored")))

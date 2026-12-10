@@ -55,7 +55,7 @@ import check_qemu_channel as channel_check  # noqa: E402
 from check_qemu_tv_visual import classify as stock_kodi_check, read_ppm  # noqa: E402
 
 FIRST_PICTURE_TIMEOUT = int(os.environ.get("DEDE_E2E_FIRST_PICTURE_TIMEOUT", "240"))
-TOTAL_STEPS = 78
+TOTAL_STEPS = 79
 HANG_TIMEOUT = int(os.environ.get("DEDE_E2E_HANG_TIMEOUT", "420"))
 PAUSE_FLAG = os.environ.get("DEDE_E2E_PAUSE_FLAG", "/tmp/dede-iptv-outage")
 SERIAL_LOG = os.environ.get("DEDE_E2E_SERIAL_LOG", "/dev/null")
@@ -325,13 +325,20 @@ def run(guest):
         "DEDE_GUARD: channel id", "external stream unavailable", timeout=30))
     guest.key("ret", settle=1)
     check("home-list-plays-01", wait_for(guest, "home-ok-01", "trt1"))
+    # A channel whose server never answers (92) must not hold the remote:
+    # the next channel comes at once, without waiting for any timeout.
+    time.sleep(6)
+    guest.key("9", settle=0.3)
+    guest.key("2", settle=6)
+    guest.key("2", settle=0.5)
+    check("unreachable-channel-left-at-once", wait_for(guest, "unreachable-then-02", "atv", timeout=15))
+    time.sleep(6)
     # Source outage (503 until the flag is removed): the TV must switch to an
     # own channel (05) by itself, note the loss top right, keep 05 when the
     # source is back and only note that. The viewer then returns with "1".
     time.sleep(6)
     flag = Path(PAUSE_FLAG)
     notices = serial_count("DEDE_CI_NOTICE: offline visible=True")
-    own = serial_count("DEDE_GUARD: playing own channel")
     try:
         flag.touch()
         fallback = wait_for(guest, "outage-own-channel", "dedefilm", timeout=240)
@@ -355,13 +362,14 @@ def run(guest):
               serial_contains("DEDE_OFFLINE: channel 4 not available", timeout=15)
               and wait_for(guest, "outage-grey", "dedefilm", mode="overlay", timeout=15))
         guest.key("esc", settle=2)
-        own = serial_count("DEDE_GUARD: playing own channel") - 1
-        # A channel chosen during the outage cannot play: back to 05 at once.
+        # The number of an internet channel does nothing during the outage.
         after_film_change()
+        fallen = serial_count("DEDE_GUARD: playing own channel")
         guest.key("2", settle=8)
-        check("outage-choice-falls-back",
-              wait_serial_count("DEDE_GUARD: playing own channel", own + 2, timeout=90)
-              and wait_for(guest, "outage-choice-own", "dedefilm", timeout=90)
+        check("outage-number-ignored",
+              serial_contains("DEDE_KEYS: no channel 2", timeout=15)
+              and wait_for(guest, "outage-number-own", "dedefilm", timeout=20)
+              and serial_count("DEDE_GUARD: playing own channel") == fallen
               and serial_count("DEDE_CI_NOTICE: offline visible=True") == notices + 1)
     finally:
         # Do not poison later tests when capture/monitor operations fail.

@@ -1,29 +1,21 @@
 """While the guard notes the IPTV source as unreachable: the internet
 channels are grey in the channel list and cannot be chosen, and the channel
-keys only move between the own channels.
+keys only move between the own channels (keys.py).
 
-An extra keymap (only while offline) sends those keys here; online, Kodi's
-own channel switching is untouched."""
+An extra keymap (only while offline) sends OK in the channel list here;
+online, Kodi's own channel list is untouched."""
 import json
 import os
 
 OWN_GROUP = "Eigene Sender"
 # The skin compares each list row with this many dede.own.<n> properties.
 SLOTS = 50
-KEYS_NEXT = ("up", "pageup")
-KEYS_PREVIOUS = ("down", "pagedown")
-REMOTE_NEXT = ("up", "pageplus", "channelplus")
-REMOTE_PREVIOUS = ("down", "pageminus", "channelminus")
 
 
 def keymap():
     def keys(names, message):
         return "".join(f"<{name}>NotifyAll(dede,{message})</{name}>" for name in names)
     return ("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<keymap>\n"
-            "  <FullscreenLiveTV>\n"
-            f"    <keyboard>{keys(KEYS_NEXT, 'own-next')}{keys(KEYS_PREVIOUS, 'own-previous')}</keyboard>\n"
-            f"    <remote>{keys(REMOTE_NEXT, 'own-next')}{keys(REMOTE_PREVIOUS, 'own-previous')}</remote>\n"
-            "  </FullscreenLiveTV>\n"
             "  <PVROSDChannels>\n"
             f"    <keyboard>{keys(('return', 'enter'), 'select')}</keyboard>\n"
             f"    <remote>{keys(('select', 'enter'), 'select')}</remote>\n"
@@ -98,10 +90,10 @@ class Offline:
                 self.builtin("Action(Select)")
             else:
                 self.log(f"DEDE_OFFLINE: channel {focused_number} not available")
-        elif message in ("own-next", "own-previous") and self.own:
-            self.step(1 if message == "own-next" else -1)
 
     def step(self, direction):
+        if not self.own:
+            return
         item = (self.call("Player.GetItem", {"playerid": 1, "properties": ["channelnumber"]})
                 or {}).get("item") or {}
         current = item.get("channelnumber") if item.get("type") == "channel" else None

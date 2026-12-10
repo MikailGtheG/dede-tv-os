@@ -1,8 +1,10 @@
 """Publish to the skin: the administration's setup code and address, and
 the guard's short notice when the internet goes away or comes back. Also
-keeps the chosen sound output (audio.py), limits the channel keys to the own
-channels while offline (offline.py) and closes an untouched channel list."""
+keeps the chosen sound output (audio.py), handles the channel keys (keys.py,
+own channels only while offline: offline.py) and closes an untouched
+channel list."""
 import os
+import queue
 import re
 import time
 
@@ -11,6 +13,7 @@ import xbmcgui
 import xbmcvfs
 
 import audio
+import keys
 import offline
 
 CODE_FILE = "/run/dede-tv-admin/setup-code"
@@ -54,13 +57,30 @@ def read_notice(path=NOTICE_FILE, now=None):
 
 
 class Monitor(xbmc.Monitor):
-    def __init__(self, own):
+    """Only queues: Kodi calls this from another thread, and JSON-RPC from
+    there next to the main loop's calls deadlocked the service."""
+
+    def __init__(self):
         super().__init__()
-        self.own = own
+        self.events = queue.Queue()
 
     def onNotification(self, sender, method, data):
+        if sender == "dede" or method in ("Player.OnPlay", "Player.OnAVStart"):
+            self.events.put((sender, method, data))
+
+
+def handle_events(monitor, channel_keys):
+    while True:
+        try:
+            sender, method, data = monitor.events.get_nowait()
+        except queue.Empty:
+            return
         if sender == "dede":
-            self.own.handle(method.partition(".")[2], xbmc.getInfoLabel("ListItem.ChannelNumberLabel"))
+            channel_keys.handle(method.partition(".")[2], xbmc.getInfoLabel("ListItem.ChannelNumberLabel"))
+        elif method == "Player.OnPlay":
+            channel_keys.on_play(data)
+        else:
+            channel_keys.on_av_start()
 
 
 def run():
@@ -69,11 +89,21 @@ def run():
         xbmc.executeJSONRPC, xbmc.executebuiltin, home,
         xbmcvfs.translatePath("special://profile/keymaps/dede-offline.xml"),
         lambda text: xbmc.log(text, xbmc.LOGINFO))
-    monitor = Monitor(own)
+    channel_keys = keys.Keys(own, xbmc.executeJSONRPC, home,
+                             lambda text: xbmc.log(text, xbmc.LOGINFO))
+    monitor = Monitor()
     shown = None
     tone = os.path.join(xbmcvfs.translatePath("special://temp/"), "dede-test-tone.wav")
-    tested, tick = None, 0
+    tested, tick, beat = None, 0, 0
     while not monitor.abortRequested():
+        # Keys every quarter second, everything else once a second.
+        handle_events(monitor, channel_keys)
+        channel_keys.tick(time.monotonic())
+        beat += 1
+        if beat % 4:
+            if monitor.waitForAbort(0.25):
+                break
+            continue
         tick += 1
         if tick % 2 == 0:
             try:
@@ -103,11 +133,12 @@ def run():
         if xbmc.getCondVisibility(f"Window.IsActive(pvrosdchannels) + System.IdleTime({LIST_IDLE_S})"):
             xbmc.executebuiltin("Dialog.Close(pvrosdchannels)")
             xbmc.log(f"DEDE_LIST: closed after {LIST_IDLE_S} s without a key", xbmc.LOGINFO)
-        if monitor.waitForAbort(1):
+        if monitor.waitForAbort(0.25):
             break
     home.clearProperty("dede.setup.code")
     home.clearProperty("dede.setup.url")
     home.clearProperty("dede.notice")
+    home.clearProperty("dede.number")
     own.update(False)
 
 
