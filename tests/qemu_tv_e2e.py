@@ -316,8 +316,9 @@ def run(guest):
     if not check("crash-restart-resumes-06", wait_restart(guest, "teskilat")):
         return steps
     # A dead channel (90 answers 404 while the source answers) is noted as
-    # dead and left for the next channel at once; it is skipped from then
-    # on, until it is released in the console.
+    # dead and left for the next channel at once (91, frozen). The remote
+    # works from there; 90 is skipped from then on, until it is released in
+    # the console.
     time.sleep(6)
     chosen = serial_count("DEDE_KEYS: channel 90")
     guest.key("9", settle=0.3)
@@ -328,19 +329,27 @@ def run(guest):
           serial_contains("DEDE_GUARD: channel 90 dead", timeout=60)
           and serial_contains("DEDE_GUARD: switching to channel 91", timeout=10))
     time.sleep(4)
+    guest.key("1", settle=1)
+    check("number-1-after-dead-channel", wait_for(guest, "after-dead-01", "trt1"))
+    time.sleep(6)
     guest.key("9", settle=0.3)
     guest.key("0", settle=1)
     check("dead-channel-number-skipped", serial_contains("DEDE_KEYS: no channel 90", timeout=20)
+          and wait_for(guest, "dead-skipped-01", "trt1", timeout=15)
           and serial_count("DEDE_KEYS: channel 90") == chosen + 1)
     session = admin_session()
     check("dead-channel-released", session is not None and admin_release_dead(session, "Test Offline"))
     time.sleep(4)
+    switched = serial_count("DEDE_GUARD: switching to channel 91")
     guest.key("9", settle=0.3)
     guest.key("0", settle=1)
-    check("released-channel-chosen-again", wait_serial_count("DEDE_KEYS: channel 90", chosen + 2, timeout=20))
+    released = wait_serial_count("DEDE_KEYS: channel 90", chosen + 2, timeout=20)
+    # Still dead: noted again and left again; then back to 01.
+    released = released and wait_serial_count("DEDE_GUARD: switching to channel 91", switched + 1,
+                                              timeout=90)
     time.sleep(4)
     guest.key("1", settle=1)
-    check("number-1-after-dead-channel", wait_for(guest, "after-dead-01", "trt1"))
+    check("released-channel-chosen-again", released and wait_for(guest, "released-then-01", "trt1"))
     # A channel whose server never answers (92) must not hold the remote:
     # the next channel comes at once, without waiting for any timeout.
     time.sleep(6)

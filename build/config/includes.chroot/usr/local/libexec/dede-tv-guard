@@ -23,6 +23,7 @@ Keeps live TV running without ever showing Kodi's technical error UI:
 
 Talks only to Kodi's loopback JSON-RPC port. Logs never contain URLs.
 """
+import concurrent.futures
 import os
 import sys
 import time
@@ -147,6 +148,19 @@ class DeadStore:
             self.dead = dict(dead)
 
 
+class Inline:
+    """Runs a job at once (tests); the TV checks addresses in a worker
+    thread, so Kodi's error dialogs keep being closed meanwhile."""
+
+    def submit(self, job, *args):
+        future = concurrent.futures.Future()
+        try:
+            future.set_result(job(*args))
+        except Exception as error:  # noqa: BLE001 - handed to the caller
+            future.set_exception(error)
+        return future
+
+
 def write_notice(kind):
     """'offline' or 'online' with the time, for the skin's short notice."""
     try:
@@ -164,7 +178,8 @@ def log(message):
 
 class Guard:
     def __init__(self, call=None, clock=time.monotonic, probe=None, notify=None,
-                 channels=None, alive=None, dead=None, wall=time.time):
+                 channels=None, alive=None, dead=None, wall=time.time, worker=None,
+                 sleep=time.sleep):
         self.call = call or rpc
         self.clock = clock
         self.probe = probe or source_reachable
@@ -173,6 +188,10 @@ class Guard:
         self.alive = alive or channel_alive
         self.dead = dead or DeadStore()
         self.wall = wall
+        self.worker = worker or concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        self.sleep = sleep
+        self.checking = None
+        self.reviving = None
         self.open_failed = False
         self.next_revive = clock() + REVIVE_EVERY_S
         self.failing_since = None
@@ -352,22 +371,41 @@ class Guard:
         return {n for n, (key, _) in self.channels.get().items() if key in dead}
 
     def check_dead(self, now):
-        """The target does not play: if it is an internet channel whose own
-        address is gone while the source answers, note it dead and switch to
-        the next channel. True if it did."""
+        """The target does not play: if it is an internet channel, check in
+        the background whether its own address is gone while the source
+        answers (collect_dead acts on the answer). True if it switched."""
         channels = self.channels.get()
-        if self.offline or not channels or self.target is None:
+        if self.offline or not channels or self.target is None or self.checking is not None:
             return False
         number = self.number_of(self.target)
         if number not in channels:
             return False
         key, url = channels[number]
-        if self.alive(url) or self.probe() is not True:
+        self.checking = (self.target, number, key, self.worker.submit(self.gone, url))
+        return self.collect_dead(now)
+
+    def gone(self, url):
+        return not self.alive(url) and self.probe() is True
+
+    def collect_dead(self, now):
+        """Notes a checked channel as dead and, if the viewer is still on it,
+        switches to the next one. True if it switched."""
+        if self.checking is None or not self.checking[3].done():
+            return False
+        target, number, key, future = self.checking
+        self.checking = None
+        try:
+            if not future.result():
+                return False
+        except Exception as error:  # noqa: BLE001 - a failed check decides nothing
+            log(f"channel check failed ({type(error).__name__})")
             return False
         dead = dict(self.dead.get())
         dead[key] = int(self.wall())
         self.dead.save(dead)
         log(f"channel {number} dead, skipped until it answers again")
+        if target != self.target:
+            return False  # the viewer chose another channel meanwhile
         self.next_channel(now, number)
         return True
 
@@ -391,34 +429,53 @@ class Guard:
         self.opening_until = now + OPEN_GRACE_S
         self.call("Player.Open", {"item": {"channelid": channelid}}, timeout=15)
 
-    def revive(self, now, sleep=time.sleep):
-        """Every REVIVE_EVERY_S: a dead channel answering twice is back."""
-        if now < self.next_revive:
+    def revive(self, now):
+        """Every REVIVE_EVERY_S, in the background: a dead channel answering
+        twice is back."""
+        if self.reviving is None:
+            if now < self.next_revive:
+                return
+            self.next_revive = now + REVIVE_EVERY_S
+            dead = self.dead.get()
+            if not dead or self.offline:
+                return
+            # Blocked or not loaded now: decided later.
+            candidates = {key: (number, url) for number, (key, url) in self.channels.get().items()
+                          if key in dead}
+            if not candidates:
+                return
+            self.reviving = self.worker.submit(self.answering, candidates)
+        if not self.reviving.done():
             return
-        self.next_revive = now + REVIVE_EVERY_S
-        dead = self.dead.get()
-        if not dead or self.offline:
+        future, self.reviving = self.reviving, None
+        try:
+            back = future.result()
+        except Exception as error:  # noqa: BLE001 - tried again next time
+            log(f"channel check failed ({type(error).__name__})")
             return
-        channels = {key: (number, url) for number, (key, url) in self.channels.get().items()}
-        kept = {}
-        for key, since in dead.items():
-            if key not in channels:
-                kept[key] = since  # blocked or not loaded now: decided later
-                continue
-            number, url = channels[key]
+        dead = dict(self.dead.get())
+        for key, number in sorted(back.items(), key=lambda item: item[1]):
+            if dead.pop(key, None) is not None:
+                log(f"channel {number} answers again")
+        if dead != self.dead.get():
+            self.dead.save(dead)
+
+    def answering(self, candidates):
+        """{key: number} of the candidates whose address answers twice."""
+        back = {}
+        for key, (number, url) in candidates.items():
             if self.alive(url):
-                sleep(REVIVE_GAP_S)
+                self.sleep(REVIVE_GAP_S)
                 if self.alive(url):
-                    log(f"channel {number} answers again")
-                    continue
-            kept[key] = since
-        if kept != dead:
-            self.dead.save(kept)
+                    back[key] = number
+        return back
 
     def tick(self):
         now = self.clock()
         self.watch_source(now)
         self.revive(now)
+        if self.collect_dead(now):
+            return
         window = self.window()
         if window == WINDOW_OK_DIALOG:
             # Kodi's modal "Playback failed" dialog: technical and blocking.

@@ -459,7 +459,8 @@ class DeadChannelTests(unittest.TestCase):
         self.guard = guard_module.Guard(
             call=self.kodi, clock=self.clock, probe=lambda: self.source, notify=lambda kind: None,
             channels=FakeChannels({n: (f"iptv:c{n}", f"http://tv.example/{n}.m3u8") for n in range(1, 5)}),
-            alive=lambda url: self.answers[url], dead=self.dead, wall=lambda: 1_765_000_000)
+            alive=lambda url: self.answers[url], dead=self.dead, wall=lambda: 1_765_000_000,
+            worker=guard_module.Inline(), sleep=lambda s: None)
         self.logs = []
         guard_module.log = self.logs.append
 
@@ -517,7 +518,7 @@ class DeadChannelTests(unittest.TestCase):
         self.dead.dead = {"iptv:c2": 1, "iptv:c3": 1, "iptv:gone": 1}
         self.answers["http://tv.example/3.m3u8"] = False
         self.clock.now += guard_module.REVIVE_EVERY_S
-        self.guard.revive(self.clock.now, sleep=lambda s: None)
+        self.guard.revive(self.clock.now)
         self.assertEqual(self.dead.dead, {"iptv:c3": 1, "iptv:gone": 1})
         self.assertIn("channel 2 answers again", self.logs)
 
@@ -526,13 +527,37 @@ class DeadChannelTests(unittest.TestCase):
         replies = iter([True, False])
         self.guard.alive = lambda url: next(replies)
         self.clock.now += guard_module.REVIVE_EVERY_S
-        self.guard.revive(self.clock.now, sleep=lambda s: None)
+        self.guard.revive(self.clock.now)
         self.assertEqual(self.dead.saved, [])
+
+    def test_viewer_leaving_during_the_check_is_not_switched(self):
+        import concurrent.futures
+        later = concurrent.futures.Future()
+
+        class Worker:
+            def submit(self, job, *args):
+                later.args = args
+                return later
+
+        self.guard.worker = Worker()
+        self.answers["http://tv.example/2.m3u8"] = False
+        self.fail_to_open(12)
+        self.assertEqual(self.dead.saved, [])
+        # Kodi's error dialogs are still closed while the address is checked.
+        self.kodi.window = guard_module.WINDOW_OK_DIALOG
+        self.guard.tick()
+        self.assertEqual(self.kodi.count("Input.Back"), 2)
+        self.kodi.window = guard_module.WINDOW_FULLSCREEN
+        self.guard.on_notification(on_play({"type": "channel", "id": 13}))
+        later.set_result(self.guard.gone(*later.args))
+        self.guard.tick()
+        self.assertEqual(self.dead.dead, {"iptv:c2": 1_765_000_000})
+        self.assertEqual(self.kodi.opened(), [])
 
     def test_no_revival_checks_before_their_time(self):
         self.dead.dead = {"iptv:c2": 1}
         self.guard.alive = lambda url: self.fail("probed too early")
-        self.guard.revive(self.clock.now + 60, sleep=lambda s: None)
+        self.guard.revive(self.clock.now + 60)
 
 
 class ChannelAliveTests(unittest.TestCase):
