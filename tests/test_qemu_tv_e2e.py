@@ -73,12 +73,19 @@ class FakeAdmin(BaseHTTPRequestHandler):
                 return self.reply(200, "".join(f"07 {n}" for n in state["channels"]))
             if self.path == "/tv/frame.jpg" and state["broken"] != "no-live-picture":
                 state["frames"] = state.get("frames", 0) + (0 if state["broken"] == "frozen-live-picture" else 1)
-                jpeg = (b"\xff\xd8\xff\xc0\x00\x11\x08" + (360).to_bytes(2, "big") + (640).to_bytes(2, "big")
-                        + str(state["frames"]).encode() + b"\xff\xd9")
+                import io
+                from PIL import Image, ImageDraw
+                image = Image.new("RGB", (640, 360), (164, 144, 33))
+                tv = state["tv"]
+                if tv.list_open and state["broken"] != "live-without-overlays":
+                    ImageDraw.Draw(image).rectangle((0, 0, 275, 360), fill=(30, 31, 34))
+                ImageDraw.Draw(image).text((300, 300), str(state["frames"]), fill=(255, 255, 255))
+                out = io.BytesIO()
+                image.save(out, "JPEG")
                 self.send_response(200)
                 self.send_header("Content-Type", "image/jpeg")
                 self.end_headers()
-                return self.wfile.write(jpeg)
+                return self.wfile.write(out.getvalue())
             if self.path == "/remote":
                 devices = state["devices"]
                 name = state.get("ipv6_name")
@@ -581,6 +588,7 @@ class E2ESelfTest(unittest.TestCase):
                                       "channels": [], "films": [], "devices": {}, "peer": None,
                                       "on_apply": tv.restart_after_apply,
                                       "on_volume": lambda m: setattr(tv, "volume_max", m),
+                                      "tv": tv,
                                       "on_audio": lambda d: d and tv.serial_line(f"DEDE_CI_AUDIO: {d}"),
                                       "on_audio_test": lambda: tv.serial_line(
                                           "DEDE_CI_KODI: log| info <general>: DEDE_AUDIO: test tone"),
@@ -641,6 +649,10 @@ class E2ESelfTest(unittest.TestCase):
 
     def test_frozen_live_picture_is_caught(self):
         steps = dict(self.run_against(FakeTv(broken="frozen-live-picture")))
+        self.assertFalse(steps["web-live-picture"])
+
+    def test_live_picture_without_overlays_is_caught(self):
+        steps = dict(self.run_against(FakeTv(broken="live-without-overlays")))
         self.assertFalse(steps["web-live-picture"])
 
     def test_own_channel_paced_by_the_live_clock_is_caught(self):

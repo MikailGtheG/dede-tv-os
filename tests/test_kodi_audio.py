@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Kodi setup service: sound output watcher and live picture frames."""
+"""Kodi setup service: sound output watcher."""
 import importlib.machinery
 import importlib.util
 import json
@@ -24,7 +24,6 @@ def load(name):
 
 
 audio = load("audio")
-live = load("live")
 
 # /proc/asound/card0/eld#3.0 of the MacBook with a TV on HDMI.
 ELD_TV = "monitor_present\t\t1\neld_valid\t\t1\nmonitor_name\t\tBeyond TV\nsad_count\t\t8\n"
@@ -97,62 +96,6 @@ class AudioTests(unittest.TestCase):
         with wave.open(str(tone)) as sound:
             self.assertEqual((sound.getnchannels(), sound.getframerate()), (2, 48000))
             self.assertAlmostEqual(sound.getnframes() / 48000, 1.2, places=2)
-
-
-class LiveTests(unittest.TestCase):
-    def test_fit_and_letterbox(self):
-        self.assertEqual(live.fit(16 / 9), (640, 360))
-        self.assertEqual(live.fit(4 / 3), (480, 360))
-        self.assertEqual(live.fit(2.39), (640, 268))
-        self.assertEqual(live.fit(0), (640, 360))
-        frame = live.letterbox(b"\xff" * (480 * 360 * 4), 480, 360)
-        self.assertEqual(len(frame), 640 * 360 * 4)
-        self.assertEqual(frame[:80 * 4], bytes(80 * 4))  # black bar left
-        self.assertEqual(frame[80 * 4:560 * 4], b"\xff" * (480 * 4))
-
-    def test_frames_only_while_wanted(self):
-        tmp = Path(tempfile.mkdtemp())
-        self.addCleanup(lambda: os.system(f"rm -rf '{tmp}'"))
-        live.WANTED, live.FEED = str(tmp / "wanted"), str(tmp / "feed.sock")
-        server = socket.socket(socket.AF_UNIX)
-        server.bind(live.FEED)
-        server.listen(1)
-        server.settimeout(5)
-
-        class Monitor:
-            stop = threading.Event()
-
-            def abortRequested(self):
-                return self.stop.is_set()
-
-            def waitForAbort(self, seconds):
-                return self.stop.wait(seconds)
-
-        class Capture:
-            def getAspectRatio(self):
-                return 16 / 9
-
-            def capture(self, width, height):
-                self.size = (width, height)
-
-            def getImage(self, msecs):
-                return bytearray(b"\x10" * (self.size[0] * self.size[1] * 4))
-
-        monitor = Monitor()
-        self.addCleanup(monitor.stop.set)
-        threading.Thread(target=live.run, args=(monitor, Capture, lambda: True), daemon=True).start()
-        time.sleep(0.8)
-        Path(live.WANTED).touch()
-        conn, _ = server.accept()
-        conn.settimeout(5)
-        data = b""
-        started = time.monotonic()
-        while len(data) < 3 * live.WIDTH * live.HEIGHT * 4:
-            data += conn.recv(1 << 20)
-        self.assertLess(time.monotonic() - started, 1.0, "about 10 frames per second")
-        self.assertEqual(data[:16], b"\x10" * 16)
-        conn.close()
-        server.close()
 
 
 if __name__ == "__main__":

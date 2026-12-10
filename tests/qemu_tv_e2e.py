@@ -333,7 +333,7 @@ def run(guest):
         check("outage-notice-shown",
               wait_serial_count("DEDE_CI_NOTICE: offline visible=True", notices + 1, timeout=30))
         # A channel chosen during the outage cannot play: back to 05 at once.
-        time.sleep(8)
+        after_film_change()
         guest.key("2", settle=8)
         check("outage-choice-falls-back",
               wait_serial_count("DEDE_GUARD: playing own channel", own + 2, timeout=90)
@@ -582,9 +582,14 @@ def run_persistence(guest):
     check("kept-language-turkish", wait_serial_count("DEDE_CI_LANGUAGE: Turkish", turkish + 1,
                                                      timeout=180))
     check("kept-admin-password", kept_admin_password())
+    # Signed A/B update from the console, then a broken one whose TV never
+    # comes up: the TV must come back on the working image by itself.
+    offer_update("good")
+    check("update-found", update_offered("0.0.1-ci.update"))
     # The data as an older image with other user numbers left it (1.0.0 ->
     # 1.0.1 on a MacBook: Kodi could not open its home and the TV stayed
-    # black). Set up over the developer mode's SSH.
+    # black). Set up over the developer mode's SSH; the running console
+    # cannot read its settings from here on, the update fixes that.
     session = admin_session()
     key = session is not None and admin_devmode_on(session)
     shifted = bool(key) and ssh(key[1], command=(
@@ -592,10 +597,6 @@ def run_persistence(guest):
         " && find /etc/dede-tv ! -gid 0 -exec chgrp -h 4242 {} + && echo shifted"))[1].endswith("shifted")
     if key:
         admin_devmode_off(session, key)
-    # Signed A/B update from the console, then a broken one whose TV never
-    # comes up: the TV must come back on the working image by itself.
-    offer_update("good")
-    check("update-found", update_offered("0.0.1-ci.update"))
     check("update-runs-slot-a", install_update()
           and serial_contains("DEDE_UPDATE: running slot a (0.0.1-ci.update)", timeout=1500)
           and serial_contains("DEDE_UPDATE: slot a confirmed", timeout=900))
@@ -1252,24 +1253,50 @@ def live_frame(cookies):
         connection.close()
 
 
+def panel_mean(jpeg):
+    """Mean colour of the area where the channel list opens (left third)."""
+    import io
+    from PIL import Image, ImageStat
+    image = Image.open(io.BytesIO(jpeg)).convert("RGB")
+    width, height = image.size
+    box = image.crop((int(width * 0.08), int(height * 0.40), int(width * 0.30), int(height * 0.60)))
+    return ImageStat.Stat(box).mean
+
+
 def live_picture(session, guest):
-    """The live picture is Kodi's moving video (640x360 JPEGs): two frames
-    two seconds apart differ (the test signal shows a running clock), also
-    while the channel list is open."""
+    """The live picture is what the TV shows (640x360 JPEGs): it moves (the
+    test signal has a running clock) and shows the channel list too."""
     cookies, _ = session
     first = live_frame(cookies)
     time.sleep(2)
     second = live_frame(cookies)
     pressed = web_key(session, "ok") and wait_for(guest, "web-ok-list", "kanald", mode="overlay", timeout=20)
+    # Under emulation the picture can lag the screen by a few frames.
+    listed = live_frame(cookies)
+    for _ in range(8):
+        if not (pressed and listed[2].startswith(b"\xff\xd8") and second[2].startswith(b"\xff\xd8")) \
+                or panel_change(second[2], listed[2]) > 30:
+            break
+        time.sleep(1)
+        listed = live_frame(cookies)
     closed = web_key(session, "back") and wait_for(guest, "web-back-closes", "kanald", timeout=20)
-    frames = [first, second]
-    for name, (_, _, data) in zip(("live-first", "live-second"), frames):
+    frames = [first, second, listed]
+    for name, (_, _, data) in zip(("live-first", "live-second", "live-list"), frames):
         if data.startswith(b"\xff\xd8"):
             print(f"DEDE_E2E_SHOT: {name} {base64.b64encode(data).decode()}", flush=True)
     sizes = [jpeg_size(data) for _, _, data in frames]
     print(f"DEDE_E2E: admin: live picture {[(s, t, len(d)) for s, t, d in frames]} sizes {sizes}", flush=True)
-    return (pressed and closed and all(s == 200 and t == "image/jpeg" for s, t, _ in frames)
-            and all(size == (640, 360) for size in sizes) and first[2] != second[2])
+    ok = (pressed and closed and all(s == 200 and t == "image/jpeg" for s, t, _ in frames)
+          and all(size == (640, 360) for size in sizes) and first[2] != second[2])
+    if ok:
+        print(f"DEDE_E2E: admin: live picture list area {panel_mean(second[2])} -> "
+              f"{panel_mean(listed[2])}", flush=True)
+        ok = panel_change(second[2], listed[2]) > 30
+    return ok
+
+
+def panel_change(before, during):
+    return sum(abs(a - b) for a, b in zip(panel_mean(before), panel_mean(during))) / 3
 
 
 def is_splash(path):
@@ -1499,13 +1526,29 @@ def wait_serial_count(needle, minimum, timeout=60):
     return True
 
 
+def after_film_change(timeout=180):
+    """Kodi drops a key pressed while 05 changes films (the CI films last
+    about half a minute, so that gap comes often): press 3 s after a film
+    started near its beginning."""
+    needle = "DEDE_VIRTUAL: Dede Film ->"
+    deadline = time.monotonic() + timeout
+    seen = serial_count(needle)
+    while time.monotonic() < deadline:
+        if wait_serial_count(needle, seen + 1, timeout=max(1, deadline - time.monotonic())):
+            text = Path(SERIAL_LOG).read_bytes().decode("utf-8", "replace")
+            last = [line for line in text.splitlines() if needle in line][-1]
+            seen = serial_count(needle)
+            match = re.search(r" @ ([0-9.]+)s", last)
+            if match and float(match.group(1)) <= 10:
+                break
+    time.sleep(3)
+
+
 def back_to_01(guest, step):
     """The viewer leaves 05 with "1". A key pressed in the second a film on
     05 ends loses against the guard opening the next film (seen under
     emulation, where a film can hang at its end); the viewer presses again."""
-    started = serial_count("DEDE_VIRTUAL: Dede Film ->")
-    wait_serial_count("DEDE_VIRTUAL: Dede Film ->", started + 1, timeout=60)
-    time.sleep(3)
+    after_film_change()
     guest.key("1", settle=0.5)
     if wait_for(guest, step, "trt1", timeout=90):
         return True

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""dede-live: Kodi's raw frames become JPEGs on demand, stopped when idle."""
+"""dede-live: frames on demand from a (fake) ffmpeg, stopped when idle."""
 import importlib.machinery
 import importlib.util
 import os
@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -23,14 +24,15 @@ def load():
     return module
 
 
-# One numbered fake JPEG per raw frame read from stdin.
+# Writes numbered fake JPEGs, 20 per second.
 FAKE_FFMPEG = r'''
-import sys
-size, n = int(sys.argv[1]), 0
-while len(sys.stdin.buffer.read(size)) == size:
+import sys, time
+n = 0
+while True:
     n += 1
     sys.stdout.buffer.write(b"\xff\xd8" + str(n).encode() + b"\xff\x00\xff\xd9")
     sys.stdout.buffer.flush()
+    time.sleep(0.05)
 '''
 
 
@@ -40,17 +42,8 @@ class LiveTests(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(lambda: os.system(f"rm -rf '{self.tmp}'"))
         (self.tmp / "ffmpeg.py").write_text(FAKE_FFMPEG)
-        self.grabber = self.live.Grabber([sys.executable, str(self.tmp / "ffmpeg.py"),
-                                          str(self.live.FRAME_BYTES)])
+        self.grabber = self.live.Grabber([[sys.executable, str(self.tmp / "ffmpeg.py")]])
         self.addCleanup(self.stop)
-        # Kodi: 20 raw frames per second for as long as the test runs.
-        self.feeding = threading.Event()
-        self.addCleanup(self.feeding.set)
-
-        def kodi():
-            while not self.feeding.wait(0.05):
-                self.grabber.feed(bytes(self.live.FRAME_BYTES))
-        threading.Thread(target=kodi, daemon=True).start()
 
     def stop(self):
         if self.grabber.process:
@@ -83,41 +76,35 @@ class LiveTests(unittest.TestCase):
         self.assertIsNone(self.grabber.process)
 
     def test_no_picture_without_ffmpeg(self):
-        grabber = self.live.Grabber([str(self.tmp / "missing")])
+        grabber = self.live.Grabber([[str(self.tmp / "missing")]])
         self.assertIsNone(grabber.next_frame(timeout=0.5))
 
-    def test_ffmpeg_reads_kodis_raw_frames(self):
-        argv = self.live.command()
-        self.assertEqual(argv[argv.index("-f") + 1], "rawvideo")
-        self.assertEqual(argv[argv.index("-s") + 1], "640x360")
-        self.assertEqual(argv[argv.index("-r") + 1], "10")
-        self.assertNotIn("x11grab", argv)
+    def test_commands_read_the_picture_from_the_graphics_driver(self):
+        dri = self.tmp / "dri"
+        dri.mkdir()
+        for name in ("card1", "card0", "renderD128"):
+            (dri / name).touch()
+        found = self.live.commands(dri)
+        self.assertEqual(len(found), 4, "per card: GPU-scaled, then direct")
+        first, direct = found[0], found[1]
+        self.assertEqual(first[first.index("-device") + 1], str(dri / "card0"))
+        self.assertEqual(first[first.index("-f") + 1], "kmsgrab")
+        self.assertIn(f"vaapi=gpu:{dri / 'renderD128'}", first)
+        self.assertIn("scale_vaapi=w=640:h=360", first[first.index("-vf") + 1])
+        self.assertNotIn("-init_hw_device", direct)
+        self.assertIn("scale=640:360", direct[direct.index("-vf") + 1])
+        self.assertEqual([c[c.index("-framerate") + 1] for c in found], ["10"] * 4)
+        (dri / "renderD128").unlink()
+        self.assertEqual(len(self.live.commands(dri)), 2)
 
-    def test_frames_from_kodis_socket_reach_ffmpeg(self):
-        self.feeding.set()  # only the socket feeds this grabber
-        path = self.tmp / "feed.sock"
-        threading.Thread(target=self.live.receive, args=(self.grabber, path), daemon=True).start()
-        deadline = time.monotonic() + 5
-        while not path.exists() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        self.assertEqual(path.stat().st_mode & 0o777, 0o660)
-        with socket.socket(socket.AF_UNIX) as kodi:
-            kodi.connect(str(path))
-            stop = threading.Event()
-
-            def send():
-                while not stop.wait(0.05):
-                    try:
-                        kodi.sendall(bytes(self.live.FRAME_BYTES))
-                    except OSError:
-                        return
-            threading.Thread(target=send, daemon=True).start()
-            try:
-                first = self.grabber.next_frame()
-                second = self.grabber.next_frame()
-            finally:
-                stop.set()
-        self.assertGreater(int(second[2:-4]), int(first[2:-4]))
+    def test_next_way_is_tried_when_one_gives_no_picture(self):
+        silent = [sys.executable, "-c", "pass"]
+        grabber = self.live.Grabber([silent, [sys.executable, str(self.tmp / "ffmpeg.py")]])
+        self.addCleanup(lambda: grabber.process and grabber.process.kill())
+        with patch.object(self.live, "RESTART_S", 0):
+            frame = grabber.next_frame(timeout=5)
+        self.assertTrue(frame and frame.startswith(b"\xff\xd8"))
+        self.assertEqual(grabber.choice, 1)
 
     def test_socket_serves_one_frame_per_connection(self):
         path = self.tmp / "live.sock"

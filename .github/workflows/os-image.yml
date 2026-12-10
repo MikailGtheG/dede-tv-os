@@ -45,7 +45,7 @@ jobs:
             live-build debootstrap xorriso squashfs-tools \
             grub-pc-bin grub-efi-amd64-bin isolinux syslinux-common \
             ca-certificates python3 qemu-system-x86 ovmf \
-            ffmpeg fonts-dejavu-core wireguard-tools iproute2 openssl openssh-client
+            ffmpeg fonts-dejavu-core wireguard-tools iproute2 openssl openssh-client python3-pil
       - name: Fetch Tailscale from its signed package repository
         shell: bash
         env:
@@ -103,7 +103,7 @@ jobs:
       - name: Build pinned administration console
         shell: bash
         env:
-          DEDE_WEB_SHA: 2b86d2c90a61ed26843184b3d2485ca9c27dd5e4
+          DEDE_WEB_SHA: b5ce622cff80d97861b33040ee60004675b72bee
         run: |
           set -euo pipefail
           mkdir -p /tmp/dede-web-source
@@ -459,6 +459,9 @@ jobs:
           cat > config/includes.chroot/usr/local/sbin/dede-ci-kodi-events <<'SH'
           #!/bin/sh
           redact() { sed -u -E 's#[a-zA-Z]+://[^ "<]+#<url>#g'; }
+          # Plymouth keeps console output of the early start for itself.
+          journalctl -b -u dede-fix-owners -o cat --no-pager \
+            | sed 's/^/DEDE_CI_OWNERS: /' > /dev/ttyS0
           (
             journalctl -f -n0 -u dede-kodi -o short-monotonic --no-pager \
               | grep --line-buffered -aE 'exited|Failed|signal|core|Scheduled restart|Started|Stopped' \
@@ -1313,7 +1316,8 @@ jobs:
             # Always show the guest timeline (any later check may fail first).
             echo "::group::$mode guest TV timeline"
             grep -aE 'DEDE_CI_KODI:|DEDE_GUARD:|DEDE_AUTOPLAY:|DEDE_WATCHDOG:|DEDE_CI_HANG:|DEDE_CI_CRASH: (channel|kodi)|DEDE_CI_VIRTUAL:|NRestarts' \
-              "boot-logs/$mode.log" | tail -250 || true
+              "boot-logs/$mode.log" \
+              | grep -avE 'timeout waiting for (buffer|render)|stream stalled|checker error' || true
             grep -a 'DEDE_CI_ADMIN_RESTART' "boot-logs/$mode.log" || true
             echo "::endgroup::"
             set -e
@@ -1730,7 +1734,6 @@ jobs:
             usr/share/kodi/addons/service.dede-setup/addon.xml \
             usr/share/kodi/addons/service.dede-setup/service.py \
             usr/share/kodi/addons/service.dede-setup/audio.py \
-            usr/share/kodi/addons/service.dede-setup/live.py \
             usr/local/libexec/dede-admin-apply \
             usr/local/libexec/dede-ui-language \
             usr/share/kodi/addons/resource.language.de_de/addon.xml \
