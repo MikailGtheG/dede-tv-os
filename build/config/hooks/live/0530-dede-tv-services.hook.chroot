@@ -25,6 +25,11 @@ ln -sfn /lib/systemd/system/systemd-networkd-wait-online.service \
   /etc/systemd/system/network-online.target.wants/systemd-networkd-wait-online.service
 ln -sfn /lib/systemd/system/systemd-resolved.service \
   /etc/systemd/system/multi-user.target.wants/systemd-resolved.service
+# live-boot writes an ifupdown entry for the wired interface; its dhcpcd
+# would fight networkd over the addresses (DHCPv6 "Address already in use",
+# networkd reconfiguring every few seconds).
+ln -sfn /dev/null /etc/systemd/system/networking.service
+ln -sfn /dev/null /etc/systemd/system/ifup@.service
 # Start autoplay at boot and again on every (crash) restart of Kodi.
 ln -sfn ../dede-tv-autoplay.service \
   /etc/systemd/system/multi-user.target.wants/dede-tv-autoplay.service

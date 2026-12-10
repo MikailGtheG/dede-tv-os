@@ -453,13 +453,17 @@ class FakeTv:
                     self.index = 0
                 self.recovered = True
 
-    def ssh(self, options):
+    def ssh(self, options, command="true"):
         """The guest's SSH server as the developer mode should run it."""
         if not self.admin.get("devmode"):
             return 255, "Connection closed by 127.0.0.1 port 18022"
         if "PubkeyAuthentication=no" in options:
             methods = "publickey,password" if self.broken == "ssh-password" else "publickey"
             return 255, f"root@127.0.0.1: Permission denied ({methods})."
+        if "dhcpcd" in command:
+            if self.broken == "two-dhcp-clients":
+                return 0, "dhcpcd-running\nenabled\n0"
+            return 0, "masked\n1"
         return 0, "dede-ssh-ok\nactive"
 
     def fall_back(self):
@@ -642,7 +646,7 @@ class E2ESelfTest(unittest.TestCase):
                      patch.object(e2e, "tunnel_reaches_console",
                                   lambda timeout: bool(tv.admin["devices"]) and tv.broken != "wg-unreachable"), \
                      patch.object(e2e, "tunnel_down", lambda: None), \
-                     patch.object(e2e, "ssh", lambda key, *options, command="true": tv.ssh(options)), \
+                     patch.object(e2e, "ssh", lambda key, *options, command="true": tv.ssh(options, command)), \
                      patch("builtins.print"):
                     guest = e2e.Guest(sock, os.path.join(tmp, "shots"), "sim")
                     guest.out.mkdir()
@@ -846,6 +850,11 @@ class E2ESelfTest(unittest.TestCase):
     def test_ssh_with_password_is_caught(self):
         steps = dict(self.run_against(FakeTv(broken="ssh-password")))
         self.assertFalse(steps["devmode-ssh-key-only"])
+
+    def test_second_dhcp_client_is_caught(self):
+        steps = dict(self.run_against(FakeTv(broken="two-dhcp-clients")))
+        self.assertTrue(steps["devmode-ssh-key-only"])
+        self.assertFalse(steps["network-one-dhcp-client"])
 
     def test_developer_mode_that_stays_on_is_caught(self):
         steps = dict(self.run_against(FakeTv(broken="devmode-stays-on")))
