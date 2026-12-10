@@ -21,6 +21,8 @@ e2e = importlib.util.module_from_spec(spec)
 loader.exec_module(e2e)
 
 ORDER = ["trt1", "atv", "kanald", "showtv", "dedefilm", "teskilat"]
+NAMES = {"trt1": "TRT 1", "atv": "ATV", "kanald": "Kanal D", "showtv": "Show TV",
+         "dedefilm": "Dede Film", "teskilat": "Teşkilat TV", "offline": "Test Offline"}
 W, H = 640, 400
 
 
@@ -105,6 +107,8 @@ class FakeAdmin(BaseHTTPRequestHandler):
             if self.path == "/apply/" + "5" * 32 + "?back=/remote" and state.get("peer"):
                 return self.reply(200, '<p role="status">Fertig</p><svg class="qr"></svg>'
                                        f'<pre class="config">{state["peer"]}</pre>')
+            if self.path == "/lineup":
+                return self.reply(200, lineup_page(state["tv"], *state["tv"].lineup_draft()))
             if self.path == "/channels":
                 return self.reply(200, " ".join(state["channels"]))
             if self.path == "/channels/7":
@@ -214,6 +218,27 @@ def _signed_in_post(self, state, body):
     if self.path == "/controls/volume" and form.get("max", "").isdigit():
         state["on_volume"](int(form["max"]))
         return self.reply(303, location="/apply/" + "b" * 32 + "?back=/controls")
+    if self.path == "/lineup":
+        tv = state["tv"]
+        listed = tv.lineup_keys()
+        order = [listed[int(i)] for i in form.get("order", "").split(",") if i]
+        blocked = {listed[int(i)] for i in form.get("blocked", "").split(",") if i}
+        if form.get("release"):
+            if state["broken"] != "release-ignored":
+                tv.dead.discard(listed[int(form["release"])])
+            return self.reply(303, location="/apply/" + "e" * 31 + "4" + "?back=/lineup")
+        act, _, row = form.get("act", "").partition(":")
+        if act == "save":
+            if state["broken"] != "lineup-ignored":
+                tv.save_lineup(order, blocked)
+                state["on_apply"]()
+            return self.reply(303, location="/apply/" + "e" * 31 + "5" + "?back=/lineup")
+        row = int(row)
+        if act == "up" and row > 0:
+            order[row - 1], order[row] = order[row], order[row - 1]
+        elif act == "toggle":
+            blocked ^= {order[row]}
+        return self.reply(200, lineup_page(tv, order, blocked))
     if self.path == "/system/measure":
         state["measured"] = state["broken"] != "no-measurement"
         return self.reply(303, location="/apply/" + "6" * 32 + "?back=/system")
@@ -257,6 +282,17 @@ def _signed_in_post(self, state, body):
 FakeAdmin.signed_in_post = _signed_in_post
 
 
+def lineup_page(tv, order, blocked):
+    """The console's channel list: rows in draft order, positions as values."""
+    listed = tv.lineup_keys()
+    rows = "".join(f'<div class="row film"><span class="title">{NAMES[k]}<span class="size">x</span>'
+                   + (f'<button name="release" value="{listed.index(k)}">' if k in tv.dead else "")
+                   + "</span></div>" for k in order)
+    return (f'<input type="hidden" name="order" value="{",".join(str(listed.index(k)) for k in order)}">'
+            f'<input type="hidden" name="blocked" value="{",".join(sorted(str(listed.index(k)) for k in blocked))}">'
+            + rows)
+
+
 class FakeTv:
     """Minimal model of the intended TV behaviour, optionally broken."""
 
@@ -294,6 +330,21 @@ class FakeTv:
         self.splash_frames = 0
         self.list_idle = 0
         self.opening = False
+        self.dead = set()
+        self.lineup = None
+        self.numbers = {"1": 0, "2": 1, "3": 2, "4": 3, "5": 4, "6": 5}
+
+    def lineup_keys(self):
+        """The TV's own list: by number, blocked ones in their place."""
+        return list(self.lineup[0]) if self.lineup else ORDER + ["offline"]
+
+    def lineup_draft(self):
+        return self.lineup_keys(), set(self.lineup[1]) if self.lineup else set()
+
+    def save_lineup(self, order, blocked):
+        self.lineup = (order, blocked)
+        shown = [k for k in order if k not in blocked and k in ORDER]
+        self.numbers = {str(n): ORDER.index(k) for n, k in enumerate(shown, 1)}
 
     def serial_line(self, line):
         if self.serial:
@@ -409,17 +460,25 @@ class FakeTv:
             if self.entry == "07":
                 self.entry, self.custom = "", self.custom_ready
                 return
-            numbers = {"1": 0, "2": 1, "3": 2, "4": 3, "5": 4, "6": 5}
+            numbers = self.numbers
             if self.entry.lstrip("0") in numbers:
                 self.index, self.entry, self.custom = numbers[self.entry.lstrip("0")], "", False
                 self.opening = False
             elif self.entry == "92":
                 self.entry, self.opening = "", True
             elif self.entry == "90":
-                self.entry, self.home = "", True
-                if self.serial:
-                    with open(self.serial, "a") as log:
-                        log.write("DEDE_GUARD: channel id 7 not playing (external stream unavailable)\n")
+                self.entry = ""
+                if "offline" in self.dead:
+                    self.serial_line("DEDE_CI_KODI: log| DEDE_KEYS: no channel 90")
+                    return
+                self.serial_line("DEDE_CI_KODI: log| DEDE_KEYS: channel 90")
+                self.serial_line("DEDE_GUARD: channel id 7 not playing (external stream unavailable)")
+                if self.broken == "dead-not-skipped":
+                    self.home = True
+                    return
+                self.dead.add("offline")
+                self.serial_line("DEDE_GUARD: channel 90 dead, skipped until it answers again")
+                self.serial_line("DEDE_GUARD: switching to channel 91")
 
     def source_tick(self):
         """The guard's view of the IPTV source; also runs while the E2E
@@ -799,14 +858,20 @@ class E2ESelfTest(unittest.TestCase):
         self.assertTrue(steps["number-6-switches"])
         self.assertFalse(steps["crash-restart-resumes-06"])
 
-    def test_kodi_dialog_on_dead_channel_is_caught(self):
-        steps = dict(self.run_against(FakeTv(broken="dialog-on-dead")))
-        self.assertTrue(steps["crash-restart-resumes-06"])
-        self.assertFalse(steps["dead-channel-shows-home"])
+    def test_dead_channel_kept_is_caught(self):
+        steps = dict(self.run_against(FakeTv(broken="dead-not-skipped")))
+        self.assertTrue(steps["guard-detects-unavailable"])
+        self.assertFalse(steps["dead-channel-switches-to-next"])
 
-    def test_empty_home_list_is_caught(self):
-        steps = dict(self.run_against(FakeTv(broken="home-list-empty")))
-        self.assertFalse(steps["home-list-plays-01"])
+    def test_release_that_does_nothing_is_caught(self):
+        steps = dict(self.run_against(FakeTv(broken="release-ignored")))
+        self.assertTrue(steps["dead-channel-number-skipped"])
+        self.assertFalse(steps["released-channel-chosen-again"])
+
+    def test_ignored_lineup_is_caught(self):
+        steps = dict(self.run_against(FakeTv(broken="lineup-ignored")))
+        self.assertFalse(steps["lineup-saved"] and steps["lineup-new-numbers"])
+        self.assertTrue(steps["lineup-3-kanald"])
 
     def test_list_that_never_closes_is_caught(self):
         steps = dict(self.run_against(FakeTv(broken="list-stays-open")))

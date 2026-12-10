@@ -125,6 +125,28 @@ class OfflineTests(unittest.TestCase):
         self.own.handle("select", "2")
         self.assertEqual(self.kodi.opened, [])
 
+    def test_dead_channels_grey_and_not_chosen_online(self):
+        self.own.update(False, [2])
+        self.assertTrue(self.keymap.exists())
+        self.assertEqual(self.home.props["dede.dead.1"], "2")
+        self.assertNotIn("dede.offline", self.home.props)
+        self.own.handle("select", "2")
+        self.assertEqual(self.kodi.builtins, ["Action(reloadkeymaps)"])
+        self.assertIn("DEDE_OFFLINE: channel 2 not available", self.logs)
+        self.own.handle("select", "1")
+        self.assertEqual(self.kodi.builtins[-1], "Action(Select)")
+        self.own.update(False, [])
+        self.assertFalse(self.keymap.exists())
+        self.assertEqual(self.home.props["dede.dead.1"], "")
+
+    def test_dead_numbers_from_the_guard_and_the_line_up(self):
+        (self.tmp / "dead.json").write_text(json.dumps({"iptv:atv": 1, "iptv:gone": 2}))
+        (self.tmp / "channels.json").write_text(json.dumps({"channels": [
+            {"key": "iptv:trt1", "number": 1}, {"key": "iptv:atv", "number": 2},
+            {"key": "iptv:gone", "number": None}]}))
+        self.assertEqual(offline.read_dead(str(self.tmp)), [2])
+        self.assertEqual(offline.read_dead(str(self.tmp / "missing")), [])
+
 
 if __name__ == "__main__":
     unittest.main()

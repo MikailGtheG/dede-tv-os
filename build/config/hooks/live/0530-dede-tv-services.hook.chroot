@@ -7,9 +7,9 @@ mkdir -p /etc/systemd/system/multi-user.target.wants \
   /etc/systemd/system/sockets.target.wants
 chmod 0755 /usr/local/libexec/dede-iptv-provision /usr/local/libexec/dede-tv-autoplay \
   /usr/local/libexec/dede-tv-guard /usr/local/libexec/dede-kodi-watchdog \
-  /usr/local/libexec/dede-virtual-sync
+  /usr/local/libexec/dede-virtual-sync /usr/local/libexec/dede-lineup-apply
 chmod 0755 /usr/local/lib/dede-tv
-chmod 0644 /usr/local/lib/dede-tv/dede_kodi_rpc.py
+chmod 0644 /usr/local/lib/dede-tv/dede_kodi_rpc.py /usr/local/lib/dede-tv/dede_lineup.py
 # The IPTV source may carry subscriber credentials: readable by the TV user only.
 install -d -m 0750 -o root -g dede /etc/dede-tv
 if [ -f /etc/dede-tv/iptv.conf ]; then
