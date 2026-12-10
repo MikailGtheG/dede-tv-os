@@ -45,12 +45,13 @@ TAG = "dede-tv"
 # channels usually are.
 LOUDNESS = "I=-16:TP=-1.5:LRA=11"
 AUDIO_RATE = "192k"
-SETTLE_S = 120          # a film must be unchanged this long before it is touched
-SCAN_EVERY_S = 120
+SETTLE_S = int(os.environ.get("DEDE_MEDIA_SETTLE_S", "120"))  # unchanged this long before it is touched
+SCAN_EVERY_S = int(os.environ.get("DEDE_MEDIA_SCAN_S", "120"))
 RETRY_AFTER_S = 24 * 3600
 # Pause the converter when the rest of the system uses more than BUSY of the
 # CPU for BUSY_FOR seconds; resume after QUIET_FOR seconds below QUIET.
-BUSY, BUSY_FOR, QUIET, QUIET_FOR = 0.80, 6, 0.50, 30
+BUSY = float(os.environ.get("DEDE_MEDIA_BUSY", "0.80"))
+BUSY_FOR, QUIET, QUIET_FOR = 6, 0.50, 30
 SAMPLE_S = 2
 MIN_FREE = 1 << 30
 

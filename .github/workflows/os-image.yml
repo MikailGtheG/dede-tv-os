@@ -630,6 +630,11 @@ jobs:
             config/includes.chroot/etc/systemd/system/multi-user.target.wants/dede-ci-crash-kodi.service
           # CI-only debugger: Kodi's crash log then contains a stack trace.
           printf 'gdb\n' > config/package-lists/dede-ci-debug.list.chroot
+          # CI-only: the QEMU guest (no KVM) is always busy, so the film
+          # optimiser must not wait for quiet times; short waits fit the E2E.
+          mkdir -p config/includes.chroot/etc/systemd/system/dede-media.service.d
+          printf '[Service]\nEnvironment=DEDE_MEDIA_BUSY=2 DEDE_MEDIA_SETTLE_S=15 DEDE_MEDIA_SCAN_S=15\n' \
+            > config/includes.chroot/etc/systemd/system/dede-media.service.d/ci.conf
           # CI-only local 24/7 channel "Dede Film" (05): three 40 s test films.
           python3 "$GITHUB_WORKSPACE/tests/iptv/render_test_films.py" \
             config/includes.chroot/srv/dede-tv/media/film
@@ -1163,7 +1168,7 @@ jobs:
             # logged ActiveAE::InitSink errors. Provide emulated Intel HDA with
             # a silent host backend (no host sound server required).
             set +e
-            timeout --signal=TERM --kill-after=5s 2400s \
+            timeout --signal=TERM --kill-after=5s 3000s \
               qemu-system-x86_64 -accel tcg -machine q35 -m 2048 -smp 2 \
               -display none -vga none -device VGA,id=video0 \
               -audiodev none,id=ci_audio \
@@ -1321,7 +1326,7 @@ jobs:
             status=$?
             # Always show the guest timeline (any later check may fail first).
             echo "::group::$mode guest TV timeline"
-            grep -aE 'DEDE_CI_KODI:|DEDE_GUARD:|DEDE_AUTOPLAY:|DEDE_WATCHDOG:|DEDE_CI_HANG:|DEDE_CI_CRASH: (channel|kodi)|DEDE_CI_VIRTUAL:|NRestarts' \
+            grep -aE 'DEDE_CI_KODI:|DEDE_GUARD:|DEDE_AUTOPLAY:|DEDE_WATCHDOG:|DEDE_CI_HANG:|DEDE_CI_CRASH: (channel|kodi)|DEDE_CI_VIRTUAL:|DEDE_MEDIA:|NRestarts' \
               "boot-logs/$mode.log" \
               | grep -avE 'timeout waiting for (buffer|render)|stream stalled|checker error' || true
             grep -a 'DEDE_CI_ADMIN_RESTART' "boot-logs/$mode.log" || true
