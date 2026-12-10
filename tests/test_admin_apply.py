@@ -57,7 +57,9 @@ class ApplyTests(unittest.TestCase):
                "DEDE_AUDIO_CONFIG": str(self.tmp / "etc" / "audio.conf"),
                "DEDE_SSH_KEYGEN": str(self.fake_keygen()),
                "DEDE_LINEUP": str(self.tmp / "etc" / "lineup.json"),
-               "DEDE_LINEUP_DIR": str(self.tmp / "lineup")}
+               "DEDE_LINEUP_DIR": str(self.tmp / "lineup"),
+               "DEDE_CAMERA_CONFIG": str(self.tmp / "etc" / "cameras.json"),
+               "DEDE_CAMERA_PUBLIC": str(self.tmp / "etc" / "cameras-public.json")}
         old = {k: os.environ.get(k) for k in env}
         os.environ.update(env)
         self.addCleanup(lambda: [os.environ.pop(k) if v is None else os.environ.__setitem__(k, v)
@@ -222,6 +224,44 @@ class ApplyTests(unittest.TestCase):
         self.assertTrue(self.send({"kind": "dead-release", "key": "iptv:zzz"})["ok"])
         self.assertEqual(self.send({"kind": "dead-release", "key": "../x"})["error"], "bad-request")
         self.assertFalse(self.restarted.exists())
+
+    def cameras(self, enabled=True, password="geheim", nc_password="app-pass", url="https://cloud.example"):
+        return {"kind": "cameras", "enabled": enabled,
+                "nextcloud": {"url": url, "user": "mikail", "password": nc_password, "folder": "Dede/Kameras"},
+                "cameras": [{"name": "Garten", "host": "192.168.0.40", "password": password}]}
+
+    def test_camera_module_keeps_secrets_from_the_console(self):
+        (self.tmp / "etc").mkdir(exist_ok=True)
+        self.assertTrue(self.send(self.cameras())["ok"])
+        secret = json.loads((self.tmp / "etc" / "cameras.json").read_text())
+        public = (self.tmp / "etc" / "cameras-public.json").read_text()
+        self.assertEqual(secret["cameras"][0]["password"], "geheim")
+        self.assertEqual(secret["nextcloud"]["password"], "app-pass")
+        self.assertNotIn("geheim", public)
+        self.assertNotIn("app-pass", public)
+        self.assertTrue(json.loads(public)["cameras"][0]["password_set"])
+        self.assertIn("restart dede-camera.service", self.units.read_text())
+        # Empty passwords keep the stored ones; switching off stops the service.
+        self.assertTrue(self.send(self.cameras(enabled=False, password="", nc_password=""))["ok"])
+        secret = json.loads((self.tmp / "etc" / "cameras.json").read_text())
+        self.assertEqual((secret["cameras"][0]["password"], secret["nextcloud"]["password"]),
+                         ("geheim", "app-pass"))
+        self.assertIn("stop dede-camera.service", self.units.read_text())
+
+    def test_invalid_camera_requests(self):
+        bad = [self.cameras(url="http://cloud.example"), self.cameras(url="https://x?y=1")]
+        broken = self.cameras()
+        broken["cameras"][0]["host"] = "a b"
+        bad.append(broken)
+        twice = self.cameras()
+        twice["cameras"] *= 2
+        bad.append(twice)
+        folder = self.cameras()
+        folder["nextcloud"]["folder"] = "../x"
+        bad.append(folder)
+        for body in bad:
+            self.assertEqual(self.send(body)["error"], "bad-request", body)
+        self.assertFalse((self.tmp / "etc" / "cameras.json").exists())
 
     def test_language_is_written_and_restarts_only_on_change(self):
         ui = self.tmp / "etc" / "ui.conf"

@@ -1,2 +1,4 @@
 python3-minimal
 python3-evdev
+python3-requests
+python3-pycryptodome

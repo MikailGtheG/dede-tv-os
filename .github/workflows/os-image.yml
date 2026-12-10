@@ -1735,6 +1735,10 @@ jobs:
             usr/local/lib/dede-tv/dede_lineup.py \
             usr/local/libexec/dede-lineup-apply \
             usr/local/libexec/dede-media-optimize \
+            usr/local/libexec/dede-camera-backup \
+            usr/local/lib/dede-tv/vendor/tapo_v4/tapo_v4.py \
+            usr/local/lib/dede-tv/vendor/tapo_v4/tapo_media.py \
+            etc/systemd/system/dede-camera.service \
             etc/systemd/system/dede-media.service \
             etc/systemd/system/multi-user.target.wants/dede-media.service \
             usr/bin/vainfo \

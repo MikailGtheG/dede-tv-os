@@ -1,0 +1,3 @@
+Vendored from https://github.com/freeKC/tapo-v4-protocol (MIT, see LICENSE),
+commit 33f8008393a133412498f35cfda9d28d49ee2b2e, unchanged.
+Used by dede-camera-backup to read Tapo cameras' SD cards on the LAN.

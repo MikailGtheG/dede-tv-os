@@ -56,6 +56,10 @@ Request kinds:
                     order and the blocked ones -> /etc/dede-tv/lineup.json; the
                     TV restarts.
   dead-release      {key}: a channel the guard noted as dead may be chosen again.
+  cameras           {enabled, nextcloud {url, user, password, folder}, cameras
+                    [{name, host, password}]}: the camera module. Secrets go to
+                    /etc/dede-tv/cameras.json (root:dede-cam 0640, empty password =
+                    keep the stored one); the console reads cameras-public.json.
 """
 import importlib.machinery
 import importlib.util
@@ -136,6 +140,13 @@ LINEUP_CONFIG = Path(os.environ.get("DEDE_LINEUP", "/etc/dede-tv/lineup.json"))
 LINEUP_DIR = Path(os.environ.get("DEDE_LINEUP_DIR", "/srv/dede-tv/lineup"))
 CHANNEL_KEY = re.compile(r"(iptv|own):[^\x00-\x1f\x7f]{1,200}")
 MAX_LINEUP = 2000
+CAMERA_CONFIG = Path(os.environ.get("DEDE_CAMERA_CONFIG", "/etc/dede-tv/cameras.json"))
+CAMERA_PUBLIC = Path(os.environ.get("DEDE_CAMERA_PUBLIC", "/etc/dede-tv/cameras-public.json"))
+CAMERA_UNIT = "dede-camera.service"
+CAMERA_NAME = re.compile(r"[A-Za-z0-9ÄÖÜäöüßÇçĞğİıŞşÖö _-]{1,40}")
+CAMERA_HOST = re.compile(r"[A-Za-z0-9.-]{1,253}|\[[0-9A-Fa-f:]{2,39}\]")
+SECRET = re.compile(r"[^\x00-\x1f\x7f]{1,128}")
+MAX_CAMERAS = 8
 KEEP_RESULTS = 50
 ID = re.compile(r"[0-9a-f]{32}")
 FOLDER = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
@@ -990,8 +1001,73 @@ def apply_dead_release(request):
     return None
 
 
+def apply_cameras(request):
+    if set(request) != {"id", "kind", "enabled", "nextcloud", "cameras"} \
+            or not isinstance(request["enabled"], bool) or not isinstance(request["nextcloud"], dict) \
+            or not isinstance(request["cameras"], list) or len(request["cameras"]) > MAX_CAMERAS:
+        raise Refused("bad-request")
+    try:
+        old = json.loads(CAMERA_CONFIG.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        old = {}
+    old_cameras = {c.get("name"): c for c in old.get("cameras", []) if isinstance(c, dict)}
+    nc = request["nextcloud"]
+    if set(nc) != {"url", "user", "password", "folder"} or not all(isinstance(v, str) for v in nc.values()):
+        raise Refused("bad-request")
+    url = urllib.parse.urlsplit(nc["url"])
+    if nc["url"] and (url.scheme != "https" or not url.hostname or url.query or url.fragment):
+        raise Refused("bad-request")  # credentials only over TLS
+    if nc["user"] and not SECRET.fullmatch(nc["user"]) or nc["password"] and not SECRET.fullmatch(nc["password"]) \
+            or not re.fullmatch(r"[^\x00-\x1f\x7f\\]{0,120}", nc["folder"]) or ".." in nc["folder"].split("/"):
+        raise Refused("bad-request")
+    nextcloud = {"url": nc["url"].rstrip("/"), "user": nc["user"], "folder": nc["folder"] or "Dede TV Kameras",
+                 "password": nc["password"] or (old.get("nextcloud") or {}).get("password", "")}
+    cameras, names = [], set()
+    for camera in request["cameras"]:
+        if not isinstance(camera, dict) or set(camera) != {"name", "host", "password"} \
+                or not all(isinstance(v, str) for v in camera.values()) \
+                or not CAMERA_NAME.fullmatch(camera["name"]) or not CAMERA_HOST.fullmatch(camera["host"]) \
+                or camera["password"] and not SECRET.fullmatch(camera["password"]) or camera["name"] in names:
+            raise Refused("bad-request")
+        names.add(camera["name"])
+        password = camera["password"] or (old_cameras.get(camera["name"]) or {}).get("password", "")
+        cameras.append({"name": camera["name"], "host": camera["host"], "password": password})
+    config = {"enabled": request["enabled"], "nextcloud": nextcloud, "cameras": cameras}
+    write_camera_secrets(json.dumps(config, ensure_ascii=False, indent=1) + "\n")
+    public = {"enabled": config["enabled"],
+              "nextcloud": {k: v for k, v in nextcloud.items() if k != "password"}
+              | {"password_set": bool(nextcloud["password"])},
+              "cameras": [{"name": c["name"], "host": c["host"], "password_set": bool(c["password"])}
+                          for c in cameras]}
+    write_root_file(CAMERA_PUBLIC, json.dumps(public, ensure_ascii=False, indent=1) + "\n")
+    ready = config["enabled"] and cameras and all(c["password"] for c in cameras)
+    subprocess.run([SYSTEMCTL, "restart" if ready else "stop", CAMERA_UNIT], check=False, timeout=60)
+    log(f"camera module {'on' if ready else 'off'}, {len(cameras)} cameras")
+
+
+def write_camera_secrets(text):
+    """Only root and the camera service (group dede-cam) may read it."""
+    path = CAMERA_CONFIG
+    temp = path.with_name(f".{path.name}.{os.getpid()}")
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o640)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as target:
+            target.write(text)
+        try:
+            import grp
+            os.chown(temp, 0, grp.getgrnam("dede-cam").gr_gid)
+        except (KeyError, PermissionError):
+            pass
+        os.replace(temp, path)
+    except BaseException:
+        temp.unlink(missing_ok=True)
+        raise
+
+
 def apply(request, sync):
     """Apply one request; returns a new device's configuration, if any."""
+    if request.get("kind") == "cameras":
+        return apply_cameras(request)
     if request.get("kind") == "lineup":
         return apply_lineup(request)
     if request.get("kind") == "dead-release":

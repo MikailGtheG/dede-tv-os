@@ -1,0 +1,329 @@
+#!/usr/bin/python3
+"""Dede TV camera module: backs up the SD-card recordings of Tapo cameras on
+the home network to the family Nextcloud, without the Tapo cloud.
+
+Per camera, every few minutes:
+  * reads the card's capacity and free space (getSdCardStatus);
+  * once less than 15 % of the card is free, fetches the oldest recordings
+    not saved yet into a local buffer (/srv/dede-tv/cameras/<camera>/) before
+    the camera overwrites them; the buffer holds at most 15 % of the card's
+    capacity (and never takes the last 10 % of this machine's disk);
+  * uploads the buffered recordings to Nextcloud (WebDAV) once the buffer is
+    full, the card has 30 % free again, or the oldest is a day old; uploaded
+    ones stay downloadable in the console until their place is needed.
+A recording asked for in the console is fetched from the camera at once
+(relay), even if it is not due yet.
+
+Configuration: /etc/dede-tv/cameras.json (written by dede-admin-apply).
+Status for the console: /run/dede-camera/status.json.
+"""
+import datetime as dt
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+from pathlib import Path
+
+sys.path.insert(0, os.environ.get("DEDE_TV_VENDOR", "/usr/local/lib/dede-tv/vendor"))
+
+CONFIG = Path(os.environ.get("DEDE_CAMERA_CONFIG", "/etc/dede-tv/cameras.json"))
+ROOT = Path(os.environ.get("DEDE_CAMERA_ROOT", "/srv/dede-tv/cameras"))
+STATUS = Path(os.environ.get("DEDE_CAMERA_STATUS", "/run/dede-camera/status.json"))
+FFMPEG = os.environ.get("DEDE_FFMPEG", "ffmpeg")
+ROUND_S = int(os.environ.get("DEDE_CAMERA_ROUND_S", "300"))
+FETCH_BELOW = 0.15      # card free share below which recordings are fetched
+UPLOAD_AT = 0.30        # card free share from which the buffer is uploaded
+BUFFER_SHARE = 0.15     # buffer per camera, of the card's capacity
+DISK_RESERVE = 0.10     # of this machine's disk, never used for the buffer
+MAX_AGE_S = 24 * 3600   # an unsent recording is uploaded after this long
+CLIPS_PER_ROUND = 40
+LISTING_DAYS = 400
+
+
+def log(message):
+    print(f"DEDE_CAMERA: {message}", flush=True)
+
+
+def size_bytes(text):
+    """'119453777920B' or '111.3GB' -> bytes."""
+    found = re.fullmatch(r"\s*([0-9.]+)\s*([KMGT]?)B\s*", str(text or ""))
+    if not found:
+        return None
+    return int(float(found.group(1)) * 1024 ** (" KMGT".index(found.group(2) or " ")))
+
+
+def card_space(hd_info):
+    """(capacity, free) in bytes of the card's video part."""
+    total = size_bytes(hd_info.get("video_total_space_accurate") or hd_info.get("total_space_accurate")) \
+        or size_bytes(hd_info.get("video_total_space") or hd_info.get("total_space"))
+    free = size_bytes(hd_info.get("video_free_space_accurate") or hd_info.get("free_space_accurate"))
+    if free is None:
+        free = size_bytes(hd_info.get("video_free_space") or hd_info.get("free_space"))
+    return total, free
+
+
+def slug(name):
+    return re.sub(r"[^A-Za-z0-9_-]+", "-", name).strip("-")[:40] or "kamera"
+
+
+def clip_name(start, end):
+    return dt.datetime.fromtimestamp(start, dt.timezone.utc).strftime(f"%Y%m%d-%H%M%SZ-{end - start}s.mp4")
+
+
+def clip_start(name):
+    try:
+        return int(dt.datetime.strptime(name[:16], "%Y%m%d-%H%M%SZ").replace(tzinfo=dt.timezone.utc).timestamp())
+    except ValueError:
+        return None
+
+
+# -- the camera ----------------------------------------------------------------
+
+class Camera:
+    """One Tapo camera over the V4 local protocol (tapo_v4)."""
+
+    def __init__(self, host, password):
+        from tapo_v4.tapo_v4 import TapoV4
+        self.host, self.password = host, password
+        self.api = TapoV4(host, password)
+
+    def sd(self):
+        return self.api.get_sd_status() or {}
+
+    def clips(self, since):
+        """[(start, end)] of the recordings from `since` on, oldest first."""
+        from tapo_v4.tapo_media import PLAYER_ID
+        today = dt.date.today()
+        first = max(dt.date.fromtimestamp(since) if since else today - dt.timedelta(days=LISTING_DAYS),
+                    today - dt.timedelta(days=LISTING_DAYS))
+        days = self.api.search_days(first.strftime("%Y%m%d"), (today + dt.timedelta(days=1)).strftime("%Y%m%d"))
+        found = []
+        for day in days:
+            low = int(dt.datetime.strptime(day, "%Y%m%d").timestamp())
+            for clip in self.api.search_videos_utc(low, low + 86399, PLAYER_ID):
+                start, end = int(clip["startTime"]), int(clip["endTime"])
+                if end > start and start >= since:
+                    found.append((start, end))
+        return sorted(set(found))
+
+    def fetch(self, start, end, target):
+        """Writes the recording as MP4 to `target`; True if complete."""
+        from tapo_v4.tapo_media import ClipDemuxer, MediaSession, stream_clip
+        with tempfile.TemporaryDirectory(dir=target.parent) as work:
+            video, audio = Path(work, "clip.ts"), Path(work, "clip.alaw")
+            with open(video, "wb") as fv, open(audio, "wb") as fa, MediaSession(self.host, self.password) as sess:
+                demux = ClipDemuxer(fv.write, fa.write)
+                complete = stream_clip(sess, start, end, demux)
+                sess.stop()
+            if not complete or demux.video_seconds < 1:
+                return False
+            part = Path(work, "clip.mp4")
+            result = subprocess.run(
+                [FFMPEG, "-loglevel", "error", "-nostdin", "-y", "-i", str(video),
+                 "-itsoffset", f"{demux.audio_offset:.3f}", "-f", "alaw", "-ar", "8000", "-ac", "1",
+                 "-i", str(audio), "-map", "0:v:0", "-map", "1:a:0?", "-c:v", "copy", "-c:a", "aac",
+                 "-movflags", "+faststart", str(part)], capture_output=True, timeout=600)
+            if result.returncode != 0:
+                return False
+            os.chmod(part, 0o640)
+            os.replace(part, target)
+            return True
+
+
+# -- Nextcloud -------------------------------------------------------------------
+
+class Nextcloud:
+    """WebDAV upload with an app password."""
+
+    def __init__(self, url, user, password, folder, session=None):
+        import requests
+        self.base = url.rstrip("/") + "/remote.php/dav/files/" + urllib.parse.quote(user) + "/"
+        self.folder = [p for p in folder.strip("/").split("/") if p]
+        self.http = session or requests.Session()
+        self.http.auth = (user, password)
+
+    def path(self, *parts):
+        return self.base + "/".join(urllib.parse.quote(p) for p in [*self.folder, *parts])
+
+    def ensure(self, *parts):
+        for depth in range(1, len(self.folder) + len(parts) + 1):
+            names = [*self.folder, *parts][:depth]
+            reply = self.http.request("MKCOL", self.base + "/".join(urllib.parse.quote(p) for p in names),
+                                      timeout=30)
+            if reply.status_code not in (201, 405):  # 405: exists
+                raise OSError(f"Nextcloud MKCOL {reply.status_code}")
+
+    def upload(self, camera, file):
+        day = file.name[:4] + "-" + file.name[4:6] + "-" + file.name[6:8]
+        self.ensure(camera, day)
+        with open(file, "rb") as body:
+            reply = self.http.put(self.path(camera, day, file.name), data=body, timeout=600)
+        if reply.status_code not in (201, 204):
+            raise OSError(f"Nextcloud PUT {reply.status_code}")
+        check = self.http.request("PROPFIND", self.path(camera, day, file.name),
+                                  headers={"Depth": "0"}, timeout=30)
+        found = re.search(r"<d:getcontentlength>(\d+)</d:getcontentlength>", check.text or "")
+        if check.status_code != 207 or not found or int(found.group(1)) != file.stat().st_size:
+            raise OSError("Nextcloud did not keep the whole file")
+
+
+# -- one camera's round ------------------------------------------------------------
+
+class Store:
+    """A camera's buffer folder and its state (what is fetched and sent)."""
+
+    def __init__(self, folder):
+        self.dir = folder
+        self.dir.mkdir(mode=0o2750, exist_ok=True)
+        self.state_file = folder / ".state.json"
+        try:
+            self.state = json.loads(self.state_file.read_text())
+        except (OSError, ValueError):
+            self.state = {}
+        self.state.setdefault("last_end", 0)
+        self.state.setdefault("sent", [])
+
+    def save(self):
+        fd, temp = tempfile.mkstemp(dir=self.dir, prefix=".state.")
+        with os.fdopen(fd, "w") as out:
+            json.dump(self.state, out)
+        os.replace(temp, self.state_file)
+
+    def clips(self):
+        return sorted(p for p in self.dir.glob("*.mp4") if clip_start(p.name) is not None)
+
+    def unsent(self):
+        sent = set(self.state["sent"])
+        return [p for p in self.clips() if p.name not in sent]
+
+    def used(self):
+        return sum(p.stat().st_size for p in self.clips())
+
+    def mark_sent(self, name):
+        self.state["sent"] = sorted(set(self.state["sent"]) | {name})[-20000:]
+
+
+def buffer_limit(capacity, root=ROOT):
+    disk = shutil.disk_usage(root)
+    spare = max(disk.free - disk.total * DISK_RESERVE, 0)
+    return int(min(capacity * BUFFER_SHARE, spare))
+
+
+def make_room(store, limit, needed):
+    """Frees `needed` bytes by removing the oldest already-uploaded clips."""
+    sent = set(store.state["sent"])
+    for clip in store.clips():
+        if store.used() + needed <= limit:
+            return True
+        if clip.name in sent:
+            clip.unlink(missing_ok=True)
+    return store.used() + needed <= limit
+
+
+def round_for(name, camera, store, cloud, now=None, limit_for=buffer_limit):
+    """One round for one camera; returns its status for the console."""
+    now = now or time.time()
+    capacity, free = card_space(camera.sd())
+    status = {"name": name, "capacity": capacity, "free": free, "fetched": 0, "sent": 0}
+    if not capacity or free is None:
+        status["error"] = "sd"
+        return status
+    share = free / capacity
+    limit = limit_for(capacity)
+    if share < FETCH_BELOW:
+        for start, end in camera.clips(store.state["last_end"])[:CLIPS_PER_ROUND]:
+            estimate = max((end - start) * 300_000, 1)  # ~2.4 Mbit/s
+            if not make_room(store, limit, estimate):
+                status["full"] = True
+                break
+            target = store.dir / clip_name(start, end)
+            if camera.fetch(start, end, target):
+                store.state["last_end"] = end
+                status["fetched"] += 1
+                store.save()
+            else:
+                status["error"] = "fetch"
+                break
+    unsent = store.unsent()
+    due = bool(unsent) and (sum(p.stat().st_size for p in unsent) >= limit * 0.9 or share >= UPLOAD_AT
+                            or status.get("full") or now - unsent[0].stat().st_mtime >= MAX_AGE_S)
+    if due and cloud is not None:
+        for clip in unsent:
+            try:
+                cloud.upload(slug(name), clip)
+            except (OSError, ValueError) as error:
+                status["error"] = "upload"
+                log(f"{name}: upload stopped ({error})")
+                break
+            store.mark_sent(clip.name)
+            status["sent"] += 1
+        store.save()
+    status.update(buffered=store.used(), unsent=len(store.unsent()), limit=limit,
+                  last=store.state["last_end"] or None)
+    return status
+
+
+def relay(cameras, root=ROOT):
+    """Recordings asked for in the console: requests/<id>.json with camera,
+    start, end -> fetched into <camera>/relay/, kept for a day."""
+    for old in root.glob("*/relay/*.mp4"):
+        if time.time() - old.stat().st_mtime > MAX_AGE_S:
+            old.unlink(missing_ok=True)
+    for request in sorted((root / "requests").glob("*.json")):
+        try:
+            wanted = json.loads(request.read_text())
+            name, start, end = wanted["camera"], int(wanted["start"]), int(wanted["end"])
+        except (OSError, ValueError, KeyError, TypeError):
+            request.unlink(missing_ok=True)
+            continue
+        request.unlink(missing_ok=True)
+        if name not in cameras or not 0 < end - start <= 3 * 3600:
+            continue
+        folder = root / slug(name) / "relay"
+        folder.mkdir(mode=0o2750, parents=True, exist_ok=True)
+        disk = shutil.disk_usage(root)
+        if disk.free - disk.total * DISK_RESERVE < (end - start) * 300_000:
+            log(f"{name}: no room for the recording")
+            continue
+        ok = cameras[name].fetch(start, end, folder / clip_name(start, end))
+        log(f"{name}: recording {'fetched for the console' if ok else 'could not be fetched'}")
+
+
+def save_status(value):
+    STATUS.parent.mkdir(exist_ok=True)
+    fd, temp = tempfile.mkstemp(dir=STATUS.parent, prefix=".status.")
+    with os.fdopen(fd, "w") as out:
+        json.dump(value, out)
+    os.chmod(temp, 0o644)
+    os.replace(temp, STATUS)
+
+
+def main():
+    config = json.loads(CONFIG.read_text())
+    nc = config.get("nextcloud") or {}
+    cloud = Nextcloud(nc["url"], nc["user"], nc["password"], nc.get("folder", "Dede TV Kameras")) \
+        if nc.get("url") else None
+    cameras = {c["name"]: Camera(c["host"], c["password"]) for c in config.get("cameras", [])}
+    stores = {name: Store(ROOT / slug(name)) for name in cameras}
+    while True:
+        report = []
+        for name, camera in cameras.items():
+            try:
+                report.append(round_for(name, camera, stores[name], cloud))
+            except Exception as error:  # noqa: BLE001 - one camera must not stop the others
+                log(f"{name}: {type(error).__name__}")
+                report.append({"name": name, "error": "camera"})
+        save_status({"at": int(time.time()), "cameras": report})
+        deadline = time.monotonic() + ROUND_S
+        while time.monotonic() < deadline:
+            relay(cameras)
+            time.sleep(5)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

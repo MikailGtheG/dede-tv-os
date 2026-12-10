@@ -37,6 +37,17 @@ ln -sfn ../dede-remote.service \
 chmod 0755 /usr/local/libexec/dede-media-optimize
 ln -sfn ../dede-media.service \
   /etc/systemd/system/multi-user.target.wants/dede-media.service
+# Camera module (optional, switched on in the console): own user; its
+# recordings are readable by the console (group dede).
+if ! id dede-cam >/dev/null 2>&1; then
+  useradd --system --user-group --no-create-home --home-dir /nonexistent \
+    --shell /usr/sbin/nologin dede-cam
+fi
+usermod -a -G dede dede-cam
+chmod 0755 /usr/local/libexec/dede-camera-backup
+chmod -R u=rwX,go=rX /usr/local/lib/dede-tv/vendor
+ln -sfn ../dede-camera.service \
+  /etc/systemd/system/multi-user.target.wants/dede-camera.service
 # Live picture for the remote in the browser (only grabs while watched).
 chmod 0755 /usr/local/libexec/dede-live
 ln -sfn ../dede-live.service \
