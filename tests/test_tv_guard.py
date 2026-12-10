@@ -415,5 +415,163 @@ class FallbackTests(unittest.TestCase):
             config.write_text(f"M3U_URL=http://127.0.0.1:{port}/list.m3u\n")
             self.assertIs(guard_module.source_reachable(), False)
 
+class FakeChannels:
+    def __init__(self, by_number):
+        self.by_number = by_number
+
+    def get(self):
+        return self.by_number
+
+
+class FakeDead:
+    def __init__(self, dead=None):
+        self.dead, self.saved = dict(dead or {}), []
+
+    def get(self):
+        return self.dead
+
+    def save(self, dead):
+        self.dead = dict(dead)
+        self.saved.append(dict(dead))
+
+
+class DeadKodi(FakeKodi):
+    """Internet channels 1-4 (ids 11-14), own channel 5 (id 50)."""
+
+    def __call__(self, method, params=None, timeout=5.0):
+        if method == "PVR.GetChannelDetails":
+            self.calls.append((method, params))
+            return {"channeldetails": {"channelnumber": params["channelid"] - 10}}
+        if method == "PVR.GetChannels" and params.get("channelgroupid") == "alltv":
+            self.calls.append((method, params))
+            return {"channels": [{"channelid": 10 + n, "channelnumber": n} for n in range(1, 5)]
+                    + [{"channelid": 50, "channelnumber": 5}]}
+        return super().__call__(method, params, timeout)
+
+
+class DeadChannelTests(unittest.TestCase):
+    def setUp(self):
+        self.kodi = DeadKodi()
+        self.clock = Clock()
+        self.answers = {f"http://tv.example/{n}.m3u8": True for n in range(1, 5)}
+        self.source = True
+        self.dead = FakeDead()
+        self.guard = guard_module.Guard(
+            call=self.kodi, clock=self.clock, probe=lambda: self.source, notify=lambda kind: None,
+            channels=FakeChannels({n: (f"iptv:c{n}", f"http://tv.example/{n}.m3u8") for n in range(1, 5)}),
+            alive=lambda url: self.answers[url], dead=self.dead, wall=lambda: 1_765_000_000)
+        self.logs = []
+        guard_module.log = self.logs.append
+
+    def fail_to_open(self, channelid):
+        self.guard.on_notification(on_play({"type": "channel", "id": channelid}))
+        self.kodi.window = guard_module.WINDOW_OK_DIALOG
+        self.guard.tick()
+        self.kodi.window = guard_module.WINDOW_FULLSCREEN
+        self.clock.now += 2
+        self.guard.tick()
+
+    def test_dead_channel_noted_and_next_one_opened_at_once(self):
+        self.answers["http://tv.example/2.m3u8"] = False
+        self.fail_to_open(12)
+        self.assertEqual(self.dead.dead, {"iptv:c2": 1_765_000_000})
+        self.assertEqual(self.kodi.opened(), [13])
+        self.assertIn("channel 2 dead, skipped until it answers again", self.logs)
+
+    def test_next_channel_skips_dead_ones_and_wraps(self):
+        self.dead.dead = {"iptv:c1": 1}
+        self.answers["http://tv.example/4.m3u8"] = False
+        self.fail_to_open(14)
+        self.assertEqual(self.kodi.opened(), [50])
+        self.dead.dead["iptv:c4"] = 1
+        self.kodi.calls.clear()
+        self.guard.next_channel(self.clock.now, 5)
+        self.assertEqual(self.kodi.opened(), [12])
+
+    def test_answering_address_is_not_dead(self):
+        self.fail_to_open(12)
+        self.assertEqual(self.dead.saved, [])
+        self.assertEqual(self.kodi.opened(), [])
+
+    def test_unreachable_source_is_no_dead_channel(self):
+        self.answers["http://tv.example/2.m3u8"] = False
+        self.source = False
+        self.fail_to_open(12)
+        self.assertEqual(self.dead.saved, [])
+
+    def test_own_channel_is_never_noted_dead(self):
+        self.fail_to_open(50)
+        self.assertEqual(self.dead.saved, [])
+
+    def test_waits_for_opening_without_kodi_giving_up(self):
+        self.answers["http://tv.example/2.m3u8"] = False
+        self.guard.on_notification(on_play({"type": "channel", "id": 12}))
+        self.clock.now += guard_module.OPEN_GRACE_S - 4
+        self.guard.tick()
+        self.assertEqual(self.dead.saved, [])
+        self.clock.now += 6
+        self.guard.tick()
+        self.assertIn("iptv:c2", self.dead.dead)
+
+    def test_dead_channel_comes_back_after_answering_twice(self):
+        self.dead.dead = {"iptv:c2": 1, "iptv:c3": 1, "iptv:gone": 1}
+        self.answers["http://tv.example/3.m3u8"] = False
+        self.clock.now += guard_module.REVIVE_EVERY_S
+        self.guard.revive(self.clock.now, sleep=lambda s: None)
+        self.assertEqual(self.dead.dead, {"iptv:c3": 1, "iptv:gone": 1})
+        self.assertIn("channel 2 answers again", self.logs)
+
+    def test_one_answer_is_not_enough_to_come_back(self):
+        self.dead.dead = {"iptv:c2": 1}
+        replies = iter([True, False])
+        self.guard.alive = lambda url: next(replies)
+        self.clock.now += guard_module.REVIVE_EVERY_S
+        self.guard.revive(self.clock.now, sleep=lambda s: None)
+        self.assertEqual(self.dead.saved, [])
+
+    def test_no_revival_checks_before_their_time(self):
+        self.dead.dead = {"iptv:c2": 1}
+        self.guard.alive = lambda url: self.fail("probed too early")
+        self.guard.revive(self.clock.now + 60, sleep=lambda s: None)
+
+
+class ChannelAliveTests(unittest.TestCase):
+    def serve(self, body, status=200):
+        import http.server
+        import threading
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(status)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_port}"
+
+    def test_hls_playlist_answers(self):
+        base = self.serve(b"#EXTM3U\n#EXT-X-VERSION:3\n")
+        self.assertTrue(guard_module.channel_alive(base + "/live/index.m3u8"))
+
+    def test_error_page_instead_of_playlist_is_dead(self):
+        base = self.serve(b"<html>gone</html>")
+        self.assertFalse(guard_module.channel_alive(base + "/live/index.m3u8"))
+
+    def test_http_error_is_dead(self):
+        base = self.serve(b"", status=404)
+        self.assertFalse(guard_module.channel_alive(base + "/x.m3u8"))
+
+    def test_refused_connection_is_dead(self):
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        self.assertFalse(guard_module.channel_alive(f"http://127.0.0.1:{port}/x.m3u8", timeout=2))
+
+
 if __name__ == "__main__":
     unittest.main()

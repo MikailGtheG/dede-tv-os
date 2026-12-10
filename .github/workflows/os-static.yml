@@ -248,6 +248,7 @@ jobs:
           python3 -m unittest discover -s tests -p "test_offline_channels.py" -v
           python3 -m unittest discover -s tests -p "test_channel_keys.py" -v
           python3 -m unittest discover -s tests -p "test_measure.py" -v
+          python3 -m unittest discover -s tests -p "test_lineup.py" -v
           python3 -m unittest discover -s tests -p "test_fix_owners.py" -v
           sh -n build/config/hooks/live/0560-dede-update.hook.chroot
           sh -n build/config/hooks/live/0550-dede-data.hook.chroot
@@ -479,7 +480,7 @@ jobs:
         run: |
           set -euo pipefail
           workflow=.github/workflows/os-image.yml
-          grep -Fq 'DEDE_SKIN_SHA: 3325a636bfd2c9456f19f414b18fd7171437d608' "$workflow"
+          grep -Fq 'DEDE_SKIN_SHA: ea5996929a2e77cf08576ced3b68bc6ec8e6e3db' "$workflow"
           grep -Fq 'DEDE_ESTUARY_SHA: d1a1d48c3cb3722d39264ffdd8132f755ffecd27' "$workflow"
           grep -Fq 'git sparse-checkout set addons/skin.estuary' "$workflow"
           grep -Fq 'usr/share/kodi/addons/skin.dede-tv/addon.xml' "$workflow"

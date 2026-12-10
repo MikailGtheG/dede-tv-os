@@ -15,7 +15,11 @@ Keeps live TV running without ever showing Kodi's technical error UI:
   * never leaves the viewer without a picture: when a channel stays down and
     the IPTV source itself is unreachable (no internet, provider down), it
     plays one of the own channels instead and notes the loss for the skin;
-    when the source is back it only notes that, the channel stays.
+    when the source is back it only notes that, the channel stays;
+  * notes an internet channel as dead when it does not play while the source
+    answers and its own address does not, and switches to the next channel;
+    dead channels are grey and skipped (dede_lineup), and come back by
+    themselves once their address answers again (or by the console).
 
 Talks only to Kodi's loopback JSON-RPC port. Logs never contain URLs.
 """
@@ -23,11 +27,13 @@ import os
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, os.environ.get("DEDE_TV_LIB", "/usr/local/lib/dede-tv"))
 from dede_kodi_rpc import Connection, RpcError, rpc  # noqa: E402
+import dede_lineup  # noqa: E402
 
 WINDOW_HOME = 10000
 WINDOW_OK_DIALOG = 12002
@@ -49,6 +55,10 @@ PROBE_TIMEOUT_S = 6
 OWN_GROUP = "Eigene Sender"
 IPTV_CONFIG = Path(os.environ.get("DEDE_IPTV_CONFIG", "/etc/dede-tv/iptv.conf"))
 NOTICE = Path(os.environ.get("DEDE_TV_NOTICE", "/run/dede-tv-guard/notice"))
+PLAYLIST = Path(os.environ.get("HOME", "/home/dede")) / ".local/share/dede-tv/iptv.m3u"
+# Dead channels are tried again this often; twice in a row brings one back.
+REVIVE_EVERY_S = 30 * 60
+REVIVE_GAP_S = 5
 
 
 def source_reachable():
@@ -73,6 +83,70 @@ def source_reachable():
         return False
 
 
+def channel_alive(url, timeout=PROBE_TIMEOUT_S):
+    """True if the channel's own address answers with a stream (an HLS
+    playlist must be one); False if not."""
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as reply:
+            if reply.status >= 400:
+                return False
+            start = reply.read(4096)
+    except (OSError, ValueError):
+        return False
+    path = urllib.parse.urlsplit(url).path.lower()
+    return start.lstrip(b"\xef\xbb\xbf \t\r\n").startswith(b"#EXTM3U") \
+        if path.endswith((".m3u8", ".m3u")) else bool(start)
+
+
+class Channels:
+    """The internet channels Kodi shows (number -> key and address), from
+    the playlist dede-lineup-apply wrote; reread when it changes."""
+
+    def __init__(self, path=PLAYLIST):
+        self.path, self.stamp, self.by_number = path, None, {}
+
+    def get(self):
+        try:
+            stamp = os.stat(self.path).st_mtime_ns
+        except OSError:
+            self.stamp, self.by_number = None, {}
+            return self.by_number
+        if stamp != self.stamp:
+            self.stamp = stamp
+            try:
+                text = Path(self.path).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                text = ""
+            _, entries = dede_lineup.parse_m3u(text, "iptv")
+            self.by_number = {e["number"]: (e["key"], e["url"]) for e in entries
+                              if e["number"] is not None}
+        return self.by_number
+
+
+class DeadStore:
+    """dead.json, also changed by the console (released channels)."""
+
+    def __init__(self, path=dede_lineup.DEAD):
+        self.path, self.stamp, self.dead = path, None, {}
+
+    def get(self):
+        try:
+            stamp = os.stat(self.path).st_mtime_ns
+        except OSError:
+            stamp = None
+        if stamp != self.stamp:
+            self.stamp, self.dead = stamp, dede_lineup.read_dead(self.path)
+        return self.dead
+
+    def save(self, dead):
+        try:
+            dede_lineup.write_dead(dead, self.path)
+            self.stamp, self.dead = os.stat(self.path).st_mtime_ns, dict(dead)
+        except OSError as error:
+            log(f"cannot note dead channels ({type(error).__name__})")
+            self.dead = dict(dead)
+
+
 def write_notice(kind):
     """'offline' or 'online' with the time, for the skin's short notice."""
     try:
@@ -89,11 +163,18 @@ def log(message):
 
 
 class Guard:
-    def __init__(self, call=None, clock=time.monotonic, probe=None, notify=None):
+    def __init__(self, call=None, clock=time.monotonic, probe=None, notify=None,
+                 channels=None, alive=None, dead=None, wall=time.time):
         self.call = call or rpc
         self.clock = clock
         self.probe = probe or source_reachable
         self.notify = notify or write_notice
+        self.channels = channels or Channels()
+        self.alive = alive or channel_alive
+        self.dead = dead or DeadStore()
+        self.wall = wall
+        self.open_failed = False
+        self.next_revive = clock() + REVIVE_EVERY_S
         self.failing_since = None
         self.offline = False
         self.next_probe = 0.0
@@ -128,6 +209,7 @@ class Guard:
                 self.failing = False
             return
         self.reopen_now = False
+        self.open_failed = False
         self.opening_until = self.clock() + OPEN_GRACE_S
         if item["id"] != self.target:
             # A new request by the viewer: forget the old channel's failures.
@@ -258,14 +340,92 @@ class Guard:
         else:
             self.back = 0
 
+    # -- dead internet channels -----------------------------------------
+    def number_of(self, channelid):
+        details = self.call("PVR.GetChannelDetails",
+                            {"channelid": channelid, "properties": ["channelnumber"]})
+        number = ((details or {}).get("channeldetails") or {}).get("channelnumber")
+        return number if type(number) is int else None
+
+    def dead_numbers(self):
+        dead = self.dead.get()
+        return {n for n, (key, _) in self.channels.get().items() if key in dead}
+
+    def check_dead(self, now):
+        """The target does not play: if it is an internet channel whose own
+        address is gone while the source answers, note it dead and switch to
+        the next channel. True if it did."""
+        channels = self.channels.get()
+        if self.offline or not channels or self.target is None:
+            return False
+        number = self.number_of(self.target)
+        if number not in channels:
+            return False
+        key, url = channels[number]
+        if self.alive(url) or self.probe() is not True:
+            return False
+        dead = dict(self.dead.get())
+        dead[key] = int(self.wall())
+        self.dead.save(dead)
+        log(f"channel {number} dead, skipped until it answers again")
+        self.next_channel(now, number)
+        return True
+
+    def next_channel(self, now, number):
+        result = self.call("PVR.GetChannels", {"channelgroupid": "alltv",
+                                               "properties": ["channelnumber"]})
+        skip = self.dead_numbers() | {number}
+        found = sorted((c["channelnumber"], c["channelid"]) for c in (result or {}).get("channels") or []
+                       if isinstance(c, dict) and type(c.get("channelid")) is int
+                       and type(c.get("channelnumber")) is int and c["channelnumber"] not in skip)
+        if not found:
+            return
+        following, channelid = next((c for c in found if c[0] > number), found[0])
+        log(f"switching to channel {following}")
+        self.target = channelid
+        self.failing = False
+        self.failing_since = None
+        self.attempts = 0
+        self.last_time = None
+        self.open_failed = False
+        self.opening_until = now + OPEN_GRACE_S
+        self.call("Player.Open", {"item": {"channelid": channelid}}, timeout=15)
+
+    def revive(self, now, sleep=time.sleep):
+        """Every REVIVE_EVERY_S: a dead channel answering twice is back."""
+        if now < self.next_revive:
+            return
+        self.next_revive = now + REVIVE_EVERY_S
+        dead = self.dead.get()
+        if not dead or self.offline:
+            return
+        channels = {key: (number, url) for number, (key, url) in self.channels.get().items()}
+        kept = {}
+        for key, since in dead.items():
+            if key not in channels:
+                kept[key] = since  # blocked or not loaded now: decided later
+                continue
+            number, url = channels[key]
+            if self.alive(url):
+                sleep(REVIVE_GAP_S)
+                if self.alive(url):
+                    log(f"channel {number} answers again")
+                    continue
+            kept[key] = since
+        if kept != dead:
+            self.dead.save(kept)
+
     def tick(self):
         now = self.clock()
         self.watch_source(now)
+        self.revive(now)
         window = self.window()
         if window == WINDOW_OK_DIALOG:
             # Kodi's modal "Playback failed" dialog: technical and blocking.
             log("closing Kodi error dialog")
             self.call("Input.Back")
+            # Kodi gave up opening: no need to wait out the opening grace.
+            self.open_failed = self.target is not None
             return
         playerid = self.video_player()
         if playerid is not None:
@@ -306,7 +466,7 @@ class Guard:
         # Retries keep the opening grace going; the fallback must not wait for it.
         if self.failing and self.fall_back(now):
             return
-        if now < self.opening_until:
+        if now < self.opening_until and not self.open_failed:
             return
         if not self.failing:
             self.failing = True
@@ -314,7 +474,7 @@ class Guard:
             self.attempts = 0
             self.next_retry = now + BACKOFF_S[0]
             log(f"channel id {self.target} not playing (external stream unavailable)")
-            if self.fall_back(now):
+            if self.fall_back(now) or self.check_dead(now):
                 return
         elif now >= self.next_retry:
             self.retry(now, "unavailable")

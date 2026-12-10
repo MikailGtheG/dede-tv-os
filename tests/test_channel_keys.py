@@ -109,6 +109,15 @@ class KeysTests(unittest.TestCase):
         self.keys.handle("select", "2")
         self.assertEqual(self.kodi.builtins, ["Action(reloadkeymaps)"])
 
+    def test_dead_channels_are_skipped(self):
+        self.own.update(False, [2, 5])
+        self.keys.on_play(json.dumps({"item": {"id": 10, "type": "channel"}}))
+        self.keys.handle("channel-next")       # 1 -> 7 (2 and 5 dead)
+        self.keys.handle("digit-2")            # dead: nothing
+        self.wait_digits()
+        self.assertEqual(self.kodi.opened, [70])
+        self.assertIn("DEDE_KEYS: no channel 2", self.logs)
+
     def test_bad_messages_do_nothing(self):
         for message in ("digit-", "digit-12", "digit-x", "reboot", ""):
             self.keys.handle(message)
