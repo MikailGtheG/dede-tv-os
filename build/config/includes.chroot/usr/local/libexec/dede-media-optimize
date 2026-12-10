@@ -53,6 +53,7 @@ RETRY_AFTER_S = 24 * 3600
 BUSY = float(os.environ.get("DEDE_MEDIA_BUSY", "0.80"))
 BUSY_FOR, QUIET, QUIET_FOR = 6, 0.50, 30
 SAMPLE_S = 2
+# Kept free besides the work copy; at most a tenth of a small film disk.
 MIN_FREE = 1 << 30
 
 
@@ -301,7 +302,8 @@ def optimise(path, target, video_args, report, throttle=None):
     sound, picture = needs(info, target)
     if not sound and not picture:
         return "fine"
-    if shutil.disk_usage(path.parent).free < path.stat().st_size * 1.2 + MIN_FREE:
+    disk = shutil.disk_usage(path.parent)
+    if disk.free < path.stat().st_size * 1.2 + min(MIN_FREE, disk.total // 10):
         log(f"{path.name}: not enough free space")
         return "failed"
     container = KEEP_CONTAINER.get(path.suffix.lower(), "matroska")
