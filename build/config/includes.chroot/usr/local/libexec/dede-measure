@@ -1,0 +1,211 @@
+#!/usr/bin/env python3
+"""Channel start measurement for the console (Senderstart messen).
+
+For the first channels of the IPTV source: name lookup and connection over
+IPv4 and IPv6, first data, the HLS quality levels and how long one piece of
+video takes. Written to REPORT (plain text, German); addresses appear only
+as host names, never with access credentials. Started by dede-admin-apply
+(kind "measure") as dede-measure.service.
+"""
+import base64
+import os
+import re
+import socket
+import ssl
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime
+from pathlib import Path
+
+CONF = os.environ.get("DEDE_IPTV_CONFIG", "/etc/dede-tv/iptv.conf")
+REPORT = Path(os.environ.get("DEDE_MEASURE_REPORT", "/run/dede-measure/report.txt"))
+VERSION_FILE = Path(os.environ.get("DEDE_VERSION_FILE", "/usr/share/dede-tv/version"))
+COUNT = int(sys.argv[1]) if len(sys.argv) > 1 else 8
+
+
+def ms(seconds):
+    return f"{seconds * 1000:.0f} ms"
+
+
+def host_of(url):
+    return urllib.parse.urlsplit(url).hostname or "?"
+
+
+def resolve(host, family):
+    start = time.monotonic()
+    try:
+        info = socket.getaddrinfo(host, None, family, socket.SOCK_STREAM)
+        return info[0][4][0], time.monotonic() - start
+    except OSError:
+        return None, time.monotonic() - start
+
+
+def connect(addr, port, family):
+    start = time.monotonic()
+    try:
+        with socket.socket(family, socket.SOCK_STREAM) as sock:
+            sock.settimeout(10)
+            sock.connect((addr, port))
+        return time.monotonic() - start
+    except OSError as error:
+        return f"Fehler ({type(error).__name__} nach {ms(time.monotonic() - start)})"
+
+
+def request(url, method="GET"):
+    """Credentials in the address (user:password@host) go into a header."""
+    parts = urllib.parse.urlsplit(url)
+    headers = {"User-Agent": "Kodi/21"}
+    if parts.username is not None:
+        token = base64.b64encode(f"{urllib.parse.unquote(parts.username)}:"
+                                 f"{urllib.parse.unquote(parts.password or '')}".encode()).decode()
+        headers["Authorization"] = f"Basic {token}"
+        host = parts.hostname if ":" not in (parts.hostname or "") else f"[{parts.hostname}]"
+        netloc = host + (f":{parts.port}" if parts.port else "")
+        url = urllib.parse.urlunsplit(parts._replace(netloc=netloc))
+    return urllib.request.Request(url, method=method, headers=headers)
+
+
+def fetch(url, limit, seconds, keep=None):
+    """Zeit bis zum ersten Byte, Bytes und Rate innerhalb von `seconds`."""
+    start = time.monotonic()
+    with urllib.request.urlopen(request(url), timeout=15, context=ssl.create_default_context()) as reply:
+        first = None
+        total = 0
+        data = b""
+        while total < limit and time.monotonic() - start < seconds:
+            chunk = reply.read(65536)
+            if not chunk:
+                break
+            if first is None:
+                first = time.monotonic() - start
+            total += len(chunk)
+            if len(data) < (limit if keep is None else keep):
+                data += chunk
+        took = time.monotonic() - start
+        return first or took, total, took, data, reply.geturl()
+
+
+def shape(url):
+    path = urllib.parse.urlsplit(url).path.lower()
+    last = path.rsplit("/", 1)[-1]
+    return last.rsplit(".", 1)[-1] if "." in last else "ohne Endung"
+
+
+def head(url):
+    """What IPTV Simple does before each switch when the URL has no known type."""
+    start = time.monotonic()
+    try:
+        with urllib.request.urlopen(request(url, "HEAD"), timeout=10) as reply:
+            return f"{reply.status} nach {ms(time.monotonic() - start)}"
+    except urllib.error.HTTPError as error:
+        return f"{error.code} nach {ms(time.monotonic() - start)}"
+    except OSError as error:
+        return f"Fehler ({type(error).__name__}) nach {ms(time.monotonic() - start)}"
+
+
+def channels():
+    m3u_url = next(line.split("=", 1)[1].strip() for line in open(CONF)
+                   if line.startswith("M3U_URL="))
+    start = time.monotonic()
+    _, total, _, data, _ = fetch(m3u_url, 50_000_000, 60)
+    print(f"Senderliste: {total / 1e6:.1f} MB in {ms(time.monotonic() - start)}")
+    text = data.decode("utf-8", "replace")
+    props = sorted({l.split("=", 1)[0] for l in text.splitlines() if l.startswith("#KODIPROP:")})
+    print("KODIPROP-Zeilen: " + (", ".join(props) if props else "keine"))
+    lines = text.splitlines()
+    found = []
+    for i, line in enumerate(lines):
+        if line.startswith("#EXTINF"):
+            name = line.rsplit(",", 1)[-1].strip()
+            url = next((l.strip() for l in lines[i + 1:] if l.strip() and not l.startswith("#")), "")
+            if url.startswith("http"):
+                found.append((name, url))
+    return found
+
+
+def measure(name, url):
+    print(f"\n== {name}  (Server {host_of(url)})")
+    parts = urllib.parse.urlsplit(url)
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    for family, label in ((socket.AF_INET, "IPv4"), (socket.AF_INET6, "IPv6")):
+        addr, took = resolve(parts.hostname, family)
+        if addr is None:
+            print(f"  {label}: keine Adresse (DNS {ms(took)})")
+            continue
+        result = connect(addr, port, family)
+        print(f"  {label}: DNS {ms(took)}, Verbindung "
+              + (ms(result) if isinstance(result, float) else result))
+    print(f"  Endung: {shape(url)}, HEAD-Anfrage: {head(url)}")
+    try:
+        first, total, took, data, final = fetch(url, 3_000_000, 8)
+    except OSError as error:
+        print(f"  Abruf: Fehler ({type(error).__name__})")
+        return
+    print(f"  erste Daten nach {ms(first)}, {total / 1e6:.1f} MB in {took:.1f} s"
+          f" = {total * 8 / took / 1e6:.1f} Mbit/s")
+    text = data[:200000].decode("utf-8", "replace")
+    if "#EXTM3U" not in text:
+        return
+    variants = re.findall(r"BANDWIDTH=(\d+)[^\n]*\n([^\n#]+)", text)
+    if variants:
+        rates = sorted(int(b) for b, _ in variants)
+        print(f"  HLS mit {len(variants)} Qualitaeten: "
+              + ", ".join(f"{b / 1e6:.1f}" for b in rates) + " Mbit/s")
+        best = max(variants, key=lambda v: int(v[0]))[1].strip()
+        playlist = urllib.parse.urljoin(final, best)
+        start = time.monotonic()
+        _, _, _, data, final = fetch(playlist, 1_000_000, 10)
+        print(f"  Playlist der besten Qualitaet: {ms(time.monotonic() - start)}")
+        text = data.decode("utf-8", "replace")
+    durations = [float(d) for d in re.findall(r"#EXTINF:([0-9.]+)", text)]
+    segments = [l.strip() for l in text.splitlines() if l.strip() and not l.startswith("#")]
+    if segments:
+        segment = urllib.parse.urljoin(final, segments[-1])
+        first, total, took, _, _ = fetch(segment, 100_000_000, 15, keep=0)
+        length = durations[-1] if durations else 0
+        print(f"  ein Segment ({length:.0f} s Video): {total / 1e6:.1f} MB, erste Daten "
+              f"{ms(first)}, komplett {took:.1f} s = {total * 8 / took / 1e6:.1f} Mbit/s")
+
+
+def write(text):
+    temp = REPORT.with_name(".report.tmp")
+    temp.write_text(text, encoding="utf-8")
+    os.chmod(temp, 0o644)
+    os.replace(temp, REPORT)
+
+
+def main():
+    import contextlib
+    import io
+    started = datetime.now().strftime("%d.%m.%Y %H:%M")
+    write(f"Messung laeuft seit {started} ...\n")
+    try:
+        version = VERSION_FILE.read_text(encoding="utf-8").strip()[:40]
+    except OSError:
+        version = "?"
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        print(f"Dede TV {version}, Messung vom {started}")
+        try:
+            found = channels()
+            shapes = {}
+            for _, url in found:
+                shapes[shape(url)] = shapes.get(shape(url), 0) + 1
+            print("Adressen enden auf: " + ", ".join(f"{k} ({v})" for k, v in sorted(shapes.items())))
+            print(f"{len(found)} Sender in der Liste, gemessen werden {min(COUNT, len(found))}.")
+            for name, url in found[:COUNT]:
+                try:
+                    measure(name, url)
+                except Exception as error:  # one channel must not end the report
+                    print(f"  Fehler ({type(error).__name__})")
+        except Exception as error:
+            print(f"Senderliste nicht lesbar ({type(error).__name__})")
+        print(f"\nFertig {datetime.now().strftime('%H:%M:%S')}.")
+    write(out.getvalue())
+
+
+if __name__ == "__main__":
+    main()

@@ -11,7 +11,11 @@ import unittest
 ROOT = Path(__file__).resolve().parent.parent
 SERVICE = ROOT / "build/config/includes.chroot/usr/share/kodi/addons/service.dede-setup/service.py"
 sys.modules.setdefault("xbmc", types.ModuleType("xbmc"))
+if not hasattr(sys.modules["xbmc"], "Monitor"):
+    sys.modules["xbmc"].Monitor = object
 sys.modules.setdefault("xbmcgui", types.ModuleType("xbmcgui"))
+sys.modules.setdefault("xbmcvfs", types.ModuleType("xbmcvfs"))
+sys.path.insert(0, str(SERVICE.parent))
 loader = importlib.machinery.SourceFileLoader("dede_setup_service", str(SERVICE))
 spec = importlib.util.spec_from_loader(loader.name, loader)
 service = importlib.util.module_from_spec(spec)
@@ -42,6 +46,18 @@ class SetupServiceTests(unittest.TestCase):
         for none in ("", "127.0.0.1", "0.0.0.0", None):
             self.assertEqual(service.address(none), "")
 
+
+    def test_notice_shows_ten_seconds(self):
+        path = self.code_file("offline 1000\n")
+        self.assertEqual(service.read_notice(path, now=1000), "offline")
+        self.assertEqual(service.read_notice(path, now=1009), "offline")
+        self.assertEqual(service.read_notice(path, now=1010), "")
+        self.assertEqual(service.read_notice(path, now=999), "")
+        self.assertEqual(service.read_notice(self.code_file("online 1000"), now=1003), "online")
+        for bad in ("", "reboot 1000", "offline", "offline x", "[B]x 1000"):
+            with self.subTest(bad=bad):
+                self.assertEqual(service.read_notice(self.code_file(bad), now=1000), "")
+        self.assertEqual(service.read_notice("/nonexistent/notice"), "")
 
 if __name__ == "__main__":
     unittest.main()

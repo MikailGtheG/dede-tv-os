@@ -9,7 +9,8 @@ Source of truth: /etc/dede-tv/virtual-channels.conf (root-owned), e.g.
     folder = film
 
 For every channel the helper
-  * lists the videos directly inside the folder (sorted, no symlinks),
+  * lists the videos directly inside the folder (no symlinks) in the play
+    order the console keeps in `.dede-order`, the rest sorted by name,
   * measures their durations once with ffprobe (cached by size and mtime),
   * (re)defines the channel in dede-tv-core ONLY when its video list changed;
     redefining restarts the channel's schedule, so a reboot must not do it,
@@ -65,6 +66,8 @@ PROBE_BUDGET_S = float(os.environ.get("DEDE_VIRTUAL_PROBE_BUDGET_S", "60"))
 MAX_CONFIG = 16 * 1024
 MAX_CHANNELS = 50
 MAX_FILES = 10_000
+ORDER_FILE = ".dede-order"
+MAX_ORDER = 64 * 1024
 BIDI_AND_INVISIBLE = set(range(0x202A, 0x202F)) | set(range(0x2066, 0x206A)) | {
     0x200E, 0x200F, 0x061C, 0x00AD, 0x200B, 0x200C, 0x200D, 0x2060, 0xFEFF}
 
@@ -148,6 +151,18 @@ def media_folder(folder, root=MEDIA_ROOT):
     return real
 
 
+def play_order(folder):
+    """Names from the console's order file; missing or odd file: none."""
+    path = Path(folder) / ORDER_FILE
+    try:
+        info = os.lstat(path)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_ORDER:
+            return []
+        return path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+
+
 def discover(folder):
     videos = []
     for entry in sorted(os.scandir(folder), key=lambda e: e.name):
@@ -158,6 +173,10 @@ def discover(folder):
         videos.append(Path(entry.path))
         if len(videos) > MAX_FILES:
             raise ConfigError("too many media files")
+    rank = {}
+    for name in play_order(folder):
+        rank.setdefault(name, len(rank))
+    videos.sort(key=lambda path: rank.get(path.name, len(rank)))
     return videos
 
 
@@ -239,8 +258,11 @@ def render_playlist(channels):
     lines = ["#EXTM3U"]
     for channel in sorted(channels, key=lambda c: c["number"]):
         query = urllib.parse.urlencode({"channel": channel["name"]}, quote_via=urllib.parse.quote)
+        # realtime="false": a file, not a live stream. Kodi otherwise paces it
+        # by the live clock and keeps resyncing the sound (stutter).
         lines.append(f'#EXTINF:-1 tvg-id="{tvg_id(channel["name"])}" tvg-chno="{channel["number"]}" '
-                     f'tvg-name="{channel["name"]}" group-title="Eigene Sender",{channel["name"]}')
+                     f'tvg-name="{channel["name"]}" group-title="Eigene Sender" realtime="false",'
+                     f'{channel["name"]}')
         lines.append(f"{PLUGIN}?{query}")
     return "\n".join(lines) + "\n"
 

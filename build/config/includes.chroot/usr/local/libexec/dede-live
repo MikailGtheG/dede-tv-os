@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""Dede TV live picture for the console's remote in the browser.
+
+Each connection to live.sock gets the next JPEG of the TV picture (640x360,
+10 frames/s) and is closed. ffmpeg reads the picture where it goes to the
+TV, from the graphics driver (kmsgrab, needs CAP_SYS_ADMIN): video, channel
+list and banners alike, also while Kodi flips pages (an X screen grab then
+only saw a frozen frame). Intel graphics scale it themselves (VAAPI); other
+drivers are read directly. ffmpeg runs only while frames are asked for.
+"""
+import os
+import socket
+import subprocess
+import threading
+import time
+from pathlib import Path
+
+RUNTIME = Path(os.environ.get("DEDE_LIVE_RUNTIME", "/run/dede-live"))
+DRI = Path(os.environ.get("DEDE_LIVE_DRI", "/dev/dri"))
+FFMPEG = os.environ.get("DEDE_LIVE_FFMPEG", "ffmpeg")
+FPS = 10
+WIDTH, HEIGHT = 640, 360
+QUALITY = 10  # ffmpeg -q:v, 2 (best) .. 31
+IDLE_S = 10
+WAIT_S = 8  # the first frame after a start can take a few seconds
+RESTART_S = 2
+MAX_CLIENTS = 8
+MAX_FRAME = 2 * 1024 * 1024
+
+
+def log(message):
+    print(f"DEDE_LIVE: {message}", flush=True)
+
+
+def commands(dri=None):
+    """ffmpeg command lines to try, per graphics card: scaled by the GPU
+    (VAAPI, Intel), then read directly (linear framebuffers, e.g. VMs)."""
+    dri = dri or DRI
+    cards = sorted(str(c) for c in dri.glob("card[0-9]*"))
+    render = next(iter(sorted(str(r) for r in dri.glob("renderD*"))), None)
+    tail = ["-q:v", str(QUALITY), "-flush_packets", "1", "-f", "mjpeg", "-"]
+    found = []
+    for card in cards:
+        grab = ["-framerate", str(FPS), "-device", card, "-f", "kmsgrab", "-i", "-"]
+        if render:
+            found.append([FFMPEG, "-loglevel", "error", "-init_hw_device", f"vaapi=gpu:{render}",
+                          "-filter_hw_device", "gpu", *grab, "-vf",
+                          f"hwmap,scale_vaapi=w={WIDTH}:h={HEIGHT}:format=nv12,hwdownload,format=nv12",
+                          *tail])
+        found.append([FFMPEG, "-loglevel", "error", *grab, "-vf",
+                      f"hwdownload,format=bgr0,scale={WIDTH}:{HEIGHT}", *tail])
+    return found
+
+
+def split_frames(buffer):
+    """Complete JPEGs at the start of buffer and the rest. Inside the image
+    data 0xFF is always followed by 0x00, so FFD9 only ends an image."""
+    frames = []
+    while True:
+        start = buffer.find(b"\xff\xd8")
+        if start < 0:
+            return frames, b""
+        end = buffer.find(b"\xff\xd9", start + 2)
+        if end < 0:
+            rest = buffer[start:]
+            return frames, rest if len(rest) <= MAX_FRAME else b""
+        frames.append(buffer[start:end + 2])
+        buffer = buffer[end + 2:]
+
+
+class Grabber:
+    def __init__(self, candidates=None):
+        self.candidates = candidates if candidates is not None else commands()
+        self.choice = 0  # the command line that worked last
+        self.lock = threading.Condition()
+        self.frame, self.seq = None, 0
+        self.process = None
+        self.wanted = 0.0
+        self.started = 0.0
+
+    def next_frame(self, timeout=WAIT_S):
+        """The first frame newer than this call, or None."""
+        deadline = time.monotonic() + timeout
+        with self.lock:
+            self.wanted = time.monotonic()
+            seen = self.seq
+            while self.seq == seen:
+                self.ensure_running()
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return None
+                self.lock.wait(min(left, 0.5))
+            return self.frame
+
+    def ensure_running(self):
+        if self.process is not None or time.monotonic() - self.started < RESTART_S \
+                or not self.candidates:
+            return
+        self.started = time.monotonic()
+        argv = self.candidates[self.choice % len(self.candidates)]
+        try:
+            self.process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+        except OSError as error:
+            log(f"cannot start ffmpeg: {error}")
+            self.choice += 1
+            return
+        log(f"picture started ({self.choice % len(self.candidates) + 1}/{len(self.candidates)})")
+        threading.Thread(target=self.read, args=(self.process,), daemon=True).start()
+
+    def read(self, process):
+        buffer = b""
+        frames_seen = 0
+        while True:
+            chunk = process.stdout.read1(65536)
+            if not chunk:
+                break
+            frames, buffer = split_frames(buffer + chunk)
+            if frames:
+                frames_seen += len(frames)
+                with self.lock:
+                    self.frame, self.seq = frames[-1], self.seq + 1
+                    self.lock.notify_all()
+        process.wait()
+        with self.lock:
+            if self.process is process:
+                self.process = None
+            if not frames_seen:
+                self.choice += 1  # this way gives no picture here: try the next
+        log(f"picture stopped ({process.returncode}, {frames_seen} frames)")
+
+    def stop_when_idle(self):
+        with self.lock:
+            process = self.process
+            idle = time.monotonic() - self.wanted > IDLE_S
+        if process is not None and idle:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+
+
+def serve(grabber, path):
+    path.unlink(missing_ok=True)
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(str(path))
+    os.chmod(path, 0o660)
+    server.listen(MAX_CLIENTS)
+    slots = threading.BoundedSemaphore(MAX_CLIENTS)
+
+    def answer(conn):
+        try:
+            with conn:
+                conn.settimeout(10)
+                frame = grabber.next_frame()
+                if frame:
+                    conn.sendall(frame)
+        except OSError:
+            pass
+        finally:
+            slots.release()
+
+    while True:
+        conn, _ = server.accept()
+        if not slots.acquire(blocking=False):
+            conn.close()
+            continue
+        threading.Thread(target=answer, args=(conn,), daemon=True).start()
+
+
+def main():
+    grabber = Grabber()
+
+    def idle_watch():
+        while True:
+            time.sleep(2)
+            grabber.stop_when_idle()
+    threading.Thread(target=idle_watch, daemon=True).start()
+    serve(grabber, RUNTIME / "live.sock")
+
+
+if __name__ == "__main__":
+    main()

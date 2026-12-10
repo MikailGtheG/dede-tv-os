@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -51,7 +52,10 @@ class ApplyTests(unittest.TestCase):
                "DEDE_KODI_LOG": str(self.tmp / "kodi.log"),
                "DEDE_DURATIONS": str(self.tmp / "durations.json"),
                "DEDE_JOURNALCTL": str(self.fake_journal()),
-               "DEDE_VERSION_FILE": str(self.tmp / "version")}
+               "DEDE_VERSION_FILE": str(self.tmp / "version"),
+               "DEDE_DEVMODE_RUN": str(self.tmp / "devmode"),
+               "DEDE_AUDIO_CONFIG": str(self.tmp / "etc" / "audio.conf"),
+               "DEDE_SSH_KEYGEN": str(self.fake_keygen())}
         old = {k: os.environ.get(k) for k in env}
         os.environ.update(env)
         self.addCleanup(lambda: [os.environ.pop(k) if v is None else os.environ.__setitem__(k, v)
@@ -66,6 +70,15 @@ class ApplyTests(unittest.TestCase):
                         "data = os.urandom(32) if sys.argv[1] == 'genkey' else "
                         "hashlib.sha256(sys.stdin.read().strip().encode()).digest()\n"
                         "print(base64.b64encode(data).decode())\n")
+        path.chmod(0o755)
+        return path
+
+    def fake_keygen(self):
+        """ssh-keygen -f FILE: a private and a public key file."""
+        path = self.tmp / "ssh-keygen"
+        path.write_text("#!/bin/sh\nfor last; do :; done\n"
+                        "printf 'PRIVATE KEY\\n' > \"$last\"\n"
+                        "printf 'ssh-ed25519 AAAAtest dede-tv-dev\\n' > \"$last.pub\"\n")
         path.chmod(0o755)
         return path
 
@@ -234,6 +247,45 @@ class ApplyTests(unittest.TestCase):
         self.assertFalse((self.tmp / "etc" / "iptv.conf").exists())
         self.assertFalse(self.restarted.exists())
 
+    def test_restore_checks_everything_then_writes_and_restarts_once(self):
+        etc = self.tmp / "etc"
+        self.apply.REMOTE_BIN = LIBEXEC / "dede-remote"
+        self.apply.REMOTE_CONTROL_CONFIG = etc / "remote-control.conf"
+        self.apply.IPV6_CONFIG = etc / "ipv6.conf"
+        good = {"language": "tr",
+                "channels": [{"name": "Dede Film", "number": 5, "folder": "film"}],
+                "iptv": {"m3u_url": "https://tv.example/l.m3u?token=t", "epg_url": ""},
+                "remote": {"device": "1d57:ad03", "keys": {"volume-up": 115, "ok": 28},
+                           "start": 30, "max": 70},
+                "ipv6": {"router": "fritzbox", "name": "opa.myfritz.net"}}
+        for part, bad in (("language", "xx"), ("channels", [{"name": "A", "number": 5, "folder": "../x"}]),
+                          ("iptv", {"m3u_url": "http://127.0.0.1/x", "epg_url": ""}),
+                          ("remote", {"device": None, "keys": {"reboot": 1}, "start": 1, "max": 50}),
+                          ("remote", {"device": None, "keys": {}, "start": 60, "max": 50}),
+                          ("ipv6", {"router": "other", "name": ""})):
+            with self.subTest(part=part):
+                answer = self.remote("restore", "2" * 32, **{**good, part: bad})
+                self.assertFalse(answer["ok"])
+                self.assertFalse(etc.exists() and any(etc.iterdir()), "nothing written")
+        self.assertFalse(self.restarted.exists())
+        self.assertEqual(self.remote("restore", "3" * 32, **good, extra=1)["error"], "bad-request")
+
+        self.assertTrue(self.remote("restore", "4" * 32, **good)["ok"])
+        self.assertEqual((etc / "ui.conf").read_text().splitlines()[-1], "LANGUAGE=tr")
+        self.assertIn("[Dede Film]", self.config.read_text())
+        self.assertEqual((etc / "iptv.conf").read_text(), "M3U_URL=https://tv.example/l.m3u?token=t\n")
+        remote = (etc / "remote-control.conf").read_text()
+        self.assertIn("KEY_115=volume-up", remote)
+        self.assertIn("VOLUME_MAX=70", remote)
+        self.assertIn("ROUTER=fritzbox", (etc / "ipv6.conf").read_text())
+        self.assertTrue(self.restarted.exists())
+        # Parts missing in a backup stay as they are.
+        self.restarted.unlink()
+        self.assertTrue(self.remote("restore", "5" * 32, language=None, channels=[], iptv=None,
+                                    remote=None, ipv6=None)["ok"])
+        self.assertIn("LANGUAGE=tr", (etc / "ui.conf").read_text())
+        self.assertNotIn("Dede Film", self.config.read_text())
+
     def remote(self, kind, request_id, **fields):
         body = {"id": request_id, "kind": kind, **fields}
         (self.state / "requests" / f"{request_id}.json").write_text(json.dumps(body))
@@ -347,6 +399,32 @@ class ApplyTests(unittest.TestCase):
                          ["TS_STATE=Running"])
         self.assertEqual(self.remote("tailscale-login", "f" * 32, x=1)["error"], "bad-request")
 
+    def test_sound_output_is_validated_and_written(self):
+        self.assertTrue(self.remote("audio", "a" * 31 + "1", output="hdmi:PCH:0")["ok"])
+        self.assertIn("AUDIO_OUTPUT=hdmi:PCH:0\n", (self.tmp / "etc" / "audio.conf").read_text())
+        for bad in ("hdmi:PCH:0\nX=1", "hdmi:../x:0", "speaker", 3):
+            with self.subTest(output=bad):
+                self.assertEqual(self.remote("audio", "a" * 31 + "2", output=bad)["error"], "bad-request")
+        self.assertIn("AUDIO_OUTPUT=hdmi:PCH:0\n", (self.tmp / "etc" / "audio.conf").read_text())
+
+    def test_devmode_key_is_answered_once_and_gone_when_off(self):
+        on = self.remote("devmode-on", "d" * 32)
+        self.assertEqual(on["key"], "PRIVATE KEY\n")
+        run = self.tmp / "devmode"
+        self.assertEqual((run / "authorized_keys").read_text(), "ssh-ed25519 AAAAtest dede-tv-dev\n")
+        self.assertEqual((run / "authorized_keys").stat().st_mode & 0o777, 0o600)
+        self.assertAlmostEqual(int((run / "until").read_text()), time.time() + 8 * 3600, delta=60)
+        self.assertIn("restart dede-devmode-ssh.service dede-devmode-off.timer", self.units.read_text())
+        self.assertEqual(self.remote("devmode-on", "c" * 32, x=1)["error"], "bad-request")
+        # Off, also by the timer: SSH stops, the key is forgotten everywhere.
+        self.apply.devmode_off()
+        self.assertIn("stop dede-devmode-ssh.service dede-devmode-off.timer", self.units.read_text())
+        self.assertFalse((run / "authorized_keys").exists() or (run / "until").exists())
+        answer = json.loads((self.state / "results" / f"{'d' * 32}.json").read_text())
+        self.assertTrue(answer["ok"])
+        self.assertNotIn("key", answer)
+        self.assertTrue(self.remote("devmode-off", "e" * 32)["ok"])
+
     def test_diagnostics_report(self):
         (self.tmp / "uptime").write_text("7384.21 1234.00\n")
         (self.tmp / "os-release").write_text('PRETTY_NAME="Debian GNU/Linux 13 (trixie)"\n')
@@ -378,7 +456,7 @@ class ApplyTests(unittest.TestCase):
         self.assertIn(report["boot"]["medium"], ("cd", "image-file", "disk", "unknown"))
 
     def test_update_requests_start_the_update_services(self):
-        for kind in ("update-check", "update-install"):
+        for kind in ("update-check", "update-install", "measure"):
             self.assertTrue(self.remote(kind, "c" * 32)["ok"])
             self.assertTrue(self.units.read_text().endswith(f"start --no-block dede-{kind}.service\n"))
         self.assertEqual(self.remote("update-install", "c" * 32, x=1)["error"], "bad-request")

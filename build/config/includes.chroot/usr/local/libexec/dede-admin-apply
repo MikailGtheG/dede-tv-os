@@ -29,9 +29,29 @@ Request kinds:
   restart-tv        restart the TV picture (Kodi).
   reboot            restart the whole device.
   update-check      look for a signed update (dede-update, in the background).
+  measure           channel start measurement for the console (dede-measure).
   update-install    install it; the device restarts into it.
   install           copy this image to a disk {disk} (dede-install), when the
                     TV was started from a CD, an ISO file or a stick.
+  remote-learn      {action}: dede-remote waits for the next key press; the key is
+                    assigned to the action (/etc/dede-tv/remote-control.conf) and
+                    answered ("key", "device_name").
+  remote-clear      {action} or {"all": true}: forget assigned keys.
+  volume            {start, max} in percent: Kodi's volume after every start and
+                    its upper limit.
+  ipv6              {router, name}: router at the device's place (vodafone |
+                    fritzbox) and the name remote devices use for it (DynDNS or
+                    MyFRITZ!, "" for none) in /etc/dede-tv/ipv6.conf.
+  dyndns            {url}: https update URL with "<ipv6>" (root-only
+                    /etc/dede-tv/dyndns.conf); {"url": ""} switches it off.
+  audio             {output}: "auto", "internal" or "hdmi:<card>:<pin>" ->
+                    /etc/dede-tv/audio.conf; Kodi's setup service follows it.
+  devmode-on        developer mode: SSH for root with a new key only, from the
+                    home network, WireGuard and Tailscale, for 8 hours. The
+                    private key is answered once ("key"); only its public half
+                    stays, in /run (gone after a restart).
+  devmode-off       stop SSH and forget the key (also run by the 8 h timer:
+                    dede-admin-apply --devmode-off).
 """
 import importlib.machinery
 import importlib.util
@@ -43,6 +63,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
 from pathlib import Path
@@ -92,6 +113,20 @@ LOG_UNITS = ("dede-kodi.service", "dede-tv-autoplay.service", "dede-tv-guard.ser
              "dede-update-confirm.service", "dede-kodi-watchdog.service")
 LOG_LINES = 150
 UNIT_STATES = ("active", "inactive", "failed", "activating", "deactivating", "reloading")
+REMOTE_BIN = Path(os.environ.get("DEDE_REMOTE_BIN", "/usr/local/libexec/dede-remote"))
+REMOTE_CONTROL_CONFIG = Path(os.environ.get("DEDE_REMOTE_CONTROL_CONFIG", "/etc/dede-tv/remote-control.conf"))
+REMOTE_RUNTIME = Path(os.environ.get("DEDE_REMOTE_RUNTIME", "/run/dede-remote"))
+REMOTE_UNIT = "dede-remote.service"
+IPV6_CONFIG = Path(os.environ.get("DEDE_IPV6_CONFIG", "/etc/dede-tv/ipv6.conf"))
+DYNDNS_CONFIG = Path(os.environ.get("DEDE_DYNDNS_CONFIG", "/etc/dede-tv/dyndns.conf"))
+DYNDNS_BIN = Path(os.environ.get("DEDE_DYNDNS_BIN", "/usr/local/libexec/dede-dyndns"))
+ROUTERS = ("vodafone", "fritzbox")
+AUDIO_CONFIG = Path(os.environ.get("DEDE_AUDIO_CONFIG", "/etc/dede-tv/audio.conf"))
+AUDIO_OUTPUT = re.compile(r"auto|internal|hdmi:[A-Za-z0-9_]{1,16}:[0-9]{1,2}")
+DEVMODE_RUN = Path(os.environ.get("DEDE_DEVMODE_RUN", "/run/dede-devmode"))
+DEVMODE_HOURS = 8
+DEVMODE_UNITS = ("dede-devmode-ssh.service", "dede-devmode-off.timer")
+SSH_KEYGEN = os.environ.get("DEDE_SSH_KEYGEN", "ssh-keygen")
 MAX_REQUEST = 64 * 1024
 KEEP_RESULTS = 50
 ID = re.compile(r"[0-9a-f]{32}")
@@ -268,9 +303,8 @@ def public_host(url):
                 or address.is_multicast)
 
 
-def apply_iptv(request):
-    if set(request) != {"id", "kind", "m3u_url", "epg_url"}:
-        raise Refused("bad-request")
+def iptv_values(request):
+    """Checked M3U_URL / EPG_URL of an iptv request (or a backup's part)."""
     provision = load_module("dede_iptv_provision", PROVISION)
     values = {}
     for key, field in (("M3U_URL", "m3u_url"), ("EPG_URL", "epg_url")):
@@ -286,6 +320,12 @@ def apply_iptv(request):
         if not public_host(value):
             raise Refused("local-address")
         values[key] = value
+    return values
+
+
+def write_iptv(values):
+    """True when the IPTV source changed."""
+    provision = load_module("dede_iptv_provision", PROVISION)
     text = "".join(f"{key}={value}\n" for key, value in values.items())
     try:
         changed = provision.read_config(IPTV_CONFIG, require_root_owner=False) != values
@@ -299,7 +339,13 @@ def apply_iptv(request):
         except provision.ConfigError as error:
             raise Refused("invalid-address") from error
     write_root_file(IPTV_CONFIG, text, check)
-    if changed:
+    return changed
+
+
+def apply_iptv(request):
+    if set(request) != {"id", "kind", "m3u_url", "epg_url"}:
+        raise Refused("bad-request")
+    if write_iptv(iptv_values(request)):
         log("IPTV source changed, restarting the TV")
         subprocess.run(RESTART.split(), check=False, timeout=30)
 
@@ -640,6 +686,254 @@ def apply_maintenance(request):
     return None
 
 
+def render_remote_control(config):
+    lines = ["# Fernbedienung und Lautstärke (Verwaltung).",
+             f"VOLUME_START={config['start']}", f"VOLUME_MAX={config['max']}"]
+    if config["device"]:
+        lines.append(f"DEVICE={config['device']}")
+    lines += [f"KEY_{code}={action}" for code, action in sorted(config["keys"].items())]
+    return "\n".join(lines) + "\n"
+
+
+def write_remote_control(remote, config):
+    text = render_remote_control(config)
+
+    def check(temp):
+        if remote.read_config(temp) != config:
+            raise Refused("bad-request")
+    write_root_file(REMOTE_CONTROL_CONFIG, text, check)
+    subprocess.run([SYSTEMCTL, "restart", "--no-block", REMOTE_UNIT], check=False, timeout=30)
+
+
+def learned_key(remote, request_id):
+    """dede-remote's answer to this learn request, checked, or None."""
+    try:
+        learned = json.loads((REMOTE_RUNTIME / "learned.json").read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(learned, dict) or learned.get("id") != request_id:
+        return None
+    code, device = learned.get("code"), learned.get("device")
+    if not isinstance(code, int) or code not in remote.KEY_RANGE \
+            or not isinstance(device, str) or not re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{4}", device):
+        return {"id": request_id}
+    key = learned.get("key") if isinstance(learned.get("key"), str) else ""
+    name = learned.get("device_name") if isinstance(learned.get("device_name"), str) else ""
+    return {"id": request_id, "code": code, "device": device,
+            "key": key if re.fullmatch(r"[A-Z0-9_]{1,32}", key) else f"KEY_{code}",
+            "device_name": "".join(c for c in name if c.isprintable())[:60]}
+
+
+def apply_remote(request):
+    remote = load_module("dede_remote", REMOTE_BIN)
+    config = remote.read_config(REMOTE_CONTROL_CONFIG)
+    kind = request["kind"]
+    if kind == "volume":
+        start, maximum = request.get("start"), request.get("max")
+        if set(request) != {"id", "kind", "start", "max"} \
+                or not all(type(v) is int for v in (start, maximum)) \
+                or not 10 <= maximum <= 100 or not 0 <= start <= maximum:
+            raise Refused("bad-request")
+        config.update(start=start, max=maximum)
+        write_remote_control(remote, config)
+        log(f"volume {start}/{maximum}")
+        return None
+    if kind == "remote-clear":
+        if set(request) == {"id", "kind", "all"} and request["all"] is True:
+            config.update(device=None, keys={})
+        elif set(request) == {"id", "kind", "action"} and request["action"] in remote.ACTIONS:
+            config["keys"] = {c: a for c, a in config["keys"].items() if a != request["action"]}
+        else:
+            raise Refused("bad-request")
+        write_remote_control(remote, config)
+        return None
+    action = request.get("action")
+    if set(request) != {"id", "kind", "action"} or action not in remote.ACTIONS:
+        raise Refused("bad-request")
+    if not REMOTE_RUNTIME.is_dir() or REMOTE_RUNTIME.is_symlink():
+        raise Refused("no-key")
+    (REMOTE_RUNTIME / "learned.json").unlink(missing_ok=True)
+    learn = REMOTE_RUNTIME / ".learn.tmp"
+    fd = os.open(learn, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o640)
+    with os.fdopen(fd, "w", encoding="utf-8") as out:
+        json.dump({"id": request["id"]}, out)
+    owner = REMOTE_RUNTIME.stat()
+    os.chown(learn, owner.st_uid, owner.st_gid)
+    os.replace(learn, REMOTE_RUNTIME / "learn")
+    deadline = time.monotonic() + remote.LEARN_TIMEOUT_S + 5
+    learned = None
+    while learned is None and time.monotonic() < deadline:
+        time.sleep(0.3)
+        learned = learned_key(remote, request["id"])
+    if not learned or "code" not in learned:
+        raise Refused("no-key")
+    if config["device"] != learned["device"]:
+        # Another remote: the keys of the old one do not apply to it.
+        config.update(device=learned["device"], keys={})
+    config["keys"] = {c: a for c, a in config["keys"].items()
+                      if a != action and c != learned["code"]}
+    config["keys"][learned["code"]] = action
+    write_remote_control(remote, config)
+    log(f"key {learned['key']} -> {action}")
+    return {"key": learned["key"], "device_name": learned["device_name"]}
+
+
+def valid_hostname(name):
+    labels = name.split(".")
+    return 4 <= len(name) <= 253 and len(labels) >= 2 and all(
+        re.fullmatch(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?", label) for label in labels)
+
+
+def read_ipv6_config():
+    config = {"router": "vodafone", "name": "", "dyndns": False}
+    try:
+        lines = IPV6_CONFIG.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return config
+    for line in lines:
+        key, _, value = line.partition("=")
+        if key == "ROUTER" and value in ROUTERS:
+            config["router"] = value
+        elif key == "NAME" and valid_hostname(value):
+            config["name"] = value
+        elif key == "DYNDNS":
+            config["dyndns"] = value == "on"
+    return config
+
+
+def write_ipv6_config(config):
+    text = (f"# IPv6-Fernzugriff (Verwaltung).\nROUTER={config['router']}\n"
+            f"NAME={config['name']}\nDYNDNS={'on' if config['dyndns'] else 'off'}\n")
+
+    def check(temp):
+        if temp.read_text(encoding="utf-8") != text:
+            raise Refused("bad-request")
+    write_root_file(IPV6_CONFIG, text, check)
+
+
+def apply_ipv6(request):
+    config = read_ipv6_config()
+    if request["kind"] == "ipv6":
+        router, name = request.get("router"), request.get("name")
+        if set(request) != {"id", "kind", "router", "name"} or router not in ROUTERS \
+                or not isinstance(name, str) or (name and not valid_hostname(name.lower())):
+            raise Refused("bad-request")
+        config.update(router=router, name=name.lower())
+        write_ipv6_config(config)
+        return None
+    url = request.get("url")
+    dyndns = load_module("dede_dyndns", DYNDNS_BIN)
+    if set(request) != {"id", "kind", "url"} or not isinstance(url, str) \
+            or (url and not dyndns.valid_url(url)):
+        raise Refused("bad-request")
+    if url:
+        write_root_file(DYNDNS_CONFIG, f"URL={url}\n", lambda temp: None, private=True)
+    else:
+        DYNDNS_CONFIG.unlink(missing_ok=True)
+    config["dyndns"] = bool(url)
+    write_ipv6_config(config)
+    if url:
+        subprocess.run([SYSTEMCTL, "start", "--no-block", "dede-dyndns.service"], check=False, timeout=30)
+    log(f"dyndns {'on' if url else 'off'}")
+    return None
+
+
+def restore_remote(raw, remote):
+    """remote-control.conf content from a backup's {device, keys, start, max}."""
+    if not isinstance(raw, dict) or set(raw) != {"device", "keys", "start", "max"} \
+            or not isinstance(raw["keys"], dict):
+        raise Refused("bad-request")
+    device, start, maximum = raw["device"], raw["start"], raw["max"]
+    if device is not None and not (isinstance(device, str)
+                                   and re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{4}", device)):
+        raise Refused("bad-request")
+    if not all(type(v) is int for v in (start, maximum)) or not 10 <= maximum <= 100 \
+            or not 0 <= start <= maximum:
+        raise Refused("bad-request")
+    keys = {}
+    for action, code in raw["keys"].items():
+        if action not in remote.ACTIONS or type(code) is not int or code not in remote.KEY_RANGE \
+                or code in keys:
+            raise Refused("bad-request")
+        keys[code] = action
+    return {"device": device, "keys": keys, "start": start, "max": maximum}
+
+
+def apply_restore(request, sync):
+    """A backup's settings: everything is checked before anything is written,
+    then the TV restarts once."""
+    if set(request) != {"id", "kind", "language", "channels", "iptv", "remote", "ipv6"}:
+        raise Refused("bad-request")
+    language = request["language"]
+    if language is not None and language not in LANGUAGES:
+        raise Refused("bad-request")
+    channels = validate_channels(request["channels"], sync)
+    iptv = request["iptv"]
+    if iptv is not None:
+        if not isinstance(iptv, dict) or set(iptv) != {"m3u_url", "epg_url"}:
+            raise Refused("bad-request")
+        iptv = iptv_values(iptv)
+    remote_module = load_module("dede_remote", REMOTE_BIN)
+    remote = None if request["remote"] is None else restore_remote(request["remote"], remote_module)
+    ipv6 = request["ipv6"]
+    if ipv6 is not None:
+        if not isinstance(ipv6, dict) or set(ipv6) != {"router", "name"} \
+                or ipv6["router"] not in ROUTERS or not isinstance(ipv6["name"], str) \
+                or (ipv6["name"] and not valid_hostname(ipv6["name"])):
+            raise Refused("bad-request")
+    if language is not None:
+        write_root_file(UI_CONFIG, f"# Sprache von Fernseher und Verwaltung (de, tr, en).\nLANGUAGE={language}\n")
+    write_config(render(channels), sorted(channels, key=lambda c: c["number"]), sync)
+    if iptv is not None:
+        write_iptv(iptv)
+    if remote is not None:
+        write_remote_control(remote_module, remote)
+    if ipv6 is not None:
+        config = read_ipv6_config()
+        config.update(router=ipv6["router"], name=ipv6["name"])
+        write_ipv6_config(config)
+    log(f"backup restored ({len(channels)} own channels), restarting the TV")
+    subprocess.run(RESTART.split(), check=False, timeout=30)
+
+
+def devmode_on(request):
+    if set(request) != {"id", "kind"}:
+        raise Refused("bad-request")
+    with tempfile.TemporaryDirectory() as work:
+        key = Path(work) / "key"
+        subprocess.run([SSH_KEYGEN, "-q", "-t", "ed25519", "-N", "", "-C", "dede-tv-dev",
+                        "-f", str(key)], check=True, timeout=30, stdin=subprocess.DEVNULL)
+        private = key.read_text(encoding="ascii")
+        public = (Path(work) / "key.pub").read_text(encoding="ascii").strip()
+    DEVMODE_RUN.mkdir(mode=0o755, exist_ok=True)
+    until = int(time.time()) + DEVMODE_HOURS * 3600
+    write_root_file(DEVMODE_RUN / "authorized_keys", public + "\n", private=True)
+    write_root_file(DEVMODE_RUN / "until", f"{until}\n")
+    # Restarting the timer starts the 8 hours anew.
+    subprocess.run([SYSTEMCTL, "restart", *DEVMODE_UNITS], check=True, timeout=30)
+    log("developer mode on")
+    return {"key": private, "until": until}
+
+
+def devmode_off():
+    subprocess.run([SYSTEMCTL, "stop", *DEVMODE_UNITS], check=False, timeout=30)
+    for name in ("authorized_keys", "until"):
+        (DEVMODE_RUN / name).unlink(missing_ok=True)
+    # A key that was never downloaded must not outlive the mode.
+    for result in (STATE / "results").glob("*.json"):
+        try:
+            data = json.loads(result.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict) and data.pop("key", None) is not None:
+            temp = result.with_name(f".{result.stem}.tmp")
+            temp.write_text(json.dumps(data), encoding="utf-8")
+            os.chmod(temp, 0o600)
+            os.chown(temp, result.stat().st_uid, result.stat().st_gid)
+            os.replace(temp, result)
+    log("developer mode off")
+
+
 def apply(request, sync):
     """Apply one request; returns a new device's configuration, if any."""
     if request.get("kind") == "wireguard-add":
@@ -660,18 +954,38 @@ def apply(request, sync):
                        check=True, timeout=30)
         log(f"installation to {disk} started")
         return None
-    if request.get("kind") in ("update-check", "update-install"):
+    if request.get("kind") in ("update-check", "update-install", "measure"):
         if set(request) != {"id", "kind"}:
             raise Refused("bad-request")
-        # dede-update needs the network, which this helper does not have.
+        # dede-update and dede-measure need the network, which this helper does not have.
         subprocess.run([SYSTEMCTL, "start", "--no-block", f"dede-{request['kind']}.service"],
                        check=True, timeout=30)
         log(f"{request['kind']} started")
         return None
+    if request.get("kind") in ("remote-learn", "remote-clear", "volume"):
+        return apply_remote(request)
+    if request.get("kind") in ("ipv6", "dyndns"):
+        return apply_ipv6(request)
     if request.get("kind") == "iptv":
         return apply_iptv(request)
     if request.get("kind") == "language":
         return apply_language(request)
+    if request.get("kind") == "restore":
+        return apply_restore(request, sync)
+    if request.get("kind") == "audio":
+        output = request.get("output")
+        if set(request) != {"id", "kind", "output"} or not isinstance(output, str) \
+                or not AUDIO_OUTPUT.fullmatch(output):
+            raise Refused("bad-request")
+        write_root_file(AUDIO_CONFIG, f"# Tonausgabe, verwaltet von der Dede TV Verwaltung.\nAUDIO_OUTPUT={output}\n")
+        log(f"sound output {output}")
+        return None
+    if request.get("kind") == "devmode-on":
+        return devmode_on(request)
+    if request.get("kind") == "devmode-off":
+        if set(request) != {"id", "kind"}:
+            raise Refused("bad-request")
+        return devmode_off()
     if request.get("kind") != "virtual-channels":
         raise Refused("unknown-kind")
     refresh = request.get("refresh", False)
@@ -709,6 +1023,9 @@ def answer(results, request_id, ok, error=None, owner=None, extra=None):
 
 
 def main():
+    if sys.argv[1:] == ["--devmode-off"]:
+        devmode_off()
+        return 0
     requests = STATE / "requests"
     if not requests.is_dir() or requests.is_symlink():
         return 0

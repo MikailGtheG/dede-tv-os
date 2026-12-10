@@ -11,13 +11,20 @@ Keeps live TV running without ever showing Kodi's technical error UI:
   * retries the requested channel with bounded backoff while it is down,
     and restarts it when the picture freezes (time stops advancing);
   * never fights the viewer: no retries while the channel list is open,
-    and a newly chosen channel replaces the old target immediately.
+    and a newly chosen channel replaces the old target immediately;
+  * never leaves the viewer without a picture: when a channel stays down and
+    the IPTV source itself is unreachable (no internet, provider down), it
+    plays one of the own channels instead and notes the loss for the skin;
+    when the source is back it only notes that, the channel stays.
 
 Talks only to Kodi's loopback JSON-RPC port. Logs never contain URLs.
 """
 import os
 import sys
 import time
+import urllib.error
+import urllib.request
+from pathlib import Path
 
 sys.path.insert(0, os.environ.get("DEDE_TV_LIB", "/usr/local/lib/dede-tv"))
 from dede_kodi_rpc import Connection, RpcError, rpc  # noqa: E402
@@ -34,6 +41,47 @@ TICK_S = 2.0
 # film (plugin.video.dede-virtual, up to 10 s), and slow machines need
 # longer. Opening it again meanwhile only aborts that attempt.
 OPEN_GRACE_S = 20
+# Fallback to own channels: after this long without a picture, ask whether
+# the IPTV source is reachable at all; while it is not, check every so often.
+FALLBACK_AFTER_S = 15
+PROBE_EVERY_S = 30
+PROBE_TIMEOUT_S = 6
+OWN_GROUP = "Eigene Sender"
+IPTV_CONFIG = Path(os.environ.get("DEDE_IPTV_CONFIG", "/etc/dede-tv/iptv.conf"))
+NOTICE = Path(os.environ.get("DEDE_TV_NOTICE", "/run/dede-tv-guard/notice"))
+
+
+def source_reachable():
+    """True/False for the IPTV source (any HTTP answer below 500 counts as
+    reachable: a single dead channel is not an outage); None without one."""
+    url = None
+    try:
+        for line in IPTV_CONFIG.read_text(encoding="utf-8").splitlines():
+            if line.startswith("M3U_URL="):
+                url = line[len("M3U_URL="):].strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    if not url or not url.startswith(("http://", "https://")):
+        return None
+    request = urllib.request.Request(url, headers={"Range": "bytes=0-0"})
+    try:
+        with urllib.request.urlopen(request, timeout=PROBE_TIMEOUT_S) as reply:
+            return reply.status < 500
+    except urllib.error.HTTPError as error:
+        return error.code < 500
+    except (OSError, ValueError):
+        return False
+
+
+def write_notice(kind):
+    """'offline' or 'online' with the time, for the skin's short notice."""
+    try:
+        temp = NOTICE.with_name(".notice.tmp")
+        temp.write_text(f"{kind} {int(time.time())}\n", encoding="ascii")
+        os.chmod(temp, 0o644)
+        os.replace(temp, NOTICE)
+    except OSError as error:
+        log(f"cannot write the notice ({type(error).__name__})")
 
 
 def log(message):
@@ -41,9 +89,17 @@ def log(message):
 
 
 class Guard:
-    def __init__(self, call=None, clock=time.monotonic):
+    def __init__(self, call=None, clock=time.monotonic, probe=None, notify=None):
         self.call = call or rpc
         self.clock = clock
+        self.probe = probe or source_reachable
+        self.notify = notify or write_notice
+        self.failing_since = None
+        self.offline = False
+        self.next_probe = 0.0
+        self.next_check = 0.0
+        self.back = 0
+        self.tried = set()
         self.target = None
         self.failing = False
         self.attempts = 0
@@ -77,6 +133,7 @@ class Guard:
             # A new request by the viewer: forget the old channel's failures.
             self.target = item["id"]
             self.failing = False
+            self.failing_since = None
             self.attempts = 0
             self.last_time = None
 
@@ -133,8 +190,77 @@ class Guard:
         self.opening_until = now + OPEN_GRACE_S
         self.call("Player.Open", {"item": {"channelid": self.target}}, timeout=15)
 
+    # -- own channels when the source is gone ---------------------------
+    def own_channels(self):
+        """Own channel ids: most recently watched first, then by number."""
+        groups = self.call("PVR.GetChannelGroups", {"channeltype": "tv"})
+        group = next((g.get("channelgroupid") for g in (groups or {}).get("channelgroups") or []
+                      if isinstance(g, dict) and g.get("label") == OWN_GROUP), None)
+        if type(group) is not int:
+            return []
+        result = self.call("PVR.GetChannels", {
+            "channelgroupid": group, "properties": ["channelnumber", "lastplayed"],
+            "sort": {"method": "lastplayed", "order": "descending"}})
+        channels = [c for c in (result or {}).get("channels") or []
+                    if isinstance(c, dict) and type(c.get("channelid")) is int]
+        watched = [c for c in channels if c.get("lastplayed")]
+        never = sorted((c for c in channels if not c.get("lastplayed")),
+                       key=lambda c: c.get("channelnumber") or 0)
+        return [c["channelid"] for c in watched + never]
+
+    def fall_back(self, now):
+        """No picture for a while: if the source is unreachable, play an own
+        channel (one not yet tried in this outage). True if one was opened."""
+        # With the outage already known there is nothing more to wait for.
+        wait = 0 if self.offline else FALLBACK_AFTER_S
+        if self.failing_since is None or now - self.failing_since < wait:
+            return False
+        if not self.offline:
+            if now < self.next_check:
+                return False
+            self.next_check = now + FALLBACK_AFTER_S
+            if self.probe() is not False:
+                return False
+            self.offline = True
+            self.back = 0
+            self.next_probe = now + PROBE_EVERY_S
+            self.notify("offline")
+            log("IPTV source unreachable")
+        own = self.own_channels()
+        if self.target in own:
+            self.tried.add(self.target)  # an own channel that does not play either
+        choice = next((c for c in own if c not in self.tried), None)
+        if choice is None:
+            log("no own channel left to play, retrying the channel")
+            return False
+        log(f"playing own channel id {choice} instead of channel id {self.target}")
+        self.target = choice
+        self.failing = False
+        self.failing_since = None
+        self.attempts = 0
+        self.last_time = None
+        self.opening_until = now + OPEN_GRACE_S
+        self.call("Player.Open", {"item": {"channelid": choice}}, timeout=15)
+        return True
+
+    def watch_source(self, now):
+        """While offline: note once when the source is reliably back."""
+        if not self.offline or now < self.next_probe:
+            return
+        self.next_probe = now + PROBE_EVERY_S
+        if self.probe() is True:
+            self.back += 1
+            if self.back >= 2:
+                self.offline = False
+                self.tried.clear()
+                self.notify("online")
+                log("IPTV source reachable again")
+        else:
+            self.back = 0
+
     def tick(self):
         now = self.clock()
+        self.watch_source(now)
         window = self.window()
         if window == WINDOW_OK_DIALOG:
             # Kodi's modal "Playback failed" dialog: technical and blocking.
@@ -148,15 +274,22 @@ class Guard:
             if self.last_time is None:
                 self.last_progress = now
             if not self.stalled(now, self.position_ms(playerid)):
+                # An own channel that plays again (after a film change) is
+                # a fallback candidate again.
+                self.tried.discard(self.target)
                 if self.failing:
                     log(f"channel id {self.target} recovered after {self.attempts} retries")
                 self.failing = False
+                self.failing_since = None
                 self.attempts = 0
             elif self.target is not None:
                 if not self.failing:
                     self.failing = True
+                    self.failing_since = now
                     self.next_retry = now
                     log(f"picture frozen on channel id {self.target} (external stream stalled)")
+                if self.fall_back(now):
+                    return
                 if now >= self.next_retry:
                     self.retry(now, "stalled")
             return
@@ -170,18 +303,26 @@ class Guard:
             self.opening_until = now + OPEN_GRACE_S
             self.call("Player.Open", {"item": {"channelid": self.target}}, timeout=15)
             return
+        # Retries keep the opening grace going; the fallback must not wait for it.
+        if self.failing and self.fall_back(now):
+            return
         if now < self.opening_until:
             return
         if not self.failing:
             self.failing = True
+            self.failing_since = now
             self.attempts = 0
             self.next_retry = now + BACKOFF_S[0]
             log(f"channel id {self.target} not playing (external stream unavailable)")
+            if self.fall_back(now):
+                return
         elif now >= self.next_retry:
             self.retry(now, "unavailable")
 
 
 def run():
+    # The runtime directory outlives a restart; an outage is noted afresh.
+    NOTICE.unlink(missing_ok=True)
     guard = Guard()
     connection = None
     next_tick = 0.0

@@ -28,6 +28,9 @@ class FakeKodi:
         self.position = 0
         self.caching = False
         self.calls = []
+        # Own channels as Kodi sorts them (last watched first).
+        self.own = [{"channelid": 51, "channelnumber": 7, "lastplayed": "2026-12-01"},
+                    {"channelid": 50, "channelnumber": 5, "lastplayed": ""}]
 
     def __call__(self, method, params=None, timeout=5.0):
         self.calls.append((method, params))
@@ -41,6 +44,12 @@ class FakeKodi:
                              "seconds": ms // 1000 % 60, "milliseconds": ms % 1000}}
         if method == "XBMC.GetInfoBooleans":
             return {"Player.Caching": self.caching}
+        if method == "PVR.GetChannelGroups":
+            return {"channelgroups": [{"channelgroupid": 1, "label": "Alle Sender"},
+                                      {"channelgroupid": 7, "label": "Eigene Sender"}]}
+        if method == "PVR.GetChannels":
+            assert params["channelgroupid"] == 7
+            return {"channels": list(self.own)}
         if method in ("Player.Open", "Input.Back", "GUI.SetFullscreen"):
             return "OK"
         raise AssertionError(method)
@@ -276,6 +285,135 @@ class PersistentConnectionTests(unittest.TestCase):
         self.assertIn("guard.call = connection.call", run)
         self.assertNotIn("rpc(", run)
 
+
+
+class FallbackTests(unittest.TestCase):
+    """No internet or provider down: own channels instead of no picture."""
+
+    def setUp(self):
+        self.kodi = FakeKodi()
+        self.clock = Clock()
+        self.reachable = False
+        self.probes = 0
+        self.notices = []
+        guard_module.log = lambda message: None
+
+        def probe():
+            self.probes += 1
+            return self.reachable
+        self.guard = guard_module.Guard(call=self.kodi, clock=self.clock, probe=probe,
+                                        notify=self.notices.append)
+
+    def run_for(self, seconds, step=2):
+        end = self.clock.now + seconds
+        while self.clock.now < end:
+            self.guard.tick()
+            self.clock.now += step
+
+    def start(self, channel):
+        self.guard.on_notification(on_play({"type": "channel", "id": channel}))
+
+    def until_fallback(self, limit=120):
+        """Ticks until an own channel is opened; it then plays. Seconds taken."""
+        started = self.clock.now
+        while self.clock.now - started < limit:
+            self.guard.tick()
+            self.clock.now += 2
+            if self.kodi.opened() and self.kodi.opened()[-1] in (50, 51):
+                self.kodi.playing = True
+                return self.clock.now - started
+        self.fail("no fallback")
+
+    def test_unreachable_source_plays_the_last_watched_own_channel(self):
+        self.start(3)
+        self.run_for(guard_module.OPEN_GRACE_S + 10)
+        self.assertEqual(self.kodi.opened()[-1:], [3], "only retries before the fallback time")
+        self.until_fallback()
+        self.assertEqual(self.kodi.opened()[-1], 51)
+        self.assertEqual(self.notices, ["offline"])
+        # It plays: nothing else happens, no second notice.
+        for _ in range(30):
+            self.kodi.position += 2000
+            self.guard.tick()
+            self.clock.now += 2
+        self.assertEqual(self.kodi.opened()[-1], 51)
+        self.assertEqual(self.notices, ["offline"])
+
+    def test_dead_channel_with_reachable_source_is_no_outage(self):
+        self.reachable = True
+        self.start(90)
+        self.run_for(200)
+        self.assertNotIn(51, self.kodi.opened())
+        self.assertNotIn(50, self.kodi.opened())
+        self.assertEqual(self.notices, [])
+        self.assertGreater(self.probes, 1)
+
+    def test_comeback_is_only_noted_the_channel_stays(self):
+        self.start(3)
+        self.until_fallback()
+        self.assertEqual(self.kodi.opened()[-1], 51)
+        self.reachable = True
+        for _ in range(60):
+            self.kodi.position += 2000
+            self.guard.tick()
+            self.clock.now += 2
+        self.assertEqual(self.notices, ["offline", "online"])
+        self.assertEqual(self.kodi.opened()[-1], 51, "no switch back")
+        # A brief blip counts once reachable twice in a row only.
+        self.assertEqual(self.notices.count("online"), 1)
+
+    def test_viewer_choice_during_outage_falls_back_again_without_new_notice(self):
+        self.start(3)
+        first = self.until_fallback()
+        self.assertLessEqual(first, guard_module.OPEN_GRACE_S + guard_module.FALLBACK_AFTER_S + 4)
+        self.kodi.playing = False
+        self.start(2)
+        again = self.until_fallback()
+        self.assertLessEqual(again, guard_module.OPEN_GRACE_S + 4, "outage known: no extra wait")
+        self.assertEqual(self.kodi.opened()[-1], 51)
+        self.assertEqual(self.notices, ["offline"])
+
+    def test_own_channel_that_does_not_play_is_skipped(self):
+        self.start(3)
+        self.run_for(60)
+        self.start(51)  # the fallback started; it never shows a picture
+        self.run_for(guard_module.OPEN_GRACE_S + 30)
+        self.assertEqual(self.kodi.opened()[-1], 50)
+
+    def test_own_channel_playing_again_is_a_candidate_again(self):
+        # A film change on the own channel looked like a failure; once it
+        # plays on, it must not stay excluded (the viewer's next channel
+        # choice during the outage fell back to nothing).
+        self.start(3)
+        self.until_fallback()
+        self.guard.tried.add(51)
+        for _ in range(3):
+            self.kodi.position += 2000
+            self.guard.tick()
+            self.clock.now += 2
+        self.assertNotIn(51, self.guard.tried)
+
+    def test_without_own_channels_it_keeps_retrying(self):
+        self.kodi.own = []
+        self.start(3)
+        self.run_for(120)
+        self.assertEqual(set(self.kodi.opened()), {3})
+        self.assertEqual(self.notices, ["offline"])
+
+    def test_probe_reads_only_the_m3u_address(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "iptv.conf"
+            guard_module.IPTV_CONFIG = config
+            self.assertIsNone(guard_module.source_reachable())
+            config.write_text("M3U_URL=file:///etc/passwd\n")
+            self.assertIsNone(guard_module.source_reachable())
+            server = socket.socket()
+            server.bind(("127.0.0.1", 0))
+            port = server.getsockname()[1]
+            server.close()  # nothing listens: refused
+            config.write_text(f"M3U_URL=http://127.0.0.1:{port}/list.m3u\n")
+            self.assertIs(guard_module.source_reachable(), False)
 
 if __name__ == "__main__":
     unittest.main()

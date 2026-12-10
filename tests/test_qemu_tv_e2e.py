@@ -3,6 +3,7 @@
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.machinery
 import importlib.util
+import json
 import os
 import secrets
 import urllib.parse
@@ -56,10 +57,46 @@ class FakeAdmin(BaseHTTPRequestHandler):
                 return self.reply(200, f'{title} <input type="hidden" name="csrf" value="{"c" * 64}">')
             if self.path == "/iptv":
                 return self.reply(200, state.get("iptv", ""))
+            if self.path == "/system/measure.txt" and state.get("measured"):
+                return self.reply(200, "Dede TV 1.0.4\n8 Sender in der Liste\n\n== TRT 1  (Server 10.0.2.2)"
+                                       "\n  HLS mit 1 Qualitaeten\n\nFertig 12:00:00.\n")
+            if self.path == "/system/backup":
+                import io
+                import tarfile
+                manifest = json.dumps({"channels": [{"name": n, "number": 7} for n in state["channels"]]}).encode()
+                data = io.BytesIO()
+                with tarfile.open(fileobj=data, mode="w", format=tarfile.PAX_FORMAT) as tar:
+                    info = tarfile.TarInfo("dede-backup.json")
+                    info.size = len(manifest)
+                    tar.addfile(info, io.BytesIO(manifest))
+                self.send_response(200)
+                self.end_headers()
+                return self.wfile.write(data.getvalue())
+            if self.path == "/system/restore/" + "e" * 64:
+                return self.reply(200, "".join(f"07 {n}" for n in state["channels"]))
+            if self.path == "/tv/frame.jpg" and state["broken"] != "no-live-picture":
+                state["frames"] = state.get("frames", 0) + (0 if state["broken"] == "frozen-live-picture" else 1)
+                import io
+                from PIL import Image, ImageDraw
+                image = Image.new("RGB", (640, 360), (164, 144, 33))
+                tv = state["tv"]
+                if tv.list_open and state["broken"] != "live-without-overlays":
+                    ImageDraw.Draw(image).rectangle((0, 0, 275, 360), fill=(30, 31, 34))
+                ImageDraw.Draw(image).text((300, 300), str(state["frames"]), fill=(255, 255, 255))
+                out = io.BytesIO()
+                image.save(out, "JPEG")
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.end_headers()
+                return self.wfile.write(out.getvalue())
             if self.path == "/remote":
                 devices = state["devices"]
-                return self.reply(200, "".join(f'{n} <input type="hidden" name="address" value="{a}">'
-                                               for a, n in devices.items()))
+                name = state.get("ipv6_name")
+                endpoint = f'<input name="endpoint" value="{name}:51820">' if name else ""
+                return self.reply(200, endpoint + "".join(f'{n} <input type="hidden" name="address" value="{a}">'
+                                                          for a, n in devices.items()))
+            if self.path == "/remote/ipv6":
+                return self.reply(200, "2001:db8:1::5054:ff:fe12:3456 " + state.get("dyndns", ""))
             if self.path == "/apply/" + "7" * 32 + "?back=/system":
                 rows = "".join(f'<div class="row film"><span>{k}</span><span class="size">läuft</span></div>'
                                for k in ("Fernsehbild", "Senderwächter", "Verwaltung", "Tailscale",
@@ -72,6 +109,20 @@ class FakeAdmin(BaseHTTPRequestHandler):
                 return self.reply(200, " ".join(state["channels"]))
             if self.path == "/channels/7":
                 return self.reply(200, " ".join(state["films"]))
+            if self.path == "/controls":
+                return self.reply(200, '<input type="radio" name="output" value="auto" checked>'
+                                       '<input type="radio" name="output" value="internal">')
+            if self.path == "/system":
+                if state.get("devmode"):
+                    return self.reply(200, '<p class="devmode">An</p> ssh -i dede-tv-dev.key root@127.0.0.1')
+                return self.reply(200, '<form method="post" action="/system/devmode/on">')
+            if self.path == "/apply/" + "e" * 31 + "1" + "?back=/system" and state.get("devmode"):
+                return self.reply(200, '<p class="devmode">An</p><p class="msg ok" role="status">An.</p>'
+                                       f'<form method="post" action="/system/devmode/key/{"e" * 31 + "1"}">')
+            if self.path == "/apply/" + "a" * 32 + "?back=/controls":
+                if not state.get("learned"):
+                    return self.reply(200, "<p>Bitte warten</p>")
+                return self.reply(200, f'<p class="msg ok" role="status">Erkannt: {state["learned"]}</p>')
             if self.path.startswith("/apply/"):
                 return self.reply(200, '<p class="msg ok" role="status">Fertig.</p>')
         return self.reply(303, location="/login" if state["password"] else "/setup")
@@ -105,6 +156,13 @@ class FakeAdmin(BaseHTTPRequestHandler):
 
 
 def _signed_in_post(self, state, body):
+    if self.path == "/system/restore":
+        ok = f'name="csrf"\r\n\r\n{"c" * 64}'.encode() in body and b"dede-backup.json" in body
+        return self.reply(303, location="/system/restore/" + "e" * 64 if ok else "/system?n=restore-bad")
+    if self.path == "/system/restore/" + "e" * 64:
+        if state["broken"] != "restore-ignored":
+            state["on_apply"]()
+        return self.reply(303, location="/apply/" + "f" * 32 + "?back=/system")
     if self.path == "/channels/7/upload":
         ok = f'name="csrf"\r\n\r\n{"c" * 64}'.encode() in body and 'filename="Ders Üçgen.mkv"'.encode() in body
         if not ok or state["broken"] == "admin-upload-fails":
@@ -141,12 +199,55 @@ def _signed_in_post(self, state, body):
         if state["broken"] != "wg-not-removed":
             del state["devices"][form["address"]]
         return self.reply(303, location="/apply/" + "6" * 32 + "?back=/remote")
+    if self.path == "/remote/ipv6" and form.get("router") == "fritzbox":
+        state["ipv6_name"] = form.get("name")
+        return self.reply(303, location="/apply/" + "c" * 32 + "?back=/remote/ipv6")
+    if self.path == "/remote/ipv6/dyndns" and state["broken"] != "dyndns-silent":
+        state["dyndns"] = "update failed (URLError)"
+        return self.reply(303, location="/apply/" + "d" * 32 + "?back=/remote/ipv6")
+    if self.path == "/controls/learn" and form.get("action") in ("volume-up", "channel-up"):
+        state["learning"], state["learned"] = form["action"], None
+        return self.reply(303, location="/apply/" + "a" * 32 + "?back=/controls")
+    if self.path == "/tv/key" and form.get("js") == "1":
+        state["on_key"](form.get("action"))
+        return self.reply(204)
+    if self.path == "/controls/volume" and form.get("max", "").isdigit():
+        state["on_volume"](int(form["max"]))
+        return self.reply(303, location="/apply/" + "b" * 32 + "?back=/controls")
+    if self.path == "/system/measure":
+        state["measured"] = state["broken"] != "no-measurement"
+        return self.reply(303, location="/apply/" + "6" * 32 + "?back=/system")
     if self.path == "/system/diagnostics" and state["broken"] != "no-diagnostics":
         return self.reply(303, location="/apply/" + "7" * 32 + "?back=/system")
     if self.path == "/system/restart-tv":
         if state["broken"] != "restart-ignored":
             state["on_apply"]()
         return self.reply(303, location="/apply/" + "8" * 32 + "?back=/system")
+    if self.path == "/controls/audio" and form.get("output") in ("auto", "internal"):
+        if state["broken"] != "audio-ignored":
+            state["on_audio"]({"internal": "ALSA:@", "auto": None}[form["output"]])
+        return self.reply(303, location="/apply/" + "e" * 31 + "3" + "?back=/controls")
+    if self.path == "/controls/audio/test":
+        if state["broken"] != "no-test-tone":
+            state["on_audio_test"]()
+        return self.reply(303, location="/controls?n=audio-test")
+    if self.path == "/system/devmode/on":
+        if form.get("password") != state["password"]:
+            return self.reply(200, '<p class="msg" role="alert">Şifre yanlış.</p>'
+                                   '<form method="post" action="/system/devmode/on">')
+        state["devmode"], state["dev_key"] = True, "-----BEGIN OPENSSH PRIVATE KEY-----\nx\n"
+        return self.reply(303, location="/apply/" + "e" * 31 + "1" + "?back=/system")
+    if self.path == "/system/devmode/key/" + "e" * 31 + "1":
+        if not state.get("dev_key"):
+            return self.reply(303, location="/system?n=dev-key-gone")
+        key = state["dev_key"]
+        if state["broken"] != "dev-key-twice":
+            state["dev_key"] = None
+        return self.reply(200, key)
+    if self.path == "/system/devmode/off":
+        if state["broken"] != "devmode-stays-on":
+            state["devmode"] = False
+        return self.reply(303, location="/apply/" + "e" * 31 + "2" + "?back=/system")
     if self.path == "/apply":
         state["on_apply"]()
         return self.reply(303, location="/apply/" + "2" * 32 + "?back=/channels/7")
@@ -173,7 +274,12 @@ class FakeTv:
         self.serial = serial
         self.pause_flag = pause_flag
         self.outage = False
-        self.recover_at = None
+        self.offline = False
+        self.back_at = None
+        self.source_ticks = 0
+        self.link = True
+        self.recovered = False
+        self.hang_done = False
         self.hang_at = None
         self.last_playing = None
         self.film_frames = 0
@@ -183,6 +289,11 @@ class FakeTv:
         self.custom = False
         self.apply_restart_at = None
         self.pending_language = None
+        self.volume, self.volume_max = 40, 80
+        self.remote_keys = {}
+        self.splash_frames = 0
+        self.list_idle = 0
+        self.opening = False
 
     def serial_line(self, line):
         if self.serial:
@@ -194,7 +305,11 @@ class FakeTv:
         if self.admin is not None:
             if not self.admin_announced:
                 self.admin_announced = True
+                if self.broken != "no-dns":
+                    self.serial_line("DEDE_CI_DNS: ok /run/systemd/resolve/stub-resolv.conf")
                 self.serial_line("DEDE_CI_LANGUAGE: German")
+                self.serial_line(f"DEDE_CI_VOLUME: {self.volume}")
+                self.serial_line("DEDE_CI_SOUNDS: resource.uisounds.dede enabled=True mode=2")
                 self.serial_line(f"DEDE_CI_ADMIN_CODE: {FakeAdmin.code}")
                 if self.broken != "admin-code-not-shown":
                     self.serial_line("DEDE_CI_ADMIN: tv shows code url=http://10.0.2.15:8080")
@@ -215,6 +330,8 @@ class FakeTv:
             self.film_frames = 0
         if playing == "dedefilm":
             self.film_frames += 1
+            if self.broken == "own-channel-live-clock":
+                self.serial_line("DEDE_CI_KODI: log| warning <general>: ActiveAE - large audio sync error: -98073.6")
             # The E2E's waits are patched out, so the guard's "next film"
             # event is emitted at once; the broken variant drops to Home.
             if self.film_frames == 2 and self.broken != "virtual-stops-after-film":
@@ -222,7 +339,7 @@ class FakeTv:
                 self.serial_line("DEDE_CI_KODI: log| DEDE_VIRTUAL: Dede Film -> film-02.mkv @ 0.4s")
                 verdict = "mismatch" if self.broken == "virtual-wrong-position" else "ok"
                 self.serial_line(f"DEDE_CI_VIRTUAL: {verdict} file=film-02.mkv drift=-0.2s")
-            if self.film_frames == 3 and self.broken == "virtual-stops-after-film":
+            if self.film_frames == 3 and self.broken == "virtual-stops-after-film" and not self.offline:
                 self.home = True
         self.last_playing = playing
         if self.crash_at is None and ORDER[self.index] == "teskilat" and not self.list_open \
@@ -234,15 +351,17 @@ class FakeTv:
             self.down = False
             if self.broken == "restart-loses-channel":
                 self.index = 0
-        if self.pause_flag and os.path.exists(self.pause_flag):
-            self.outage, self.recover_at = True, None
-        elif self.outage and self.broken != "no-recovery":
-            if self.recover_at is None:
-                self.recover_at = self.frames + 2
-            if self.frames >= self.recover_at:
-                self.outage = False
-                if self.broken != "no-watchdog":
-                    self.hang_at = self.frames + 4
+        # The list closes when untouched (a frame with it open is seen first).
+        if self.list_open and self.broken != "list-stays-open":
+            self.list_idle += 1
+            if self.list_idle >= 2:
+                self.list_open = False
+                self.serial_line("DEDE_CI_KODI: log| DEDE_LIST: closed after 20 s without a key")
+        self.source_tick()
+        # CI guest: freeze Kodi once the source is back and 01 plays.
+        if self.recovered and not self.hang_done and ORDER[self.index] == "trt1" \
+                and self.broken != "no-watchdog":
+            self.hang_done, self.hang_at = True, self.frames + 4
         if self.hang_at is not None and self.frames == self.hang_at:
             self.down = True
         if self.hang_at is not None and self.frames == self.hang_at + 2:
@@ -250,11 +369,20 @@ class FakeTv:
         self.frames += 1
 
     def key(self, name):
+        self.list_idle = 0
+        own_only = self.offline and self.broken != "offline-keys-ignored"
+        if self.opening and self.broken == "opening-drops-keys":
+            return
         if name in ("pgup", "pgdn") or (self.list_open and name == "ret"):
             self.custom = False
         if self.list_open:
             if name == "down":
                 self.highlight = min(self.highlight + 1, len(ORDER) - 1)
+            elif name == "up":
+                self.highlight = max(self.highlight - 1, 0)
+            elif name == "ret" and own_only and ORDER[self.highlight] != "dedefilm":
+                self.serial_line(f"DEDE_CI_KODI: log| DEDE_OFFLINE: channel {self.highlight + 1} "
+                                 "not available")
             elif name == "ret":
                 self.index, self.list_open = self.highlight, False
             elif name == "esc":
@@ -264,14 +392,18 @@ class FakeTv:
             if name == "ret" and self.broken != "home-list-empty":
                 self.home, self.index = False, 0
             return
-        if name == "pgup":
+        if own_only and name in ("up", "down", "pgup", "pgdn"):
+            return  # the only own channel is 05
+        if name in ("pgup", "up"):
             self.index = min(self.index + 1, len(ORDER) - 1)
-        elif name == "pgdn":
+        elif name in ("pgdn", "down"):
             self.index = max(self.index - 1, 0)
         elif name == "ret":
             self.list_open, self.highlight = True, self.index
         elif name == "esc" and self.broken == "back-leaves-tv":
             self.home = True
+        elif name.isdigit() and own_only:
+            self.serial_line(f"DEDE_CI_KODI: log| DEDE_KEYS: no channel {name}")
         elif name.isdigit() and self.broken != "no-number-entry":
             self.entry += name
             if self.entry == "07":
@@ -280,11 +412,79 @@ class FakeTv:
             numbers = {"1": 0, "2": 1, "3": 2, "4": 3, "5": 4, "6": 5}
             if self.entry.lstrip("0") in numbers:
                 self.index, self.entry, self.custom = numbers[self.entry.lstrip("0")], "", False
+                self.opening = False
+            elif self.entry == "92":
+                self.entry, self.opening = "", True
             elif self.entry == "90":
                 self.entry, self.home = "", True
                 if self.serial:
                     with open(self.serial, "a") as log:
                         log.write("DEDE_GUARD: channel id 7 not playing (external stream unavailable)\n")
+
+    def source_tick(self):
+        """The guard's view of the IPTV source; also runs while the E2E
+        waits for serial lines (time passes without screen captures)."""
+        self.source_ticks += 1
+        if ORDER[self.index] == "dedefilm" and not (self.home or self.down or self.outage):
+            self.serial_line("DEDE_CI_KODI: log| DEDE_VIRTUAL: Dede Film -> film-03.mkv @ 0.3s")
+        source_down = not self.link or (self.pause_flag and os.path.exists(self.pause_flag))
+        if source_down and not self.offline and not (self.home or self.down):
+            # The guard: source unreachable, an own channel (05) instead.
+            self.offline, self.back_at = True, None
+            self.serial_line("DEDE_GUARD: IPTV source unreachable")
+            self.serial_line("DEDE_CI_KODI: log| DEDE_OFFLINE: only own channels")
+            if self.broken != "no-notice":
+                self.serial_line("DEDE_CI_NOTICE: offline visible=True")
+            if self.broken == "no-fallback":
+                self.outage = True
+            else:
+                self.fall_back()
+        elif self.offline and source_down and ORDER[self.index] != "dedefilm" \
+                and self.broken != "no-fallback":
+            self.fall_back()  # a channel chosen during the outage
+        elif self.offline and not source_down:
+            if self.back_at is None:
+                self.back_at = self.source_ticks + 2
+            if self.source_ticks >= self.back_at and self.broken != "no-recovery":
+                self.offline, self.outage = False, False
+                self.serial_line("DEDE_GUARD: IPTV source reachable again")
+                self.serial_line("DEDE_CI_NOTICE: online visible=True")
+                if self.broken == "switches-back":
+                    self.index = 0
+                self.recovered = True
+
+    def ssh(self, options):
+        """The guest's SSH server as the developer mode should run it."""
+        if not self.admin.get("devmode"):
+            return 255, "Connection closed by 127.0.0.1 port 18022"
+        if "PubkeyAuthentication=no" in options:
+            methods = "publickey,password" if self.broken == "ssh-password" else "publickey"
+            return 255, f"root@127.0.0.1: Permission denied ({methods})."
+        return 0, "dede-ssh-ok\nactive"
+
+    def fall_back(self):
+        self.index = ORDER.index("dedefilm")
+        self.serial_line("DEDE_GUARD: playing own channel id 9 instead of channel id 1")
+
+    def remote_key(self, qcode):
+        """A key on the USB "remote": learned keys act, others do nothing."""
+        learning = self.admin.get("learning")
+        if learning:
+            self.remote_keys = {k: a for k, a in self.remote_keys.items() if a != learning}
+            self.remote_keys[qcode] = learning
+            self.admin["learning"], self.admin["learned"] = None, f"KEY_{qcode.upper()}"
+            return
+        action = self.remote_keys.get(qcode)
+        if action == "volume-up":
+            limit = 100 if self.broken == "volume-unlimited" else self.volume_max
+            self.volume = min(limit, self.volume + 5)
+            self.serial_line(f"DEDE_CI_VOLUME: {self.volume}")
+        elif action == "channel-up":
+            self.key("pgup")
+        elif qcode == "power" and self.broken == "usb-power-off":
+            self.home, self.index = True, 0  # stand-in for the switched-off TV
+        elif action is None and self.broken == "remote-not-taken-over":
+            self.key(qcode)
 
     def restart_after_apply(self, language=None):
         self.apply_restart_at = self.frames + 1
@@ -296,6 +496,14 @@ class FakeTv:
                 and self.broken not in ("admin-code-not-shown", "admin-card-hidden"))
 
     def frame(self):
+        if self.splash_frames < 1:  # the start screen while the device starts
+            self.splash_frames += 1
+            if self.broken != "no-splash":
+                dark, light = bytes((18, 18, 20)), bytes((237, 230, 220))
+                rows = [dark * W if not H * 0.24 < y < H * 0.41
+                        else dark * int(W * 0.39) + light * (W - 2 * int(W * 0.39)) + dark * int(W * 0.39)
+                        for y in range(H)]
+                return f"P6\n{W} {H}\n255\n".encode() + b"".join(rows)
         self.tick()
         bg = bytes((16, 17, 20))
         panel = bytes((30, 31, 34))
@@ -345,7 +553,39 @@ def serve(sock_path, tv, stop, ready):
                 tv.key(arg)
             elif command == "screendump":
                 Path(arg).write_bytes(tv.frame())
+            elif command == "set_link":
+                tv.link = arg.endswith(" on")
+            elif command == "device_add" and "usb-kbd" in arg:
+                tags = ":seat:power-switch:" if tv.broken == "usb-power-off" else ":seat:uaccess:"
+                tv.serial_line(f"DEDE_CI_USB_INPUT: /dev/input/event9 tags={tags}")
             conn.sendall(b"(qemu) ")
+    server.close()
+
+
+def serve_qmp(sock_path, tv, stop, ready):
+    server = socket.socket(socket.AF_UNIX)
+    server.bind(sock_path)
+    server.listen(4)
+    ready.set()
+    server.settimeout(0.2)
+    while not stop.is_set():
+        try:
+            conn, _ = server.accept()
+        except (TimeoutError, socket.timeout):
+            continue
+        with conn:
+            conn.sendall(b'{"QMP": {}}\n')
+            reader = conn.makefile("r")
+            for line in reader:
+                request = json.loads(line)
+                if request["execute"] == "input-send-event":
+                    args = request["arguments"]
+                    data = args["events"][0]["data"]
+                    if args["device"] == "video0" and data["down"]:
+                        tv.remote_key(data["key"]["data"])
+                conn.sendall(b'{"return": {}}\n')
+                if request["execute"] != "qmp_capabilities":
+                    break
     server.close()
 
 
@@ -369,19 +609,31 @@ class E2ESelfTest(unittest.TestCase):
             thread = threading.Thread(target=serve, args=(sock, tv, stop, ready), daemon=True)
             thread.start()
             self.assertTrue(ready.wait(5))
+            qmp_sock, qmp_ready = os.path.join(tmp, "qmp.sock"), threading.Event()
+            qmp_thread = threading.Thread(target=serve_qmp, args=(qmp_sock, tv, stop, qmp_ready), daemon=True)
+            qmp_thread.start()
+            self.assertTrue(qmp_ready.wait(5))
             admin = ThreadingHTTPServer(("127.0.0.1", 0), FakeAdmin)
             admin.state = tv.admin = {"password": None, "sessions": set(), "broken": tv.broken,
                                       "on_password": lambda: tv.serial_line("DEDE_CI_ADMIN: tv code cleared"),
                                       "channels": [], "films": [], "devices": {}, "peer": None,
-                                      "on_apply": tv.restart_after_apply}
+                                      "on_apply": tv.restart_after_apply,
+                                      "on_volume": lambda m: setattr(tv, "volume_max", m),
+                                      "tv": tv,
+                                      "on_audio": lambda d: d and tv.serial_line(f"DEDE_CI_AUDIO: {d}"),
+                                      "on_audio_test": lambda: tv.serial_line(
+                                          "DEDE_CI_KODI: log| info <general>: DEDE_AUDIO: test tone"),
+                                      "on_key": lambda a: tv.key({"channel-up": "pgup", "ok": "ret", "back": "esc"}[a])
+                                      if a in ("channel-up", "ok", "back") else None}
             threading.Thread(target=admin.serve_forever, daemon=True).start()
             try:
-                with patch.object(e2e.time, "sleep"), \
+                with patch.object(e2e.time, "sleep", side_effect=lambda _: tv.source_tick()), \
                      patch.object(e2e, "FIRST_PICTURE_TIMEOUT", 0), \
                      patch.object(e2e, "SWITCH_TIMEOUT", 0), \
                      patch.object(e2e, "RESTART_TIMEOUT", 3000), \
                      patch.object(e2e, "HANG_TIMEOUT", 3000), \
                      patch.object(e2e, "SERIAL_LOG", tv.serial), \
+                     patch.object(e2e, "QMP", qmp_sock), \
                      patch.object(e2e, "ADMIN_URL", f"http://127.0.0.1:{admin.server_port}"), \
                      patch.object(e2e, "UPLOAD_FILM", __file__), \
                      patch.object(e2e, "PAUSE_FLAG", tv.pause_flag), \
@@ -390,6 +642,7 @@ class E2ESelfTest(unittest.TestCase):
                      patch.object(e2e, "tunnel_reaches_console",
                                   lambda timeout: bool(tv.admin["devices"]) and tv.broken != "wg-unreachable"), \
                      patch.object(e2e, "tunnel_down", lambda: None), \
+                     patch.object(e2e, "ssh", lambda key, *options, command="true": tv.ssh(options)), \
                      patch("builtins.print"):
                     guest = e2e.Guest(sock, os.path.join(tmp, "shots"), "sim")
                     guest.out.mkdir()
@@ -399,11 +652,70 @@ class E2ESelfTest(unittest.TestCase):
                 admin.server_close()
                 stop.set()
                 thread.join()
+                qmp_thread.join()
 
     def test_correct_tv_passes_all_steps(self):
         steps = self.run_against(FakeTv())
         self.assertEqual(len(steps), e2e.TOTAL_STEPS)
         self.assertTrue(all(ok for _, ok in steps), steps)
+
+    def test_ignored_restore_is_caught(self):
+        steps = dict(self.run_against(FakeTv(broken="restore-ignored")))
+        self.assertTrue(steps["backup-download"])
+        self.assertFalse(steps["backup-restore"])
+
+    def test_usb_power_key_switching_off_is_caught(self):
+        steps = dict(self.run_against(FakeTv(broken="usb-power-off")))
+        self.assertFalse(steps["usb-not-a-power-switch"])
+        self.assertFalse(steps["usb-power-key-ignored"])
+
+    def test_black_start_without_splash_is_caught(self):
+        steps = dict(self.run_against(FakeTv(broken="no-splash")))
+        self.assertFalse(steps["boot-splash-shown"])
+        self.assertTrue(steps["autostart-channel-01"])
+
+    def test_missing_dns_is_caught(self):
+        steps = dict(self.run_against(FakeTv(broken="no-dns")))
+        self.assertFalse(steps["dns-resolves"])
+
+    def test_frozen_live_picture_is_caught(self):
+        steps = dict(self.run_against(FakeTv(broken="frozen-live-picture")))
+        self.assertFalse(steps["web-live-picture"])
+
+    def test_live_picture_without_overlays_is_caught(self):
+        steps = dict(self.run_against(FakeTv(broken="live-without-overlays")))
+        self.assertFalse(steps["web-live-picture"])
+
+    def test_own_channel_paced_by_the_live_clock_is_caught(self):
+        steps = dict(self.run_against(FakeTv(broken="own-channel-live-clock")))
+        self.assertFalse(steps["own-channel-sound-in-sync"])
+
+    def test_sound_output_and_test_tone_are_checked(self):
+        steps = dict(self.run_against(FakeTv(broken="audio-ignored")))
+        self.assertFalse(steps["audio-output-chosen"])
+        steps = dict(self.run_against(FakeTv(broken="no-test-tone")))
+        self.assertTrue(steps["audio-output-chosen"])
+        self.assertFalse(steps["audio-test-tone"])
+
+    def test_missing_live_picture_is_caught(self):
+        steps = dict(self.run_against(FakeTv(broken="no-live-picture")))
+        self.assertFalse(steps["web-live-picture"])
+        self.assertTrue(steps["web-remote-channel-up"])
+
+    def test_dyndns_that_never_runs_is_caught(self):
+        with patch.object(e2e.time, "sleep", lambda s: None):
+            steps = dict(self.run_against(FakeTv(broken="dyndns-silent")))
+        self.assertTrue(steps["ipv6-fritzbox-name"])
+        self.assertFalse(steps["dyndns-runs"])
+
+    def test_remote_without_limit_or_takeover_is_caught(self):
+        steps = dict(self.run_against(FakeTv(broken="volume-unlimited")))
+        self.assertTrue(steps["remote-learn-volume-up"])
+        self.assertFalse(steps["remote-volume-stays-at-max"])
+        self.assertTrue(steps["remote-channel-up"])
+        steps = dict(self.run_against(FakeTv(broken="remote-not-taken-over")))
+        self.assertTrue(steps["remote-volume-stays-at-max"])
+        self.assertFalse(steps["remote-unassigned-key-ignored"])
 
     def test_wireguard_tunnel_not_reaching_the_console_is_caught(self):
         steps = dict(self.run_against(FakeTv(broken="wg-unreachable")))
@@ -415,6 +727,11 @@ class E2ESelfTest(unittest.TestCase):
         steps = dict(self.run_against(FakeTv(broken="wg-not-removed")))
         self.assertTrue(steps["remote-wireguard-tunnel"])
         self.assertFalse(steps["remote-wireguard-removed"])
+
+    def test_missing_measurement_is_caught(self):
+        steps = dict(self.run_against(FakeTv(broken="no-measurement")))
+        self.assertTrue(steps["admin-diagnostics"])
+        self.assertFalse(steps["admin-measurement"])
 
     def test_missing_diagnostics_and_ignored_restart_are_caught(self):
         steps = dict(self.run_against(FakeTv(broken="no-diagnostics")))
@@ -487,14 +804,57 @@ class E2ESelfTest(unittest.TestCase):
         steps = dict(self.run_against(FakeTv(broken="home-list-empty")))
         self.assertFalse(steps["home-list-plays-01"])
 
+    def test_list_that_never_closes_is_caught(self):
+        steps = dict(self.run_against(FakeTv(broken="list-stays-open")))
+        self.assertFalse(steps["list-closes-by-itself"])
+        self.assertTrue(steps["back-closes-list"])
+
+    def test_keys_dropped_while_a_channel_opens_are_caught(self):
+        steps = dict(self.run_against(FakeTv(broken="opening-drops-keys")))
+        self.assertFalse(steps["unreachable-channel-left-at-once"])
+
+    def test_internet_channels_reachable_offline_are_caught(self):
+        steps = dict(self.run_against(FakeTv(broken="offline-keys-ignored")))
+        self.assertTrue(steps["outage-plays-own-channel"])
+        self.assertFalse(steps["outage-up-stays-own"])
+        self.assertFalse(steps["outage-grey-not-chosen"])
+
     def test_missing_outage_recovery_is_caught(self):
         steps = dict(self.run_against(FakeTv(broken="no-recovery")))
-        self.assertTrue(steps["outage-detected"])
-        self.assertFalse(steps["outage-recovers-01"])
+        self.assertTrue(steps["outage-plays-own-channel"])
+        self.assertFalse(steps["source-back-noted"])
+
+    def test_outage_without_own_channel_is_caught(self):
+        steps = dict(self.run_against(FakeTv(broken="no-fallback")))
+        self.assertFalse(steps["outage-plays-own-channel"])
+
+    def test_missing_outage_notice_is_caught(self):
+        steps = dict(self.run_against(FakeTv(broken="no-notice")))
+        self.assertTrue(steps["outage-plays-own-channel"])
+        self.assertFalse(steps["outage-notice-shown"])
+
+    def test_switching_back_by_itself_is_caught(self):
+        steps = dict(self.run_against(FakeTv(broken="switches-back")))
+        self.assertTrue(steps["source-back-noted"])
+        self.assertFalse(steps["own-channel-stays"])
+
+    def test_developer_key_offered_twice_is_caught(self):
+        steps = dict(self.run_against(FakeTv(broken="dev-key-twice")))
+        self.assertTrue(steps["devmode-on-with-password"])
+        self.assertFalse(steps["devmode-key-once"])
+
+    def test_ssh_with_password_is_caught(self):
+        steps = dict(self.run_against(FakeTv(broken="ssh-password")))
+        self.assertFalse(steps["devmode-ssh-key-only"])
+
+    def test_developer_mode_that_stays_on_is_caught(self):
+        steps = dict(self.run_against(FakeTv(broken="devmode-stays-on")))
+        self.assertTrue(steps["devmode-ssh-key-only"])
+        self.assertFalse(steps["devmode-off-closes-ssh"])
 
     def test_missing_hang_recovery_is_caught(self):
         steps = dict(self.run_against(FakeTv(broken="no-watchdog")))
-        self.assertTrue(steps["outage-recovers-01"])
+        self.assertTrue(steps["outage-back-to-01"])
         self.assertFalse(steps["hang-watchdog-recovers-01"])
 
     def test_wait_for_rejects_transient_stock_kodi_before_valid_tv(self):

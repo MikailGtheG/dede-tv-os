@@ -13,7 +13,9 @@ The media sequence is derived from wall-clock time, so a channel keeps
 wrap-arounds are marked with EXT-X-DISCONTINUITY.
 
 Fault channels: "http404" answers every request with 404; "stalled" serves
-a media playlist that never advances (frozen source). While the file given
+a media playlist that never advances (frozen source); "unreachable" points
+to a public test address (RFC 5737) that never answers, like a provider's
+server that is down. It is not on the TV's network, as a provider is not. While the file given
 with --pause-flag exists, every request fails with 503 (network outage).
 
 Test fixture only. Never installed into the appliance image.
@@ -57,7 +59,7 @@ class Lineup:
                 f'#EXTINF:-1 tvg-id="{channel["id"]}.dede.test" tvg-chno="{channel["number"]}" '
                 f'tvg-name="{channel["name"]}" group-title="{group}",{channel["name"]}'
             )
-            lines.append(f'{self.base_url}/live/{channel["id"]}/index.m3u8')
+            lines.append(channel.get("url") or f'{self.base_url}/live/{channel["id"]}/index.m3u8')
         return "\n".join(lines) + "\n"
 
     def current_sequence(self):

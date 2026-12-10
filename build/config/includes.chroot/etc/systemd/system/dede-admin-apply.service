@@ -8,6 +8,10 @@ UMask=0077
 NoNewPrivileges=true
 ProtectSystem=strict
 ReadWritePaths=/etc/dede-tv /etc/wireguard /var/lib/dede-tv-admin
+# Asks dede-remote for the next key press (learn).
+ReadWritePaths=-/run/dede-remote
+# Developer mode: the SSH key and its end time.
+ReadWritePaths=-/run/dede-devmode
 # Read-only: the support report includes the end of kodi.log.
 ProtectHome=read-only
 PrivateTmp=true

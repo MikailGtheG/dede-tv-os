@@ -160,6 +160,18 @@ class ConfigTests(Fixture):
 
 
 class SyncTests(Fixture):
+    def test_play_order_from_the_console(self):
+        for name in ("a.mkv", "b.mp4", "c.mp4"):
+            self.film(name, 10)
+        folder = self.media / "film"
+        names = lambda: [p.name for p in self.sync.discover(folder)]
+        self.assertEqual(names(), ["a.mkv", "b.mp4", "c.mp4"])
+        (folder / ".dede-order").write_text("c.mp4\ngone.mp4\na.mkv\nc.mp4\n")
+        self.assertEqual(names(), ["c.mp4", "a.mkv", "b.mp4"])
+        (folder / ".dede-order").unlink()
+        (folder / ".dede-order").symlink_to(folder / "b.mp4")
+        self.assertEqual(names(), ["a.mkv", "b.mp4", "c.mp4"])
+
     def test_channel_created_playlist_and_kodi_instance_written(self):
         self.film("a.mkv", 40)
         self.film("b.mp4", 50)
@@ -168,6 +180,8 @@ class SyncTests(Fixture):
         self.assertEqual([c["name"] for c in applied], ["Dede Film"])
         m3u = self.sync.PLAYLIST.read_text()
         self.assertIn('tvg-chno="5"', m3u)
+        # A file, not a live stream: Kodi must not pace it by the live clock.
+        self.assertIn('group-title="Eigene Sender" realtime="false",Dede Film', m3u)
         self.assertIn(",Dede Film\nplugin://plugin.video.dede-virtual/?channel=Dede%20Film\n", m3u)
         settings = {s.get("id"): s.text for s in ET.parse(self.sync.INSTANCE).getroot()}
         self.assertEqual(settings["m3uPathType"], "0")

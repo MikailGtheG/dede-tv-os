@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+"""Kodi's volume after every start: VOLUME_START from /etc/dede-tv/remote-control.conf.
+
+Written into guisettings.xml (<audio><fvolumelevel>) before Kodi starts, so
+the TV comes up at that volume without a volume bar on screen. The TV set
+itself stays at one fixed volume; dede-remote keeps Kodi's under the maximum.
+"""
+import os
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+CONFIG = Path(os.environ.get("DEDE_REMOTE_CONTROL_CONFIG", "/etc/dede-tv/remote-control.conf"))
+SETTINGS = Path(os.environ.get("DEDE_KODI_SETTINGS",
+                               str(Path.home() / ".kodi/userdata/guisettings.xml")))
+DEFAULT_START, DEFAULT_MAX = 40, 80
+
+
+def configured(path=CONFIG):
+    values = {"VOLUME_START": DEFAULT_START, "VOLUME_MAX": DEFAULT_MAX}
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace")[:65536].splitlines()
+    except OSError:
+        lines = []
+    for line in lines:
+        key, _, value = line.strip().partition("=")
+        if key in values and value.isdigit() and int(value) <= 100:
+            values[key] = int(value)
+    return min(values["VOLUME_START"], values["VOLUME_MAX"])
+
+
+def apply(percent, settings=SETTINGS):
+    """Set <audio><fvolumelevel> (0.0-1.0) and unmute; True if it changed."""
+    if settings.is_symlink() or not settings.is_file():
+        return False
+    tree = ET.parse(settings)
+    root = tree.getroot()
+    audio = root.find("audio")
+    if audio is None:
+        audio = ET.SubElement(root, "audio")
+    wanted = {"mute": "false", "fvolumelevel": f"{percent / 100:.2f}"}
+    changed = False
+    for name, value in wanted.items():
+        node = audio.find(name)
+        if node is None:
+            node = ET.SubElement(audio, name)
+        if node.text != value:
+            node.text, changed = value, True
+    if changed:
+        temp = settings.with_name(f".{settings.name}.dede-volume")
+        tree.write(temp, encoding="utf-8", xml_declaration=False)
+        os.replace(temp, settings)
+    return changed
+
+
+def main():
+    percent = configured()
+    try:
+        apply(percent)
+    except (ET.ParseError, OSError) as error:
+        print(f"DEDE_VOLUME: not applied ({type(error).__name__})", file=sys.stderr)
+        return 1
+    print(f"DEDE_VOLUME: start {percent} %")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
