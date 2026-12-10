@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -134,6 +135,15 @@ class ConvertTests(unittest.TestCase):
         self.assertEqual(media.optimise(film, target, args, lambda *a: None), "sound")
         self.assertTrue(film.exists())
         self.assertEqual(media.optimise(film, target, args, lambda *a: None), "fine")
+
+    def test_small_film_disk_keeps_a_tenth_free(self):
+        film = self.make("Film.mp4", "libx264", "aac", volume="0.5")
+        target, args = media.plan(media.capabilities(""))
+        live = 1 << 30  # a live system's film space
+        for free, expected in ((50 << 20, "failed"), (900 << 20, "sound")):
+            disk = shutil._ntuple_diskusage(live, live - free, free)
+            with mock.patch.object(media.shutil, "disk_usage", return_value=disk):
+                self.assertEqual(media.optimise(film, target, args, lambda *a: None), expected, free)
 
     def test_broken_film_is_left_alone(self):
         film = self.folder / "Kaputt.mkv"
