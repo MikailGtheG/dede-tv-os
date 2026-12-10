@@ -103,7 +103,7 @@ jobs:
       - name: Build pinned administration console
         shell: bash
         env:
-          DEDE_WEB_SHA: b5ce622cff80d97861b33040ee60004675b72bee
+          DEDE_WEB_SHA: b104a6bacc87e94e8422f2b7caab1354c585c435
         run: |
           set -euo pipefail
           mkdir -p /tmp/dede-web-source
@@ -141,7 +141,7 @@ jobs:
       - name: Package pinned experimental Dede TV skin
         shell: bash
         env:
-          DEDE_SKIN_SHA: 6d6d8736ed63e99d325c1a6a26833e44a3fa5579
+          DEDE_SKIN_SHA: 77136117361b558cc401575b5af82c9d789ecc50
           DEDE_ESTUARY_SHA: d1a1d48c3cb3722d39264ffdd8132f755ffecd27
         run: |
           set -euo pipefail
@@ -458,7 +458,8 @@ jobs:
           # closes, errors, kiosk exits, crash logs) for diagnosing failures.
           cat > config/includes.chroot/usr/local/sbin/dede-ci-kodi-events <<'SH'
           #!/bin/sh
-          redact() { sed -u -E 's#[a-zA-Z]+://[^ "<]+#<url>#g'; }
+          # Test addresses (no secrets) stay readable in the timeline.
+          redact() { sed -u -E 's#http://(10\.0\.2\.2|203\.0\.113\.1)(:[0-9]+)?/#TEST:\1/#g; s#[a-zA-Z]+://[^ "<]+#<url>#g'; }
           # Plymouth keeps console output of the early start for itself.
           journalctl -b -u dede-fix-owners -o cat --no-pager \
             | sed 's/^/DEDE_CI_OWNERS: /' > /dev/ttyS0
@@ -510,7 +511,7 @@ jobs:
           ) &
           while true; do
             tail -n0 -F /home/dede/.kodi/temp/kodi.log 2>/dev/null \
-              | grep --line-buffered -aE 'OpenFile|CloseFile|OnPlayBack|CCurlFile|SwitchToChannel|Previous channel|fatal|FATAL|terminate|Exception|error <general>|warning <general>|DEDE_VIRTUAL|DEDE_AUDIO|DEDE_LIVE|PVR|Playback|Player|resolve|plugin:' \
+              | grep --line-buffered -aE 'OpenFile|CloseFile|OnPlayBack|CCurlFile|SwitchToChannel|Previous channel|fatal|FATAL|terminate|Exception|error <general>|warning <general>|DEDE_VIRTUAL|DEDE_AUDIO|DEDE_LIVE|DEDE_OFFLINE|DEDE_LIST|PVR|Playback|Player|resolve|plugin:' \
               | grep --line-buffered -avE 'DBus|VDPAU|CAESinkALSA|parentheses|custom window|asked to focus' \
               | redact | sed -u 's/^/DEDE_CI_KODI: log| /' > /dev/ttyS0
             sleep 2
@@ -691,8 +692,13 @@ jobs:
                   if notice != last_notice:
                       last_notice = notice
                       if notice:
-                          shown = (rpc("XBMC.GetInfoBooleans", {"booleans": ["Window.IsVisible(1151)"]})
-                                   or {}).get("Window.IsVisible(1151)")
+                          # The dialog opens a few frames after the property.
+                          for _ in range(6):
+                              shown = (rpc("XBMC.GetInfoBooleans", {"booleans": ["Window.IsVisible(1151)"]})
+                                       or {}).get("Window.IsVisible(1151)")
+                              if shown:
+                                  break
+                              time.sleep(0.5)
                           with open("/dev/ttyS0", "w") as console:
                               console.write(f"DEDE_CI_NOTICE: {notice} visible={shown}\n")
                   players = rpc("Player.GetActivePlayers") or []

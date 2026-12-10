@@ -49,7 +49,11 @@ ACTIONS = {
     "mute": ("Application.SetMute", {"mute": "toggle"}),
 }
 ACTIONS.update({f"digit-{n}": key(name) for n, name in enumerate(DIGITS)})
-REPEATING = {"up", "down", "left", "right", "volume-up", "volume-down"}
+# A held key repeats only for the volume: a slow, firm press must move one
+# channel or one line, never several.
+REPEATING = {"volume-up", "volume-down"}
+# Some remotes send release and press again while a key is held down.
+BOUNCE_S = 0.3
 VOLUME_STEP = 5
 DEFAULT_START, DEFAULT_MAX = 40, 80
 LEARN_TIMEOUT_S = 20
@@ -119,6 +123,7 @@ class Remote:
         self.retry_at = 0.0
         self.press = None
         self.presses = []
+        self.released = {}
 
     # --- input devices -------------------------------------------------
     def scan(self):
@@ -255,10 +260,18 @@ class Remote:
             self.drop(device.path)
             return
         for event in events:
-            if event.type != EV_KEY or event.value not in (1, 2):
+            if event.type != EV_KEY:
+                continue
+            at = event.timestamp() if hasattr(event, "timestamp") else time.monotonic()
+            if event.value == 0:
+                self.released[event.code] = at
                 continue
             action = self.config["keys"].get(event.code)
-            if action and (event.value == 1 or action in REPEATING):
+            if not action:
+                continue
+            if event.value == 1 and at - self.released.get(event.code, float("-inf")) < BOUNCE_S:
+                continue
+            if event.value == 1 or (event.value == 2 and action in REPEATING):
                 self.act(action)
 
     def open_press(self, path):

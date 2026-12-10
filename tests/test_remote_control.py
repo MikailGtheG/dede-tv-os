@@ -25,8 +25,10 @@ def load(name, path):
 
 
 class Event:
-    def __init__(self, code, value, type_=1):
+    def __init__(self, code, value, type_=1, at=None):
         self.type, self.code, self.value = type_, code, value
+        if at is not None:
+            self.timestamp = lambda: at
 
 
 class FakeDevice:
@@ -89,8 +91,22 @@ class RemoteTests(unittest.TestCase):
         calls = [(m, (p or {}).get("button")) for m, p in remote.kodi.calls
                  if m != "Application.GetProperties"]
         self.assertEqual(calls, [("Application.SetVolume", None), ("Application.SetVolume", None),
-                                 ("Input.ButtonEvent", "up"), ("Input.ButtonEvent", "up"),
-                                 ("Input.ButtonEvent", "return")])
+                                 ("Input.ButtonEvent", "up"), ("Input.ButtonEvent", "return")])
+
+    def test_held_key_moves_one_step(self):
+        remote = self.remote.Remote({"device": "1d57:ad03", "start": 40, "max": 80,
+                                     "keys": {103: "up", 104: "channel-up", 115: "volume-up"}})
+        remote.kodi = FakeKodi(volume=40)
+        # Slow, firm press: repeats, and a remote that lets go and presses again
+        # while the key is still held. Then a real second press later.
+        remote.handle(FakeDevice([Event(103, 1, at=0.0), *(Event(103, 2, at=0.5 + i / 10) for i in range(8)),
+                                  Event(103, 0, at=1.4), Event(103, 1, at=1.5), Event(103, 0, at=2.0),
+                                  Event(104, 1, at=2.1), Event(104, 2, at=2.7), Event(104, 0, at=2.8),
+                                  Event(103, 1, at=3.0), Event(103, 0, at=3.2),
+                                  Event(115, 1, at=4.0), Event(115, 2, at=4.5), Event(115, 0, at=4.6)]))
+        buttons = [p["button"] for m, p in remote.kodi.calls if m == "Input.ButtonEvent"]
+        self.assertEqual(buttons, ["up", "pageup", "up"])
+        self.assertEqual(remote.kodi.volume, 50, "volume still repeats while held")
 
     def test_error_replies_keep_the_connection(self):
         import dede_kodi_rpc as rpc  # the module dede-remote imports (DEDE_TV_LIB)

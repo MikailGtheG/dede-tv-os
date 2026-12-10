@@ -29,6 +29,7 @@ Request kinds:
   restart-tv        restart the TV picture (Kodi).
   reboot            restart the whole device.
   update-check      look for a signed update (dede-update, in the background).
+  measure           channel start measurement for the console (dede-measure).
   update-install    install it; the device restarts into it.
   install           copy this image to a disk {disk} (dede-install), when the
                     TV was started from a CD, an ISO file or a stick.
@@ -953,10 +954,10 @@ def apply(request, sync):
                        check=True, timeout=30)
         log(f"installation to {disk} started")
         return None
-    if request.get("kind") in ("update-check", "update-install"):
+    if request.get("kind") in ("update-check", "update-install", "measure"):
         if set(request) != {"id", "kind"}:
             raise Refused("bad-request")
-        # dede-update needs the network, which this helper does not have.
+        # dede-update and dede-measure need the network, which this helper does not have.
         subprocess.run([SYSTEMCTL, "start", "--no-block", f"dede-{request['kind']}.service"],
                        check=True, timeout=30)
         log(f"{request['kind']} started")

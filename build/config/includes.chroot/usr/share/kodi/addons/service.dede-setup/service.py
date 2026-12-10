@@ -1,6 +1,7 @@
 """Publish to the skin: the administration's setup code and address, and
 the guard's short notice when the internet goes away or comes back. Also
-keeps the chosen sound output (audio.py)."""
+keeps the chosen sound output (audio.py), limits the channel keys to the own
+channels while offline (offline.py) and closes an untouched channel list."""
 import os
 import re
 import time
@@ -10,12 +11,15 @@ import xbmcgui
 import xbmcvfs
 
 import audio
+import offline
 
 CODE_FILE = "/run/dede-tv-admin/setup-code"
 PORT = 8080
 HOME_WINDOW = 10000
 NOTICE_FILE = "/run/dede-tv-guard/notice"
 NOTICE_S = 10
+# The channel list closes after this long without a key press.
+LIST_IDLE_S = 20
 
 
 def read_code(path=CODE_FILE):
@@ -49,9 +53,23 @@ def read_notice(path=NOTICE_FILE, now=None):
     return kind if kind in ("offline", "online") and 0 <= since < NOTICE_S else ""
 
 
+class Monitor(xbmc.Monitor):
+    def __init__(self, own):
+        super().__init__()
+        self.own = own
+
+    def onNotification(self, sender, method, data):
+        if sender == "dede":
+            self.own.handle(method.partition(".")[2], xbmc.getInfoLabel("ListItem.ChannelNumberLabel"))
+
+
 def run():
-    monitor = xbmc.Monitor()
     home = xbmcgui.Window(HOME_WINDOW)
+    own = offline.Offline(
+        xbmc.executeJSONRPC, xbmc.executebuiltin, home,
+        xbmcvfs.translatePath("special://profile/keymaps/dede-offline.xml"),
+        lambda text: xbmc.log(text, xbmc.LOGINFO))
+    monitor = Monitor(own)
     shown = None
     tone = os.path.join(xbmcvfs.translatePath("special://temp/"), "dede-test-tone.wav")
     tested, tick = None, 0
@@ -78,11 +96,19 @@ def run():
         notice = read_notice()
         if notice != home.getProperty("dede.notice"):
             home.setProperty("dede.notice", notice)
+        try:
+            own.update(offline.read_offline(NOTICE_FILE))
+        except (OSError, ValueError, TypeError, AttributeError) as error:
+            xbmc.log(f"DEDE_OFFLINE: {type(error).__name__}", xbmc.LOGWARNING)
+        if xbmc.getCondVisibility(f"Window.IsActive(pvrosdchannels) + System.IdleTime({LIST_IDLE_S})"):
+            xbmc.executebuiltin("Dialog.Close(pvrosdchannels)")
+            xbmc.log(f"DEDE_LIST: closed after {LIST_IDLE_S} s without a key", xbmc.LOGINFO)
         if monitor.waitForAbort(1):
             break
     home.clearProperty("dede.setup.code")
     home.clearProperty("dede.setup.url")
     home.clearProperty("dede.notice")
+    own.update(False)
 
 
 if __name__ == "__main__":

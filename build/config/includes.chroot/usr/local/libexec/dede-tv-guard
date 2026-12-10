@@ -321,6 +321,8 @@ class Guard:
 
 
 def run():
+    # The runtime directory outlives a restart; an outage is noted afresh.
+    NOTICE.unlink(missing_ok=True)
     guard = Guard()
     connection = None
     next_tick = 0.0
