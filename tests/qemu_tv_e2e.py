@@ -13,11 +13,16 @@ Drives the guest only through its virtual keyboard (QEMU monitor
   7. Digit 6 switches directly to channel 06
   8. After a Kodi crash (killed by the CI guest) channel 06 returns alone
   9. Dead channel 90: Dede no-picture screen, guard notices, OK plays 01
- 10. Source outage (HTTP 503): picture interrupted, returns alone
+ 10. Source outage (HTTP 503): own channel 05 plays by itself, a channel
+     chosen meanwhile falls back to 05, the loss and the return are noted
+     and 05 stays until the viewer chooses 01
  11. Kodi hung (SIGSTOP by the CI guest): watchdog restart, 01 returns
+ 11a. Network link down: 05 again until the link is back, then 01 by key
  12. Local 24/7 channel 05: plays at the scheduled position, continues
      with the next film, and its time runs on while the viewer is away
- 13. No capture shows a stock Kodi dialog or splash
+ 13. Developer mode: on only with the password, the key once, SSH with
+     the key only, and off closes SSH again
+ 14. No capture shows a stock Kodi dialog or splash
 
 Usage: qemu_tv_e2e.py MONITOR_SOCKET OUTPUT_DIR LABEL [tv|persistence]
 "persistence" runs the disk scenario instead (run_persistence).
@@ -45,7 +50,7 @@ import check_qemu_channel as channel_check  # noqa: E402
 from check_qemu_tv_visual import classify as stock_kodi_check, read_ppm  # noqa: E402
 
 FIRST_PICTURE_TIMEOUT = int(os.environ.get("DEDE_E2E_FIRST_PICTURE_TIMEOUT", "240"))
-TOTAL_STEPS = 57
+TOTAL_STEPS = 68
 HANG_TIMEOUT = int(os.environ.get("DEDE_E2E_HANG_TIMEOUT", "420"))
 PAUSE_FLAG = os.environ.get("DEDE_E2E_PAUSE_FLAG", "/tmp/dede-iptv-outage")
 SERIAL_LOG = os.environ.get("DEDE_E2E_SERIAL_LOG", "/dev/null")
@@ -62,6 +67,8 @@ SWITCH_TIMEOUT = int(os.environ.get("DEDE_E2E_SWITCH_TIMEOUT", "60"))
 
 
 QMP = os.environ.get("DEDE_E2E_QMP", "")
+# The runner reaches the guest's SSH port (developer mode) through a forward.
+SSH_PORT = os.environ.get("DEDE_E2E_SSH_PORT", "18022")
 
 
 def qmp(command, arguments):
@@ -302,23 +309,55 @@ def run(guest):
         "DEDE_GUARD: channel id", "external stream unavailable", timeout=30))
     guest.key("ret", settle=1)
     check("home-list-plays-01", wait_for(guest, "home-ok-01", "trt1"))
-    # Network outage: the source answers 503 until the flag is removed.
+    # Source outage (503 until the flag is removed): the TV must switch to an
+    # own channel (05) by itself, note the loss top right, keep 05 when the
+    # source is back and only note that. The viewer then returns with "1".
     time.sleep(6)
     flag = Path(PAUSE_FLAG)
+    notices = serial_count("DEDE_CI_NOTICE: offline visible=True")
+    own = serial_count("DEDE_GUARD: playing own channel")
     try:
         flag.touch()
-        outage = wait_for(guest, "outage", "trt1", mode="not", timeout=120)
-        time.sleep(10)
+        fallback = wait_for(guest, "outage-own-channel", "dedefilm", timeout=240)
+        check("outage-plays-own-channel", fallback
+              and serial_contains("DEDE_GUARD: IPTV source unreachable", timeout=10))
+        check("outage-notice-shown",
+              wait_serial_count("DEDE_CI_NOTICE: offline visible=True", notices + 1, timeout=30))
+        # A channel chosen during the outage cannot play: back to 05 at once.
+        time.sleep(8)
+        guest.key("2", settle=8)
+        check("outage-choice-falls-back",
+              wait_serial_count("DEDE_GUARD: playing own channel", own + 2, timeout=90)
+              and wait_for(guest, "outage-choice-own", "dedefilm", timeout=90)
+              and serial_count("DEDE_CI_NOTICE: offline visible=True") == notices + 1)
     finally:
         # Do not poison later tests when capture/monitor operations fail.
         flag.unlink(missing_ok=True)
-    check("outage-detected", outage)
-    if not check("outage-recovers-01", wait_for(guest, "outage-recovered", "trt1", timeout=240)):
+    check("source-back-noted",
+          serial_contains("DEDE_GUARD: IPTV source reachable again", timeout=180)
+          and serial_contains("DEDE_CI_NOTICE: online visible=True", timeout=30))
+    check("own-channel-stays", wait_for(guest, "outage-stays-05", "dedefilm", timeout=20))
+    if not check("outage-back-to-01", back_to_01(guest, "outage-back-01")):
         return steps
     # The CI guest now freezes Kodi (SIGSTOP): process alive, picture stuck.
     # The watchdog must restart it and channel 01 must return by itself.
     if not check("hang-watchdog-recovers-01", wait_restart(guest, "trt1", timeout=HANG_TIMEOUT)):
         return steps
+    # No network at all (cable out): 05 again, and the TV notes the return.
+    time.sleep(10)
+    lost = serial_count("DEDE_GUARD: IPTV source unreachable")
+    back = serial_count("DEDE_GUARD: IPTV source reachable again")
+    guest.hmp("set_link net0 off")
+    try:
+        check("link-down-plays-own-channel",
+              wait_for(guest, "link-down-own", "dedefilm", timeout=240)
+              and wait_serial_count("DEDE_GUARD: IPTV source unreachable", lost + 1, timeout=10))
+    finally:
+        guest.hmp("set_link net0 on")
+    check("link-up-noted",
+          wait_serial_count("DEDE_GUARD: IPTV source reachable again", back + 1, timeout=180)
+          and wait_for(guest, "link-up-stays-05", "dedefilm", timeout=20))
+    check("link-back-to-01", back_to_01(guest, "link-back-01"))
     # P2: local 24/7 channel "Dede Film" on 05 (three 40 s films).
     time.sleep(6)
     guest.key("5", settle=0.5)
@@ -405,6 +444,13 @@ def run(guest):
     check("admin-diagnostics", session is not None and admin_diagnostics(session))
     check("admin-restart-tv", session is not None and admin_maintenance(session, "restart-tv")
           and wait_restart(guest, "trt1"))
+    # Developer mode: on only with the password, key once, SSH key-only, off.
+    session = admin_session()
+    key = session is not None and admin_devmode_on(session)
+    check("devmode-on-with-password", bool(key))
+    check("devmode-key-once", bool(key) and devmode_key_gone(session, key))
+    check("devmode-ssh-key-only", bool(key) and devmode_ssh(key))
+    check("devmode-off-closes-ssh", bool(key) and admin_devmode_off(session, key))
     # IPv6 remote access: the guest gets 2001:db8:1::/64 from QEMU. The name
     # is suggested for new WireGuard devices; DynDNS runs in its sandbox and
     # reports the (here unresolvable) provider back to the console.
@@ -459,7 +505,7 @@ def run(guest):
     return steps
 
 
-PERSISTENCE_STEPS = 19
+PERSISTENCE_STEPS = 22
 # More than the console's 128 MB memory limit; content does not matter.
 LARGE_FILM = bytes(200 * 1024 * 1024)
 IN_USE = "DEDE_DATA: nothing to do: data partition in use"
@@ -534,6 +580,25 @@ def run_persistence(guest):
                               timeout=900))
     check("rollback-tv-plays-02", wait_for(guest, "rollback-02", "atv", timeout=FIRST_PICTURE_TIMEOUT,
                                            interval=6) and update_failure_reported())
+    # Start without network: the TV must come up on an own channel (05),
+    # never on an empty screen, and note when the source is back.
+    session = admin_session()
+    restarts = serial_count(IN_USE)
+    lost = serial_count("DEDE_GUARD: IPTV source unreachable")
+    back = serial_count("DEDE_GUARD: IPTV source reachable again")
+    rebooting = session is not None and request_reboot(session)
+    guest.hmp("set_link net0 off")
+    try:
+        check("offline-boot-restarts", rebooting and wait_serial_count(IN_USE, restarts + 1, timeout=900))
+        check("offline-boot-plays-own-channel",
+              wait_for(guest, "offline-boot-05", "dedefilm", timeout=FIRST_PICTURE_TIMEOUT + 180,
+                       interval=6)
+              and wait_serial_count("DEDE_GUARD: IPTV source unreachable", lost + 1, timeout=10))
+    finally:
+        guest.hmp("set_link net0 on")
+    check("offline-boot-source-back",
+          wait_serial_count("DEDE_GUARD: IPTV source reachable again", back + 1, timeout=180)
+          and wait_for(guest, "offline-boot-stays-05", "dedefilm", timeout=20))
     return steps
 
 
@@ -875,6 +940,83 @@ def admin_diagnostics(session):
     return ok
 
 
+def admin_devmode_on(session):
+    """Wrong password refused; with the right one the key page offers the
+    private key once. Returns (request id, key) or None."""
+    cookies, csrf = session
+    _, _, page, _ = admin_request("POST", "/system/devmode/on", {"csrf": csrf, "password": "falsch"}, cookies)
+    # Language-independent (the console may be in Turkish by now).
+    if 'role="alert"' not in page or 'action="/system/devmode/on"' not in page:
+        print("DEDE_E2E: devmode: wrong password was not refused", flush=True)
+        return None
+    status, location, _, _ = admin_request(
+        "POST", "/system/devmode/on", {"csrf": csrf, "password": ADMIN_PASSWORD}, cookies)
+    if status != 303 or not (location or "").startswith("/apply/") or not admin_outcome(location, cookies):
+        print(f"DEDE_E2E: devmode: switching on FAIL ({status} {location})", flush=True)
+        return None
+    request_id = location.split("/")[2].split("?")[0]
+    _, _, page, _ = admin_request("GET", location, cookies=cookies)
+    if f'action="/system/devmode/key/{request_id}"' not in page or 'class="devmode"' not in page:
+        print("DEDE_E2E: devmode: no key page or no developer bar", flush=True)
+        return None
+    status, _, key, _ = admin_request("POST", f"/system/devmode/key/{request_id}", {"csrf": csrf}, cookies)
+    ok = status == 200 and key.startswith("-----BEGIN OPENSSH PRIVATE KEY-----")
+    print(f"DEDE_E2E: devmode: on and key downloaded {'PASS' if ok else 'FAIL'}", flush=True)
+    return (request_id, key) if ok else None
+
+
+def devmode_key_gone(session, key):
+    cookies, csrf = session
+    status, location, _, _ = admin_request("POST", f"/system/devmode/key/{key[0]}", {"csrf": csrf}, cookies)
+    _, _, system, _ = admin_request("GET", "/system", cookies=cookies)
+    ok = (status == 303 and location == "/system?n=dev-key-gone"
+          and "ssh -i dede-tv-dev.key root@" in system and 'class="devmode"' in system)
+    print(f"DEDE_E2E: devmode: key offered only once {'PASS' if ok else 'FAIL'} ({status} {location})",
+          flush=True)
+    return ok
+
+
+def ssh(key, *options, command="true"):
+    """(exit status, output) of an ssh login to the guest's forwarded port."""
+    with tempfile.TemporaryDirectory() as work:
+        identity = Path(work) / "key"
+        identity.write_text(key)
+        identity.chmod(0o600)
+        result = subprocess.run(
+            ["ssh", "-i", str(identity), "-p", SSH_PORT, "-o", "BatchMode=yes",
+             "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+             "-o", "ConnectTimeout=20", "-o", "LogLevel=ERROR", *options, "root@127.0.0.1", command],
+            capture_output=True, text=True, timeout=90)
+    return result.returncode, (result.stdout + result.stderr).strip()
+
+
+def devmode_ssh(key):
+    """The key opens a root shell; a password is never asked for."""
+    deadline = time.monotonic() + 90
+    while True:
+        status, output = ssh(key[1], command="echo dede-ssh-ok; systemctl is-active dede-devmode-off.timer")
+        if status == 0 or time.monotonic() >= deadline:
+            break
+        time.sleep(5)
+    _, refused = ssh(key[1], "-o", "PubkeyAuthentication=no", "-o", "PreferredAuthentications=password")
+    ok = status == 0 and "dede-ssh-ok\nactive" in output \
+        and "Permission denied (publickey)" in refused
+    print(f"DEDE_E2E: devmode: ssh {'PASS' if ok else 'FAIL'} ({status} {output[-120:]!r} / {refused[-80:]!r})",
+          flush=True)
+    return ok
+
+
+def admin_devmode_off(session, key):
+    cookies, csrf = session
+    status, location, _, _ = admin_request("POST", "/system/devmode/off", {"csrf": csrf}, cookies)
+    ok = status == 303 and (location or "").startswith("/apply/") and admin_outcome(location, cookies)
+    _, _, system, _ = admin_request("GET", "/system", cookies=cookies)
+    closed, output = ssh(key[1])
+    ok = ok and 'class="devmode"' not in system and 'action="/system/devmode/on"' in system and closed != 0
+    print(f"DEDE_E2E: devmode: off {'PASS' if ok else 'FAIL'} ({closed} {output[-80:]!r})", flush=True)
+    return ok
+
+
 def admin_maintenance(session, action):
     cookies, csrf = session
     status, location, _, _ = admin_request("POST", f"/system/{action}", {"csrf": csrf}, cookies)
@@ -1203,6 +1345,22 @@ def wait_serial_count(needle, minimum, timeout=60):
             return False
         time.sleep(2)
     return True
+
+
+def back_to_01(guest, step):
+    """The viewer leaves 05 with "1". A key pressed in the second a film on
+    05 ends loses against the guard opening the next film (seen under
+    emulation, where a film can hang at its end); the viewer presses again."""
+    started = serial_count("DEDE_VIRTUAL: Dede Film ->")
+    wait_serial_count("DEDE_VIRTUAL: Dede Film ->", started + 1, timeout=60)
+    time.sleep(3)
+    guest.key("1", settle=0.5)
+    if wait_for(guest, step, "trt1", timeout=90):
+        return True
+    print(f"DEDE_E2E: {guest.label}: pressing 1 again (film hand-over)", flush=True)
+    time.sleep(10)
+    guest.key("1", settle=0.5)
+    return wait_for(guest, f"{step}-again", "trt1", timeout=90)
 
 
 def virtual_positions_ok(minimum, timeout=60):

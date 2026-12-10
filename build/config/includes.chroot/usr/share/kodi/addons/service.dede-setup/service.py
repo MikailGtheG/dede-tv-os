@@ -1,5 +1,7 @@
-"""Publish the administration's setup code and address to the skin."""
+"""Publish to the skin: the administration's setup code and address, and
+the guard's short notice when the internet goes away or comes back."""
 import re
+import time
 
 import xbmc
 import xbmcgui
@@ -7,6 +9,8 @@ import xbmcgui
 CODE_FILE = "/run/dede-tv-admin/setup-code"
 PORT = 8080
 HOME_WINDOW = 10000
+NOTICE_FILE = "/run/dede-tv-guard/notice"
+NOTICE_S = 10
 
 
 def read_code(path=CODE_FILE):
@@ -28,6 +32,18 @@ def address(ip):
     return f"http://{host}:{PORT}"
 
 
+def read_notice(path=NOTICE_FILE, now=None):
+    """'offline' or 'online' during the first NOTICE_S seconds after the
+    guard noted it, else ''."""
+    try:
+        with open(path, encoding="ascii") as handle:
+            kind, _, stamp = handle.read(64).strip().partition(" ")
+        since = (time.time() if now is None else now) - int(stamp)
+    except (OSError, UnicodeDecodeError, ValueError):
+        return ""
+    return kind if kind in ("offline", "online") and 0 <= since < NOTICE_S else ""
+
+
 def run():
     monitor = xbmc.Monitor()
     home = xbmcgui.Window(HOME_WINDOW)
@@ -39,10 +55,14 @@ def run():
             home.setProperty("dede.setup.url", url)
             home.setProperty("dede.setup.code", code)
             shown = (code, url)
-        if monitor.waitForAbort(3):
+        notice = read_notice()
+        if notice != home.getProperty("dede.notice"):
+            home.setProperty("dede.notice", notice)
+        if monitor.waitForAbort(1):
             break
     home.clearProperty("dede.setup.code")
     home.clearProperty("dede.setup.url")
+    home.clearProperty("dede.notice")
 
 
 if __name__ == "__main__":

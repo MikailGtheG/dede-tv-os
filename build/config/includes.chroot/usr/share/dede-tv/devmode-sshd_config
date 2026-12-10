@@ -1,0 +1,16 @@
+# Dede TV developer mode: root with the key from the console only, from
+# the networks the console itself answers (home, WireGuard, Tailscale).
+Port 22
+HostKey /etc/dede-tv/devmode/ssh_host_ed25519_key
+PidFile /run/dede-devmode/sshd.pid
+AuthorizedKeysFile /run/dede-devmode/authorized_keys
+AuthenticationMethods publickey
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitRootLogin prohibit-password
+AllowUsers root@127.0.0.0/8 root@::1 root@10.0.0.0/8 root@172.16.0.0/12 root@192.168.0.0/16 root@169.254.0.0/16 root@100.64.0.0/10 root@fc00::/7 root@fe80::/10
+UsePAM yes
+X11Forwarding no
+PrintMotd no
+Subsystem sftp /usr/lib/openssh/sftp-server

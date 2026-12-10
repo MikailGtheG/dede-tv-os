@@ -1,0 +1,14 @@
+[Unit]
+Description=Dede TV developer mode: SSH with the console's key
+After=network.target
+
+[Service]
+Type=notify
+# One host key per device, kept across restarts (installed disks).
+ExecStartPre=/bin/sh -c 'test -s /etc/dede-tv/devmode/ssh_host_ed25519_key || { install -d -m 0700 /etc/dede-tv/devmode && ssh-keygen -q -t ed25519 -N "" -f /etc/dede-tv/devmode/ssh_host_ed25519_key; }'
+ExecStartPre=/usr/sbin/sshd -t -f /usr/share/dede-tv/devmode-sshd_config
+ExecStart=/usr/sbin/sshd -D -f /usr/share/dede-tv/devmode-sshd_config
+RuntimeDirectory=sshd
+RuntimeDirectoryMode=0755
+# Stopping ends every open session too.
+KillMode=control-group

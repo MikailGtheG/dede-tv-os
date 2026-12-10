@@ -49,3 +49,5 @@ fdisk
 e2fsprogs
 # Signed updates (dede-update verifies Ed25519 signatures).
 openssl
+# Developer mode (off by default): SSH with a key from the console.
+openssh-server
