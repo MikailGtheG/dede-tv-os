@@ -103,7 +103,7 @@ jobs:
       - name: Build pinned administration console
         shell: bash
         env:
-          DEDE_WEB_SHA: b104a6bacc87e94e8422f2b7caab1354c585c435
+          DEDE_WEB_SHA: 931facd99bc4aa1dfa4e649a07592253d7d0dda5
         run: |
           set -euo pipefail
           mkdir -p /tmp/dede-web-source
@@ -141,7 +141,7 @@ jobs:
       - name: Package pinned experimental Dede TV skin
         shell: bash
         env:
-          DEDE_SKIN_SHA: 3325a636bfd2c9456f19f414b18fd7171437d608
+          DEDE_SKIN_SHA: ea5996929a2e77cf08576ced3b68bc6ec8e6e3db
           DEDE_ESTUARY_SHA: d1a1d48c3cb3722d39264ffdd8132f755ffecd27
         run: |
           set -euo pipefail
@@ -1727,6 +1727,9 @@ jobs:
             usr/local/libexec/dede-iptv-provision \
             usr/local/libexec/dede-tv-guard \
             usr/local/lib/dede-tv/dede_kodi_rpc.py \
+            usr/local/lib/dede-tv/dede_lineup.py \
+            usr/local/libexec/dede-lineup-apply \
+            etc/tmpfiles.d/dede-lineup.conf \
             etc/systemd/system/dede-tv-guard.service \
             usr/local/libexec/dede-kodi-watchdog \
             usr/local/libexec/dede-virtual-sync \

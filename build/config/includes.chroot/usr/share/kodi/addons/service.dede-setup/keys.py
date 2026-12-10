@@ -40,15 +40,16 @@ class Keys:
             self.current = item["id"]
 
     def channels(self):
-        """[(channel id, number)] of every TV channel (own ones only while offline), by number."""
-        if self.own.active:
+        """[(channel id, number)] of every TV channel but dead ones (own ones only
+        while offline), by number."""
+        if self.own.offline:
             return list(self.own.own)
         result = self.call("PVR.GetChannels", {"channelgroupid": "alltv",
                                                "properties": ["channelnumber"]}) or {}
         found = [(c["channelid"], c["channelnumber"]) for c in result.get("channels") or []
                  if isinstance(c, dict) and type(c.get("channelid")) is int
                  and type(c.get("channelnumber")) is int]
-        return sorted(found, key=lambda c: c[1])
+        return sorted((c for c in found if c[1] not in self.own.dead), key=lambda c: c[1])
 
     def handle(self, message, focused_number=""):
         if message == "select":
