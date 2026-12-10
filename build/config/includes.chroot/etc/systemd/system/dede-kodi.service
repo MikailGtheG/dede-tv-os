@@ -26,6 +26,8 @@ TTYPath=/dev/tty1
 StandardInput=tty
 StandardOutput=journal
 StandardError=journal
+# The start screen stays until Kodi draws its first picture over it.
+ExecStartPre=-+/usr/bin/plymouth quit --retain-splash
 ExecStart=/bin/sh /usr/local/bin/dede-kodi-kiosk
 Restart=always
 RestartSec=5

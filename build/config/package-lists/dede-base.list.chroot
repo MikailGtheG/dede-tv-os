@@ -53,3 +53,5 @@ e2fsprogs
 openssl
 # Developer mode (off by default): SSH with a key from the console.
 openssh-server
+# Start screen (lion and dots) instead of a black screen while starting.
+plymouth

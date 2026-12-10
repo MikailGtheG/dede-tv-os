@@ -274,6 +274,9 @@ class Guard:
             if self.last_time is None:
                 self.last_progress = now
             if not self.stalled(now, self.position_ms(playerid)):
+                # An own channel that plays again (after a film change) is
+                # a fallback candidate again.
+                self.tried.discard(self.target)
                 if self.failing:
                     log(f"channel id {self.target} recovered after {self.attempts} retries")
                 self.failing = False

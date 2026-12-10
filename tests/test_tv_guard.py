@@ -380,6 +380,19 @@ class FallbackTests(unittest.TestCase):
         self.run_for(guard_module.OPEN_GRACE_S + 30)
         self.assertEqual(self.kodi.opened()[-1], 50)
 
+    def test_own_channel_playing_again_is_a_candidate_again(self):
+        # A film change on the own channel looked like a failure; once it
+        # plays on, it must not stay excluded (the viewer's next channel
+        # choice during the outage fell back to nothing).
+        self.start(3)
+        self.until_fallback()
+        self.guard.tried.add(51)
+        for _ in range(3):
+            self.kodi.position += 2000
+            self.guard.tick()
+            self.clock.now += 2
+        self.assertNotIn(51, self.guard.tried)
+
     def test_without_own_channels_it_keeps_retrying(self):
         self.kodi.own = []
         self.start(3)

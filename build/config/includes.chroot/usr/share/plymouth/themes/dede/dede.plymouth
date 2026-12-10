@@ -1,0 +1,8 @@
+[Plymouth Theme]
+Name=Dede TV
+Description=Dede TV start screen: logo and three pulsing dots
+ModuleName=script
+
+[script]
+ImageDir=/usr/share/plymouth/themes/dede
+ScriptFile=/usr/share/plymouth/themes/dede/dede.script

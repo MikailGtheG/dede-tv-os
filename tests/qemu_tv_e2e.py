@@ -4,6 +4,7 @@
 Drives the guest only through its virtual keyboard (QEMU monitor
 "sendkey") and judges every step from real screen captures:
 
+  0. The start screen shows while the device starts
   1. TV starts by itself and shows channel 01 (no key pressed)
   2. CH+ (Page Up) twice -> 02 -> 03, CH- (Page Down) -> 02
   3. Back on live TV keeps the picture (no Kodi navigation)
@@ -54,7 +55,7 @@ import check_qemu_channel as channel_check  # noqa: E402
 from check_qemu_tv_visual import classify as stock_kodi_check, read_ppm  # noqa: E402
 
 FIRST_PICTURE_TIMEOUT = int(os.environ.get("DEDE_E2E_FIRST_PICTURE_TIMEOUT", "240"))
-TOTAL_STEPS = 72
+TOTAL_STEPS = 73
 HANG_TIMEOUT = int(os.environ.get("DEDE_E2E_HANG_TIMEOUT", "420"))
 PAUSE_FLAG = os.environ.get("DEDE_E2E_PAUSE_FLAG", "/tmp/dede-iptv-outage")
 SERIAL_LOG = os.environ.get("DEDE_E2E_SERIAL_LOG", "/dev/null")
@@ -263,6 +264,8 @@ def run(guest):
         steps.append((step, ok))
         return ok
 
+    # While the device starts, its start screen shows (not a black screen).
+    check("boot-splash-shown", saw_splash(guest))
     if not check("autostart-channel-01", wait_for(guest, "autostart", "trt1",
                                                   timeout=FIRST_PICTURE_TIMEOUT, interval=6)):
         return steps  # nothing further can be judged without a picture
@@ -389,6 +392,7 @@ def run(guest):
           continued and wait_for(guest, "virtual-next-film", "dedefilm", timeout=60))
     # Leave the channel and come back: its time must have kept running.
     before = serial_count("DEDE_CI_VIRTUAL: ok")
+    sync_to = len(serial_lines())  # channel 06 is a live stream: not counted
     guest.key("pgup")
     away = wait_for(guest, "virtual-away-06", "teskilat")
     time.sleep(25)
@@ -398,7 +402,7 @@ def run(guest):
           away and back and virtual_positions_ok(minimum=before + 1, timeout=120))
     # Own channels play files, not live streams: Kodi must not pace them by
     # the live clock (stuttering sound, sync errors of many seconds).
-    check("own-channel-sound-in-sync", own_channel_in_sync(sync_from))
+    check("own-channel-sound-in-sync", own_channel_in_sync(sync_from, sync_to))
     # P3: an own channel created and filled from the administration console.
     session = admin_session()
     check("admin-create-channel-07", session is not None and admin_create_channel(session))
@@ -520,7 +524,7 @@ def run(guest):
     return steps
 
 
-PERSISTENCE_STEPS = 22
+PERSISTENCE_STEPS = 23
 # More than the console's 128 MB memory limit; content does not matter.
 LARGE_FILM = bytes(200 * 1024 * 1024)
 IN_USE = "DEDE_DATA: nothing to do: data partition in use"
@@ -578,6 +582,16 @@ def run_persistence(guest):
     check("kept-language-turkish", wait_serial_count("DEDE_CI_LANGUAGE: Turkish", turkish + 1,
                                                      timeout=180))
     check("kept-admin-password", kept_admin_password())
+    # The data as an older image with other user numbers left it (1.0.0 ->
+    # 1.0.1 on a MacBook: Kodi could not open its home and the TV stayed
+    # black). Set up over the developer mode's SSH.
+    session = admin_session()
+    key = session is not None and admin_devmode_on(session)
+    shifted = bool(key) and ssh(key[1], command=(
+        "chown -R 4242:4242 /home/dede && chown -R 4243:4242 /srv/dede-tv/media"
+        " && find /etc/dede-tv ! -gid 0 -exec chgrp -h 4242 {} + && echo shifted"))[1].endswith("shifted")
+    if key:
+        admin_devmode_off(session, key)
     # Signed A/B update from the console, then a broken one whose TV never
     # comes up: the TV must come back on the working image by itself.
     offer_update("good")
@@ -587,6 +601,8 @@ def run_persistence(guest):
           and serial_contains("DEDE_UPDATE: slot a confirmed", timeout=900))
     check("update-kept-channel-02", wait_for(guest, "update-02", "atv", timeout=FIRST_PICTURE_TIMEOUT,
                                              interval=6) and kept_admin_password())
+    check("update-repairs-old-user-numbers", shifted
+          and serial_contains("DEDE_OWNERS: /home/dede now dede:dede", timeout=10))
     offer_update("broken")
     check("broken-update-found", update_offered("0.0.2-ci.broken"))
     check("broken-update-rolled-back", install_update()
@@ -1256,6 +1272,48 @@ def live_picture(session, guest):
             and all(size == (640, 360) for size in sizes) and first[2] != second[2])
 
 
+def is_splash(path):
+    """Dede TV's start screen: dark anthracite corners, the light lion in the
+    middle and the gold dots below."""
+    width, height, pixels = read_ppm(path)
+
+    def rgb(fx, fy):
+        at = (int(fy * height) * width + int(fx * width)) * 3
+        return pixels[at:at + 3]
+
+    corners = [rgb(x, y) for x in (0.03, 0.97) for y in (0.03, 0.97)]
+    dark = all(10 <= c <= 30 for pixel in corners for c in pixel)
+    light = sum(1 for x in range(400, 601, 4) for y in range(250, 401, 4)
+                if min(rgb(x / 1000, y / 1000)) > 180)
+    return dark and light >= 40
+
+
+def saw_splash(guest, timeout=150):
+    """Watch the start until the splash shows, or the TV picture comes first.
+    The CI step watches the first minute of the start already."""
+    seen = os.environ.get("DEDE_E2E_SPLASH_SEEN", "")
+    if seen and Path(seen).is_file():
+        print(f"DEDE_E2E: {guest.label}: PASS boot splash (seen while starting)", flush=True)
+        log_preview(guest, Path(seen), "boot-splash")
+        return True
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        path = guest.capture("boot-splash")
+        try:
+            if is_splash(path):
+                print(f"DEDE_E2E: {guest.label}: PASS boot splash", flush=True)
+                log_preview(guest, path, "boot-splash")
+                return True
+            if judge(path, "trt1", "fullscreen")[0]:
+                break
+        finally:
+            path.unlink(missing_ok=True)
+            guest.shots -= 1
+        time.sleep(2)
+    print(f"DEDE_E2E: {guest.label}: FAIL boot splash not seen", flush=True)
+    return False
+
+
 def serial_lines():
     try:
         return Path(SERIAL_LOG).read_bytes().decode("utf-8", "replace").splitlines()
@@ -1263,9 +1321,10 @@ def serial_lines():
         return []
 
 
-def own_channel_in_sync(start):
-    """No "large audio sync error" of more than 5 s since line `start`."""
-    errors = [float(m.group(1)) for line in serial_lines()[start:]
+def own_channel_in_sync(start, end):
+    """No "large audio sync error" of more than 5 s between the serial lines
+    `start` and `end` (channel 05 only)."""
+    errors = [float(m.group(1)) for line in serial_lines()[start:end]
               for m in [re.search(r"large audio sync error: (-?[0-9.]+)", line)] if m]
     big = [e for e in errors if abs(e) > 5000]
     print(f"DEDE_E2E: own channel sync errors {len(errors)}, of more than 5 s: {big[:5]}", flush=True)
