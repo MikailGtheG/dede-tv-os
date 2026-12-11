@@ -636,6 +636,10 @@ jobs:
           mkdir -p config/includes.chroot/etc/systemd/system/dede-media.service.d
           printf '[Service]\nEnvironment=DEDE_MEDIA_BUSY=2 DEDE_MEDIA_SETTLE_S=15 DEDE_MEDIA_SCAN_S=15\nCPUSchedulingPolicy=other\n' \
             > config/includes.chroot/etc/systemd/system/dede-media.service.d/ci.conf
+          # Same for the camera module, which the E2E switches on.
+          mkdir -p config/includes.chroot/etc/systemd/system/dede-camera.service.d
+          printf '[Service]\nNice=0\n' \
+            > config/includes.chroot/etc/systemd/system/dede-camera.service.d/ci.conf
           # CI-only local 24/7 channel "Dede Film" (05): three 40 s test films.
           python3 "$GITHUB_WORKSPACE/tests/iptv/render_test_films.py" \
             config/includes.chroot/srv/dede-tv/media/film
@@ -1327,7 +1331,7 @@ jobs:
             status=$?
             # Always show the guest timeline (any later check may fail first).
             echo "::group::$mode guest TV timeline"
-            grep -aE 'DEDE_CI_KODI:|DEDE_GUARD:|DEDE_AUTOPLAY:|DEDE_WATCHDOG:|DEDE_CI_HANG:|DEDE_CI_CRASH: (channel|kodi)|DEDE_CI_VIRTUAL:|DEDE_MEDIA:|NRestarts' \
+            grep -aE 'DEDE_CI_KODI:|DEDE_GUARD:|DEDE_AUTOPLAY:|DEDE_WATCHDOG:|DEDE_CI_HANG:|DEDE_CI_CRASH: (channel|kodi)|DEDE_CI_VIRTUAL:|DEDE_MEDIA:|DEDE_CAMERA:|dede-camera|python3\[[0-9]+\]: ([A-Za-z]+Error|Traceback)|NRestarts' \
               "boot-logs/$mode.log" \
               | grep -avE 'timeout waiting for (buffer|render)|stream stalled|checker error' || true
             grep -a 'DEDE_CI_ADMIN_RESTART' "boot-logs/$mode.log" || true

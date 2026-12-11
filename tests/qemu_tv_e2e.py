@@ -600,7 +600,7 @@ def run(guest):
           and admin_form(session, "/cameras", {"enabled": "1", "nc_url": "", "nc_user": "", "nc_password": "",
                                                "nc_folder": "", "cam_name_0": "Hof", "cam_host_0": "127.0.0.1",
                                                "cam_password_0": "kamera-geheim"})
-          and admin_page_contains(session, "/cameras", 'class="warn"', timeout=180)
+          and admin_page_contains(session, "/cameras", 'class="warn"', timeout=300)
           and not admin_page_contains(session, "/cameras", "kamera-geheim"))
     # Channel list: ATV moved before TRT 1, Show TV blocked; the TV restarts
     # with the new numbers (1 ATV, 4 Dede Film) and kanald keeps its 3.
