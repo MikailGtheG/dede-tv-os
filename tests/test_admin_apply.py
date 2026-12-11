@@ -232,7 +232,12 @@ class ApplyTests(unittest.TestCase):
 
     def test_camera_module_keeps_secrets_from_the_console(self):
         (self.tmp / "etc").mkdir(exist_ok=True)
-        self.assertTrue(self.send(self.cameras())["ok"])
+        old_umask = os.umask(0o077)  # as in dede-admin-apply.service
+        try:
+            self.assertTrue(self.send(self.cameras())["ok"])
+        finally:
+            os.umask(old_umask)
+        self.assertEqual((self.tmp / "etc" / "cameras.json").stat().st_mode & 0o777, 0o640)
         secret = json.loads((self.tmp / "etc" / "cameras.json").read_text())
         public = (self.tmp / "etc" / "cameras-public.json").read_text()
         self.assertEqual(secret["cameras"][0]["password"], "geheim")

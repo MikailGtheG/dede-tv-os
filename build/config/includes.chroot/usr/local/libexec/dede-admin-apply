@@ -1058,6 +1058,8 @@ def write_camera_secrets(text):
             os.chown(temp, 0, grp.getgrnam("dede-cam").gr_gid)
         except (KeyError, PermissionError):
             pass
+        # The unit's UMask=0077 drops the group bit at creation.
+        os.chmod(temp, 0o640)
         os.replace(temp, path)
     except BaseException:
         temp.unlink(missing_ok=True)
