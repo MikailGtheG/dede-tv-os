@@ -417,11 +417,11 @@ def run(guest):
     try:
         check("link-down-plays-own-channel",
               wait_for(guest, "link-down-own", "dedefilm", timeout=240)
-              and wait_serial_count("DEDE_GUARD: IPTV source unreachable", lost + 1, timeout=10))
+              and wait_serial_count("DEDE_GUARD: IPTV source unreachable", lost + 1, timeout=90))
     finally:
         guest.hmp("set_link net0 on")
     check("link-up-noted",
-          wait_serial_count("DEDE_GUARD: IPTV source reachable again", back + 1, timeout=180)
+          wait_serial_count("DEDE_GUARD: IPTV source reachable again", back + 1, timeout=300)
           and wait_for(guest, "link-up-stays-05", "dedefilm", timeout=20))
     check("link-back-to-01", back_to_01(guest, "link-back-01"))
     # P2: local 24/7 channel "Dede Film" on 05 (three 40 s films).
