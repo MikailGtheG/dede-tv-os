@@ -55,7 +55,9 @@ class ApplyTests(unittest.TestCase):
                "DEDE_VERSION_FILE": str(self.tmp / "version"),
                "DEDE_DEVMODE_RUN": str(self.tmp / "devmode"),
                "DEDE_AUDIO_CONFIG": str(self.tmp / "etc" / "audio.conf"),
-               "DEDE_SSH_KEYGEN": str(self.fake_keygen())}
+               "DEDE_SSH_KEYGEN": str(self.fake_keygen()),
+               "DEDE_LINEUP": str(self.tmp / "etc" / "lineup.json"),
+               "DEDE_LINEUP_DIR": str(self.tmp / "lineup")}
         old = {k: os.environ.get(k) for k in env}
         os.environ.update(env)
         self.addCleanup(lambda: [os.environ.pop(k) if v is None else os.environ.__setitem__(k, v)
@@ -189,6 +191,37 @@ class ApplyTests(unittest.TestCase):
         (self.state / "requests" / f"{rid}.json").write_text(json.dumps(body))
         self.apply.main()
         return json.loads((self.state / "results" / f"{rid}.json").read_text())
+
+    def send(self, body):
+        rid = "e" * 32
+        (self.state / "requests" / f"{rid}.json").write_text(json.dumps({"id": rid, **body}))
+        self.apply.main()
+        return json.loads((self.state / "results" / f"{rid}.json").read_text())
+
+    def test_lineup_is_written_and_restarts_the_tv(self):
+        order = ["own:Kara Murat TV", "iptv:trt1.tr", "iptv:kanal7.tr"]
+        self.assertTrue(self.send({"kind": "lineup", "order": order, "blocked": ["iptv:kanal7.tr"]})["ok"])
+        path = self.tmp / "etc" / "lineup.json"
+        self.assertEqual(json.loads(path.read_text()), {"order": order, "blocked": ["iptv:kanal7.tr"]})
+        self.assertEqual(path.stat().st_mode & 0o777, 0o640)
+        self.assertTrue(self.restarted.exists())
+
+    def test_invalid_lineup_requests(self):
+        for body in ({"order": ["x:1"], "blocked": []}, {"order": "iptv:a", "blocked": []},
+                     {"order": ["iptv:a", "iptv:a"], "blocked": []}, {"order": ["iptv:\n"], "blocked": []},
+                     {"order": [], "blocked": [], "more": 1}, {"order": []}):
+            self.assertEqual(self.send({"kind": "lineup", **body})["error"], "bad-request", body)
+        self.assertFalse((self.tmp / "etc" / "lineup.json").exists())
+
+    def test_dead_channel_released(self):
+        (self.tmp / "lineup").mkdir()
+        dead = self.tmp / "lineup" / "dead.json"
+        dead.write_text(json.dumps({"iptv:a": 1, "iptv:b": 2}))
+        self.assertTrue(self.send({"kind": "dead-release", "key": "iptv:a"})["ok"])
+        self.assertEqual(json.loads(dead.read_text()), {"iptv:b": 2})
+        self.assertTrue(self.send({"kind": "dead-release", "key": "iptv:zzz"})["ok"])
+        self.assertEqual(self.send({"kind": "dead-release", "key": "../x"})["error"], "bad-request")
+        self.assertFalse(self.restarted.exists())
 
     def test_language_is_written_and_restarts_only_on_change(self):
         ui = self.tmp / "etc" / "ui.conf"

@@ -218,3 +218,7 @@ fi
 # and Kodi's channel list. Non-fatal and time-bounded for the TV start.
 /usr/bin/python3 /usr/local/libexec/dede-virtual-sync ||
   echo "Local channels not applied" >&2
+
+# Channel order and blocked channels (/etc/dede-tv/lineup.json) for both lists.
+/usr/bin/python3 /usr/local/libexec/dede-lineup-apply ||
+  echo "Channel line-up not applied" >&2
