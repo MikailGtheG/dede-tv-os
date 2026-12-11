@@ -45,8 +45,12 @@ import socket
 import uuid
 from typing import Callable, Iterator
 
-from Crypto.Cipher import AES
-from Crypto.Util.Padding import unpad
+try:  # Debian ships PyCryptodome as Cryptodome
+    from Cryptodome.Cipher import AES
+    from Cryptodome.Util.Padding import unpad
+except ImportError:
+    from Crypto.Cipher import AES
+    from Crypto.Util.Padding import unpad
 
 CLIENT_BOUNDARY = b"--client-stream-boundary--"
 DEFAULT_DEVICE_BOUNDARY = b"--device-stream-boundary--"

@@ -41,7 +41,10 @@ import threading
 import time
 
 import requests
-from Crypto.Cipher import AES
+try:  # Debian ships PyCryptodome as Cryptodome
+    from Cryptodome.Cipher import AES
+except ImportError:
+    from Crypto.Cipher import AES
 
 try:
     import urllib3
