@@ -632,10 +632,10 @@ jobs:
           printf 'gdb\n' > config/package-lists/dede-ci-debug.list.chroot
           # CI-only: the QEMU guest (no KVM) is always busy, so the film
           # optimiser must not wait for quiet times and gets normal CPU
-          # priority and weight (SCHED_IDLE or CPUWeight=1 barely run there);
-          # short waits fit the E2E.
+          # priority (SCHED_IDLE never runs there); CPUWeight=1 stays, so it
+          # does not slow the TV checks, and the E2E waits long enough.
           mkdir -p config/includes.chroot/etc/systemd/system/dede-media.service.d
-          printf '[Service]\nEnvironment=DEDE_MEDIA_BUSY=2 DEDE_MEDIA_SETTLE_S=15 DEDE_MEDIA_SCAN_S=15\nCPUSchedulingPolicy=other\nCPUWeight=100\nIOWeight=100\nIOSchedulingClass=best-effort\n' \
+          printf '[Service]\nEnvironment=DEDE_MEDIA_BUSY=2 DEDE_MEDIA_SETTLE_S=15 DEDE_MEDIA_SCAN_S=15\nCPUSchedulingPolicy=other\n' \
             > config/includes.chroot/etc/systemd/system/dede-media.service.d/ci.conf
           # Same for the camera module, which the E2E switches on.
           mkdir -p config/includes.chroot/etc/systemd/system/dede-camera.service.d
@@ -1174,7 +1174,7 @@ jobs:
             # logged ActiveAE::InitSink errors. Provide emulated Intel HDA with
             # a silent host backend (no host sound server required).
             set +e
-            timeout --signal=TERM --kill-after=5s 3000s \
+            timeout --signal=TERM --kill-after=5s 3600s \
               qemu-system-x86_64 -accel tcg -machine q35 -m 2048 -smp 2 \
               -display none -vga none -device VGA,id=video0 \
               -audiodev none,id=ci_audio \
@@ -1526,7 +1526,7 @@ jobs:
           cp "$vars" boot-logs/stick-vars.fd
           monitor="$PWD/boot-logs/stick.monitor.sock"
           set +e
-          timeout --signal=TERM --kill-after=5s 3000s \
+          timeout --signal=TERM --kill-after=5s 3600s \
             qemu-system-x86_64 -accel tcg -machine q35 -m 2048 -smp 2 \
             -display none -vga std \
             -nic "user,id=net0,model=e1000e,hostfwd=tcp:127.0.0.1:18084-:8080" \

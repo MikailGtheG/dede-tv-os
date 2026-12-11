@@ -586,7 +586,7 @@ def run(guest):
           and admin_upload(session, film=quiet_vp9_film(), name="Kurz Film.webm")
           and wait_restart(guest, "kanald"))
     check("films-optimized", session is not None
-          and admin_page_contains(session, "/channels/7", "Kurz Film.mkv", timeout=900)
+          and admin_page_contains(session, "/channels/7", "Kurz Film.mkv", timeout=1500)
           and admin_page_contains(session, "/channels", 'role="status">2 / 2 ', timeout=600))
     # Viewing statistics: the time each channel ran, and the log as CSV.
     session = admin_session()
