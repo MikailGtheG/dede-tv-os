@@ -632,9 +632,10 @@ jobs:
           printf 'gdb\n' > config/package-lists/dede-ci-debug.list.chroot
           # CI-only: the QEMU guest (no KVM) is always busy, so the film
           # optimiser must not wait for quiet times and gets normal CPU
-          # priority (SCHED_IDLE never runs there); short waits fit the E2E.
+          # priority and weight (SCHED_IDLE or CPUWeight=1 barely run there);
+          # short waits fit the E2E.
           mkdir -p config/includes.chroot/etc/systemd/system/dede-media.service.d
-          printf '[Service]\nEnvironment=DEDE_MEDIA_BUSY=2 DEDE_MEDIA_SETTLE_S=15 DEDE_MEDIA_SCAN_S=15\nCPUSchedulingPolicy=other\n' \
+          printf '[Service]\nEnvironment=DEDE_MEDIA_BUSY=2 DEDE_MEDIA_SETTLE_S=15 DEDE_MEDIA_SCAN_S=15\nCPUSchedulingPolicy=other\nCPUWeight=100\nIOWeight=100\nIOSchedulingClass=best-effort\n' \
             > config/includes.chroot/etc/systemd/system/dede-media.service.d/ci.conf
           # Same for the camera module, which the E2E switches on.
           mkdir -p config/includes.chroot/etc/systemd/system/dede-camera.service.d
