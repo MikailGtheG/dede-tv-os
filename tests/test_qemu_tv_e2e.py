@@ -21,6 +21,8 @@ e2e = importlib.util.module_from_spec(spec)
 loader.exec_module(e2e)
 
 ORDER = ["trt1", "atv", "kanald", "showtv", "dedefilm", "teskilat"]
+NAMES = {"trt1": "TRT 1", "atv": "ATV", "kanald": "Kanal D", "showtv": "Show TV",
+         "dedefilm": "Dede Film", "teskilat": "Teşkilat TV", "offline": "Test Offline"}
 W, H = 640, 400
 
 
@@ -105,10 +107,28 @@ class FakeAdmin(BaseHTTPRequestHandler):
             if self.path == "/apply/" + "5" * 32 + "?back=/remote" and state.get("peer"):
                 return self.reply(200, '<p role="status">Fertig</p><svg class="qr"></svg>'
                                        f'<pre class="config">{state["peer"]}</pre>')
+            if self.path == "/lineup":
+                return self.reply(200, lineup_page(state["tv"], *state["tv"].lineup_draft()))
+            if self.path == "/stats" and state["broken"] != "no-stats":
+                return self.reply(200, "<tr><td>TRT 1</td><td>0:12</td></tr>")
+            if self.path == "/stats/viewing.csv" and state["broken"] != "no-stats":
+                return self.reply(200, "start,start_utc,seconds,number,key,name\n1,x,300,1,iptv:trt1.dede.test,TRT 1\n")
+            if self.path == "/cameras":
+                saved = state.get("camera_password")
+                if not saved or state["broken"] == "camera-silent":
+                    return self.reply(200, "<p>Noch kein Bericht</p>")
+                leak = saved if state["broken"] == "camera-leak" else ""
+                return self.reply(200, f'<strong class="warn">Kamera nicht erreichbar</strong>{leak}')
             if self.path == "/channels":
-                return self.reply(200, " ".join(state["channels"]))
+                ready = '<p class="msg ok" role="status">2 / 2 film hazır</p>' if state.get("optimized") else ""
+                return self.reply(200, " ".join(state["channels"]) + ready)
             if self.path == "/channels/7":
-                return self.reply(200, " ".join(state["films"]))
+                page = " ".join(state["films"])
+                if state.get("optimizing"):
+                    # Converted in the background: shown as .mkv from the next look on.
+                    state["films"] = [f.replace("Kurz Film.webm", "Kurz Film.mkv") for f in state["films"]]
+                    state["optimized"] = True
+                return self.reply(200, page)
             if self.path == "/controls":
                 return self.reply(200, '<input type="radio" name="output" value="auto" checked>'
                                        '<input type="radio" name="output" value="internal">')
@@ -163,6 +183,13 @@ def _signed_in_post(self, state, body):
         if state["broken"] != "restore-ignored":
             state["on_apply"]()
         return self.reply(303, location="/apply/" + "f" * 32 + "?back=/system")
+    # Built here, so the default upload (this very file) does not contain it.
+    vp9 = 'name="film"; filename="{}.webm"'.format("Kurz Film").encode()
+    if self.path == "/channels/7/upload" and vp9 in body:
+        state["films"].append("Kurz Film.webm")
+        state["optimizing"] = state["broken"] != "not-optimized"
+        state["on_apply"]()
+        return self.reply(303, location="/apply/" + "9" * 31 + "8" + "?back=/channels/7")
     if self.path == "/channels/7/upload":
         ok = f'name="csrf"\r\n\r\n{"c" * 64}'.encode() in body and 'filename="Ders Üçgen.mkv"'.encode() in body
         if not ok or state["broken"] == "admin-upload-fails":
@@ -214,6 +241,30 @@ def _signed_in_post(self, state, body):
     if self.path == "/controls/volume" and form.get("max", "").isdigit():
         state["on_volume"](int(form["max"]))
         return self.reply(303, location="/apply/" + "b" * 32 + "?back=/controls")
+    if self.path == "/lineup":
+        tv = state["tv"]
+        listed = tv.lineup_keys()
+        order = [listed[int(i)] for i in form.get("order", "").split(",") if i]
+        blocked = {listed[int(i)] for i in form.get("blocked", "").split(",") if i}
+        if form.get("release"):
+            if state["broken"] != "release-ignored":
+                tv.dead.discard(listed[int(form["release"])])
+            return self.reply(303, location="/apply/" + "e" * 31 + "4" + "?back=/lineup")
+        act, _, row = form.get("act", "").partition(":")
+        if act == "save":
+            if state["broken"] != "lineup-ignored":
+                tv.save_lineup(order, blocked)
+                state["on_apply"]()
+            return self.reply(303, location="/apply/" + "e" * 31 + "5" + "?back=/lineup")
+        row = int(row)
+        if act == "up" and row > 0:
+            order[row - 1], order[row] = order[row], order[row - 1]
+        elif act == "toggle":
+            blocked ^= {order[row]}
+        return self.reply(200, lineup_page(tv, order, blocked))
+    if self.path == "/cameras" and form.get("enabled") == "1":
+        state["camera_password"] = form.get("cam_password_0")
+        return self.reply(303, location="/apply/" + "e" * 31 + "6" + "?back=/cameras")
     if self.path == "/system/measure":
         state["measured"] = state["broken"] != "no-measurement"
         return self.reply(303, location="/apply/" + "6" * 32 + "?back=/system")
@@ -257,6 +308,17 @@ def _signed_in_post(self, state, body):
 FakeAdmin.signed_in_post = _signed_in_post
 
 
+def lineup_page(tv, order, blocked):
+    """The console's channel list: rows in draft order, positions as values."""
+    listed = tv.lineup_keys()
+    rows = "".join(f'<div class="row film"><span class="title">{NAMES[k]}<span class="size">x</span>'
+                   + (f'<button name="release" value="{listed.index(k)}">' if k in tv.dead else "")
+                   + "</span></div>" for k in order)
+    return (f'<input type="hidden" name="order" value="{",".join(str(listed.index(k)) for k in order)}">'
+            f'<input type="hidden" name="blocked" value="{",".join(sorted(str(listed.index(k)) for k in blocked))}">'
+            + rows)
+
+
 class FakeTv:
     """Minimal model of the intended TV behaviour, optionally broken."""
 
@@ -294,6 +356,21 @@ class FakeTv:
         self.splash_frames = 0
         self.list_idle = 0
         self.opening = False
+        self.dead = set()
+        self.lineup = None
+        self.numbers = {"1": 0, "2": 1, "3": 2, "4": 3, "5": 4, "6": 5}
+
+    def lineup_keys(self):
+        """The TV's own list: by number, blocked ones in their place."""
+        return list(self.lineup[0]) if self.lineup else ORDER + ["offline"]
+
+    def lineup_draft(self):
+        return self.lineup_keys(), set(self.lineup[1]) if self.lineup else set()
+
+    def save_lineup(self, order, blocked):
+        self.lineup = (order, blocked)
+        shown = [k for k in order if k not in blocked and k in ORDER]
+        self.numbers = {str(n): ORDER.index(k) for n, k in enumerate(shown, 1)}
 
     def serial_line(self, line):
         if self.serial:
@@ -409,17 +486,25 @@ class FakeTv:
             if self.entry == "07":
                 self.entry, self.custom = "", self.custom_ready
                 return
-            numbers = {"1": 0, "2": 1, "3": 2, "4": 3, "5": 4, "6": 5}
+            numbers = self.numbers
             if self.entry.lstrip("0") in numbers:
                 self.index, self.entry, self.custom = numbers[self.entry.lstrip("0")], "", False
                 self.opening = False
             elif self.entry == "92":
                 self.entry, self.opening = "", True
             elif self.entry == "90":
-                self.entry, self.home = "", True
-                if self.serial:
-                    with open(self.serial, "a") as log:
-                        log.write("DEDE_GUARD: channel id 7 not playing (external stream unavailable)\n")
+                self.entry = ""
+                if "offline" in self.dead:
+                    self.serial_line("DEDE_CI_KODI: log| DEDE_KEYS: no channel 90")
+                    return
+                self.serial_line("DEDE_CI_KODI: log| DEDE_KEYS: channel 90")
+                self.serial_line("DEDE_GUARD: channel id 7 not playing (external stream unavailable)")
+                if self.broken == "dead-not-skipped":
+                    self.home = True
+                    return
+                self.dead.add("offline")
+                self.serial_line("DEDE_GUARD: channel 90 dead, skipped until it answers again")
+                self.serial_line("DEDE_GUARD: switching to channel 91")
 
     def source_tick(self):
         """The guard's view of the IPTV source; also runs while the E2E
@@ -799,14 +884,36 @@ class E2ESelfTest(unittest.TestCase):
         self.assertTrue(steps["number-6-switches"])
         self.assertFalse(steps["crash-restart-resumes-06"])
 
-    def test_kodi_dialog_on_dead_channel_is_caught(self):
-        steps = dict(self.run_against(FakeTv(broken="dialog-on-dead")))
-        self.assertTrue(steps["crash-restart-resumes-06"])
-        self.assertFalse(steps["dead-channel-shows-home"])
+    def test_dead_channel_kept_is_caught(self):
+        steps = dict(self.run_against(FakeTv(broken="dead-not-skipped")))
+        self.assertTrue(steps["guard-detects-unavailable"])
+        self.assertFalse(steps["dead-channel-switches-to-next"])
 
-    def test_empty_home_list_is_caught(self):
-        steps = dict(self.run_against(FakeTv(broken="home-list-empty")))
-        self.assertFalse(steps["home-list-plays-01"])
+    def test_release_that_does_nothing_is_caught(self):
+        steps = dict(self.run_against(FakeTv(broken="release-ignored")))
+        self.assertTrue(steps["dead-channel-number-skipped"])
+        self.assertFalse(steps["released-channel-chosen-again"])
+
+    def test_films_left_as_uploaded_are_caught(self):
+        steps = dict(self.run_against(FakeTv(broken="not-optimized")))
+        self.assertTrue(steps["film-upload-webm"])
+        self.assertFalse(steps["films-optimized"])
+
+    def test_missing_statistics_are_caught(self):
+        steps = dict(self.run_against(FakeTv(broken="no-stats")))
+        self.assertFalse(steps["stats-records-viewing"])
+        self.assertTrue(steps["lineup-saved"])
+
+    def test_silent_or_leaking_camera_module_is_caught(self):
+        for broken in ("camera-silent", "camera-leak"):
+            steps = dict(self.run_against(FakeTv(broken=broken)))
+            self.assertFalse(steps["camera-module-reports"], broken)
+            self.assertTrue(steps["lineup-saved"], broken)
+
+    def test_ignored_lineup_is_caught(self):
+        steps = dict(self.run_against(FakeTv(broken="lineup-ignored")))
+        self.assertFalse(steps["lineup-saved"] and steps["lineup-new-numbers"])
+        self.assertTrue(steps["lineup-3-kanald"])
 
     def test_list_that_never_closes_is_caught(self):
         steps = dict(self.run_against(FakeTv(broken="list-stays-open")))

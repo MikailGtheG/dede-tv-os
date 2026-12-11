@@ -1,0 +1,4 @@
+Vendored from https://github.com/freeKC/tapo-v4-protocol (MIT, see LICENSE),
+commit 33f8008393a133412498f35cfda9d28d49ee2b2e; only the AES imports also
+try the Cryptodome name, under which Debian ships PyCryptodome.
+Used by dede-camera-backup to read Tapo cameras' SD cards on the LAN.

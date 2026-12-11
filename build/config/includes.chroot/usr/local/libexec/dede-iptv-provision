@@ -11,11 +11,18 @@ The helper writes Kodi 21's per-instance settings file for pvr.iptvsimple
 on every kiosk start, so a changed source takes effect after a Kodi restart
 without reinstalling. Without a config file, existing Kodi state is left
 untouched. Exit status 0 = unchanged/written, 1 = rejected config.
+
+The playlist is fetched here and kept as a private copy (the last good one
+when the internet is gone), so dede-lineup-apply can number and filter it;
+Kodi then reads the result from disk. Without any copy of this source Kodi
+fetches the playlist itself as before.
 """
+import hashlib
 import os
 import stat
 import sys
 import tempfile
+import urllib.request
 from pathlib import Path
 from xml.sax.saxutils import escape
 
@@ -23,6 +30,12 @@ CONFIG = Path(os.environ.get("DEDE_IPTV_CONFIG", "/etc/dede-tv/iptv.conf"))
 HOME = Path(os.environ.get("HOME", "/home/dede"))
 TARGET_DIR = HOME / ".kodi" / "userdata" / "addon_data" / "pvr.iptvsimple"
 TARGET = TARGET_DIR / "instance-settings-1.xml"
+DATA = HOME / ".local" / "share" / "dede-tv"
+SOURCE_COPY = DATA / "iptv-source.m3u"
+SOURCE_ID = DATA / "iptv-source.id"
+PLAYLIST = DATA / "iptv.m3u"
+FETCH_TIMEOUT_S = 8
+MAX_PLAYLIST = 4 * 1024 * 1024
 MAX_CONFIG = 16 * 1024
 MAX_URL = 2048
 KEYS = {"M3U_URL", "EPG_URL"}
@@ -82,13 +95,39 @@ def validate_url(value, key):
     return value
 
 
-def render(values):
+def source_id(url):
+    return hashlib.sha256(url.encode()).hexdigest()
+
+
+def fetch_copy(url, timeout=FETCH_TIMEOUT_S):
+    """Keeps a private copy of the playlist; True if a copy of this source
+    exists afterwards (fresh, or the last good one)."""
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as reply:
+            data = reply.read(MAX_PLAYLIST + 1)
+        if len(data) > MAX_PLAYLIST or not data.lstrip(b"\xef\xbb\xbf \t\r\n").startswith(b"#EXTM3U"):
+            raise ValueError("not an M3U playlist")
+        text = data.decode("utf-8", errors="replace")
+        ensure_private_dir(DATA)
+        write_atomic(text, SOURCE_COPY)
+        write_atomic(source_id(url) + "\n", SOURCE_ID)
+        print("DEDE_IPTV: playlist fetched")
+        return True
+    except (OSError, ValueError) as error:
+        print(f"DEDE_IPTV: playlist not fetched ({type(error).__name__})", file=sys.stderr)
+    try:
+        return SOURCE_ID.read_text(encoding="ascii").strip() == source_id(url) and SOURCE_COPY.is_file()
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
+def render(values, local=False):
+    source = [("m3uPathType", "0"), ("m3uPath", str(PLAYLIST)), ("m3uCache", "false")] if local \
+        else [("m3uPathType", "1"), ("m3uUrl", values["M3U_URL"]), ("m3uCache", "true")]
     settings = [
         ("kodi_addon_instance_name", "Dede TV"),
         ("kodi_addon_instance_enabled", "true"),
-        ("m3uPathType", "1"),
-        ("m3uUrl", values["M3U_URL"]),
-        ("m3uCache", "true"),
+        *source,
         # Channel numbers come from tvg-chno, matching the admin's line-up.
         ("numberByOrder", "false"),
     ]
@@ -135,7 +174,7 @@ def main():
         if values is None:
             print("DEDE_IPTV: no IPTV source configured")
             return 0
-        changed = write_atomic(render(values))
+        changed = write_atomic(render(values, local=fetch_copy(values["M3U_URL"])))
     except ConfigError as error:
         # Never echo URLs: they often carry subscriber credentials.
         print(f"DEDE_IPTV: IPTV source rejected: {error}", file=sys.stderr)

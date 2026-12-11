@@ -127,7 +127,7 @@ def run():
         if notice != home.getProperty("dede.notice"):
             home.setProperty("dede.notice", notice)
         try:
-            own.update(offline.read_offline(NOTICE_FILE))
+            own.update(offline.read_offline(NOTICE_FILE), offline.read_dead())
         except (OSError, ValueError, TypeError, AttributeError) as error:
             xbmc.log(f"DEDE_OFFLINE: {type(error).__name__}", xbmc.LOGWARNING)
         if xbmc.getCondVisibility(f"Window.IsActive(pvrosdchannels) + System.IdleTime({LIST_IDLE_S})"):

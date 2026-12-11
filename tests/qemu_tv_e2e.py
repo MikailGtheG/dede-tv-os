@@ -55,7 +55,7 @@ import check_qemu_channel as channel_check  # noqa: E402
 from check_qemu_tv_visual import classify as stock_kodi_check, read_ppm  # noqa: E402
 
 FIRST_PICTURE_TIMEOUT = int(os.environ.get("DEDE_E2E_FIRST_PICTURE_TIMEOUT", "240"))
-TOTAL_STEPS = 80
+TOTAL_STEPS = 90
 HANG_TIMEOUT = int(os.environ.get("DEDE_E2E_HANG_TIMEOUT", "420"))
 PAUSE_FLAG = os.environ.get("DEDE_E2E_PAUSE_FLAG", "/tmp/dede-iptv-outage")
 SERIAL_LOG = os.environ.get("DEDE_E2E_SERIAL_LOG", "/dev/null")
@@ -315,16 +315,41 @@ def run(guest):
     # simulation). Kodi must restart and return to the last channel alone.
     if not check("crash-restart-resumes-06", wait_restart(guest, "teskilat")):
         return steps
-    # State C: a dead channel (90 answers 404) must end on the Dede
-    # no-picture screen, never on a Kodi dialog, and the remote stays usable.
+    # A dead channel (90 answers 404 while the source answers) is noted as
+    # dead and left for the next channel at once (91, frozen). The remote
+    # works from there; 90 is skipped from then on, until it is released in
+    # the console.
+    time.sleep(6)
+    chosen = serial_count("DEDE_KEYS: channel 90")
+    guest.key("9", settle=0.3)
+    guest.key("0", settle=1)
+    check("guard-detects-unavailable", serial_contains(
+        "DEDE_GUARD: channel id", "external stream unavailable", timeout=90))
+    check("dead-channel-switches-to-next",
+          serial_contains("DEDE_GUARD: channel 90 dead", timeout=60)
+          and serial_contains("DEDE_GUARD: switching to channel 91", timeout=10))
+    time.sleep(4)
+    guest.key("1", settle=1)
+    check("number-1-after-dead-channel", wait_for(guest, "after-dead-01", "trt1"))
     time.sleep(6)
     guest.key("9", settle=0.3)
     guest.key("0", settle=1)
-    check("dead-channel-shows-home", wait_for(guest, "dead-90", None, mode="home", timeout=90))
-    check("guard-detects-unavailable", serial_contains(
-        "DEDE_GUARD: channel id", "external stream unavailable", timeout=30))
-    guest.key("ret", settle=1)
-    check("home-list-plays-01", wait_for(guest, "home-ok-01", "trt1"))
+    check("dead-channel-number-skipped", serial_contains("DEDE_KEYS: no channel 90", timeout=20)
+          and wait_for(guest, "dead-skipped-01", "trt1", timeout=15)
+          and serial_count("DEDE_KEYS: channel 90") == chosen + 1)
+    session = admin_session()
+    check("dead-channel-released", session is not None and admin_release_dead(session, "Test Offline"))
+    time.sleep(4)
+    switched = serial_count("DEDE_GUARD: switching to channel 91")
+    guest.key("9", settle=0.3)
+    guest.key("0", settle=1)
+    released = wait_serial_count("DEDE_KEYS: channel 90", chosen + 2, timeout=20)
+    # Still dead: noted again and left again; then back to 01.
+    released = released and wait_serial_count("DEDE_GUARD: switching to channel 91", switched + 1,
+                                              timeout=90)
+    time.sleep(4)
+    guest.key("1", settle=1)
+    check("released-channel-chosen-again", released and wait_for(guest, "released-then-01", "trt1"))
     # A channel whose server never answers (92) must not hold the remote:
     # the next channel comes at once, without waiting for any timeout.
     time.sleep(6)
@@ -392,11 +417,11 @@ def run(guest):
     try:
         check("link-down-plays-own-channel",
               wait_for(guest, "link-down-own", "dedefilm", timeout=240)
-              and wait_serial_count("DEDE_GUARD: IPTV source unreachable", lost + 1, timeout=10))
+              and wait_serial_count("DEDE_GUARD: IPTV source unreachable", lost + 1, timeout=90))
     finally:
         guest.hmp("set_link net0 on")
     check("link-up-noted",
-          wait_serial_count("DEDE_GUARD: IPTV source reachable again", back + 1, timeout=180)
+          wait_serial_count("DEDE_GUARD: IPTV source reachable again", back + 1, timeout=300)
           and wait_for(guest, "link-up-stays-05", "dedefilm", timeout=20))
     check("link-back-to-01", back_to_01(guest, "link-back-01"))
     # P2: local 24/7 channel "Dede Film" on 05 (three 40 s films).
@@ -553,6 +578,45 @@ def run(guest):
     check("backup-download", bool(backup))
     check("backup-restore", bool(backup) and backup_restore(session, backup)
           and wait_restart(guest, "kanald"))
+    # Films: a quiet VP9 film is evened out and converted for the graphics
+    # card in the background (H.264 in QEMU: no graphics decoder), then
+    # replaces the upload under the same name as .mkv.
+    session = admin_session()
+    check("film-upload-webm", session is not None
+          and admin_upload(session, film=quiet_vp9_film(), name="Kurz Film.webm")
+          and wait_restart(guest, "kanald"))
+    check("films-optimized", session is not None
+          and admin_page_contains(session, "/channels/7", "Kurz Film.mkv", timeout=1500)
+          and admin_page_contains(session, "/channels", 'role="status">2 / 2 ', timeout=600))
+    # Viewing statistics: the time each channel ran, and the log as CSV.
+    session = admin_session()
+    check("stats-records-viewing", session is not None
+          and admin_page_contains(session, "/stats", "<td>TRT 1</td>")
+          and admin_page_contains(session, "/stats/viewing.csv", ",iptv:trt1.dede.test,TRT 1"))
+    # Camera module: switched on with a camera that is not there; the
+    # service reports it and the console never shows the password.
+    session = admin_session()
+    check("camera-module-reports", session is not None
+          and admin_form(session, "/cameras", {"enabled": "1", "nc_url": "", "nc_user": "", "nc_password": "",
+                                               "nc_folder": "", "cam_name_0": "Hof", "cam_host_0": "127.0.0.1",
+                                               "cam_password_0": "kamera-geheim"})
+          and admin_page_contains(session, "/cameras", 'class="warn"', timeout=300)
+          and not admin_page_contains(session, "/cameras", "kamera-geheim"))
+    # Channel list: ATV moved before TRT 1, Show TV blocked; the TV restarts
+    # with the new numbers (1 ATV, 4 Dede Film) and kanald keeps its 3.
+    session = admin_session()
+    check("lineup-saved", session is not None and admin_lineup(session, "ATV", "Show TV")
+          and wait_restart(guest, "kanald"))
+    time.sleep(8)
+    guest.key("1", settle=1)
+    numbered = wait_for(guest, "lineup-1-atv", "atv")
+    time.sleep(6)
+    guest.key("4", settle=1)
+    numbered = numbered and wait_for(guest, "lineup-4-dedefilm", "dedefilm", timeout=90)
+    check("lineup-new-numbers", numbered)
+    time.sleep(6)
+    guest.key("3", settle=1)
+    check("lineup-3-kanald", wait_for(guest, "lineup-3-kanald", "kanald"))
     # Last, as it could switch the guest off: the power key of a USB keyboard.
     check("usb-power-key-ignored", usb_power_ignored(guest))
     return steps
@@ -967,6 +1031,21 @@ def admin_upload(session, film=None, name="Ders Üçgen.mkv", expect="uploaded")
     return ok
 
 
+def quiet_vp9_film():
+    """A short, quiet VP9/Opus film (bytes), made with the runner's ffmpeg."""
+    with tempfile.TemporaryDirectory() as work:
+        path = Path(work) / "film.webm"
+        result = subprocess.run(
+            ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25:d=6",
+             "-f", "lavfi", "-i", "sine=frequency=440:duration=6,volume=0.05", "-shortest",
+             "-c:v", "libvpx-vp9", "-b:v", "300k", "-c:a", "libopus", str(path)],
+            capture_output=True, text=True, timeout=120)
+        if result.returncode != 0:
+            print(f"DEDE_E2E: admin: VP9 film not made: {result.stderr[-200:]}", flush=True)
+            return b""
+        return path.read_bytes()
+
+
 def admin_language(session, code):
     """Choose a language; afterwards the console itself answers in it."""
     cookies, csrf = session
@@ -1243,6 +1322,46 @@ def admin_form(session, path, fields):
     ok = status == 303 and (location or "").startswith("/apply/") and admin_outcome(location, cookies)
     print(f"DEDE_E2E: admin: {path} {'PASS' if ok else 'FAIL'} ({status} {location})", flush=True)
     return ok
+
+
+def lineup_draft(page):
+    """(channel names, order, blocked) of the console's channel list page."""
+    names = [html.unescape(n) for n in re.findall(r'<span class="title">([^<]*)<span', page)]
+    order = re.search(r'name="order" value="([^"]*)"', page)
+    blocked = re.search(r'name="blocked" value="([^"]*)"', page)
+    return names, order and order.group(1), blocked and blocked.group(1)
+
+
+def admin_lineup(session, move_up, block):
+    """Moves one channel a place up and blocks another in the console's
+    channel list, then saves; True once the change is applied."""
+    cookies, csrf = session
+    status, _, page, _ = admin_request("GET", "/lineup", cookies=cookies)
+    for act, name in (("up", move_up), ("toggle", block)):
+        names, order, blocked = lineup_draft(page)
+        if status != 200 or order is None or name not in names:
+            print(f"DEDE_E2E: lineup: {name!r} not listed ({status}): {names}", flush=True)
+            return False
+        status, _, page, _ = admin_request(
+            "POST", "/lineup", {"csrf": csrf, "order": order, "blocked": blocked,
+                                "act": f"{act}:{names.index(name)}"}, cookies)
+    names, order, blocked = lineup_draft(page)
+    print(f"DEDE_E2E: lineup: draft {names} blocked {blocked!r}", flush=True)
+    return status == 200 and admin_form(session, "/lineup", {"order": order, "blocked": blocked,
+                                                             "act": "save"})
+
+
+def admin_release_dead(session, name):
+    """Releases the (only) dead channel, which must be `name`."""
+    cookies, _ = session
+    status, _, page, _ = admin_request("GET", "/lineup", cookies=cookies)
+    names, order, blocked = lineup_draft(page)
+    release = re.findall(r'name="release" value="([0-9]+)"', page)
+    listed = [names[int(order.split(",").index(i))] for i in release] if order else []
+    if status != 200 or listed != [name]:
+        print(f"DEDE_E2E: lineup: dead channels {listed} instead of {[name]} ({status})", flush=True)
+        return False
+    return admin_form(session, "/lineup", {"order": order, "blocked": blocked, "release": release[0]})
 
 
 def admin_page_contains(session, path, text, timeout=0):

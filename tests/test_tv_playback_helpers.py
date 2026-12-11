@@ -263,6 +263,11 @@ class KeymapHookTests(unittest.TestCase):
         self.assertEqual(action("FullscreenLiveTV", "remote", "channelminus"),
                          "NotifyAll(dede,channel-previous)")
         self.assertEqual(action("FullscreenLiveTV", "keyboard", "numpadzero"), "NotifyAll(dede,digit-0)")
+        # Also while a channel opens (Kodi's busy dialog would swallow them).
+        for window in ("BusyDialog", "BusyDialogNoCancel"):
+            self.assertEqual(action(window, "keyboard", "one"), "NotifyAll(dede,digit-1)")
+            self.assertEqual(action(window, "remote", "channelplus"), "NotifyAll(dede,channel-next)")
+            self.assertEqual(action(window, "keyboard", "pagedown"), "NotifyAll(dede,channel-previous)")
         # Back must still close the channel list (global binding, not overridden).
         self.assertIsNone(action("PVROSDChannels", "remote", "back"))
         self.assertEqual(action("global", "remote", "back"), "Back")

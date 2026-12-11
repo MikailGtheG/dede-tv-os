@@ -103,7 +103,7 @@ jobs:
       - name: Build pinned administration console
         shell: bash
         env:
-          DEDE_WEB_SHA: b104a6bacc87e94e8422f2b7caab1354c585c435
+          DEDE_WEB_SHA: 2124effaa2b81686ea70b58b2ddfffd9b0ad235e
         run: |
           set -euo pipefail
           mkdir -p /tmp/dede-web-source
@@ -141,7 +141,7 @@ jobs:
       - name: Package pinned experimental Dede TV skin
         shell: bash
         env:
-          DEDE_SKIN_SHA: 3325a636bfd2c9456f19f414b18fd7171437d608
+          DEDE_SKIN_SHA: ea5996929a2e77cf08576ced3b68bc6ec8e6e3db
           DEDE_ESTUARY_SHA: d1a1d48c3cb3722d39264ffdd8132f755ffecd27
         run: |
           set -euo pipefail
@@ -630,6 +630,17 @@ jobs:
             config/includes.chroot/etc/systemd/system/multi-user.target.wants/dede-ci-crash-kodi.service
           # CI-only debugger: Kodi's crash log then contains a stack trace.
           printf 'gdb\n' > config/package-lists/dede-ci-debug.list.chroot
+          # CI-only: the QEMU guest (no KVM) is always busy, so the film
+          # optimiser must not wait for quiet times and gets normal CPU
+          # priority (SCHED_IDLE never runs there); CPUWeight=1 stays, so it
+          # does not slow the TV checks, and the E2E waits long enough.
+          mkdir -p config/includes.chroot/etc/systemd/system/dede-media.service.d
+          printf '[Service]\nEnvironment=DEDE_MEDIA_BUSY=2 DEDE_MEDIA_SETTLE_S=15 DEDE_MEDIA_SCAN_S=15\nCPUSchedulingPolicy=other\n' \
+            > config/includes.chroot/etc/systemd/system/dede-media.service.d/ci.conf
+          # Same for the camera module, which the E2E switches on.
+          mkdir -p config/includes.chroot/etc/systemd/system/dede-camera.service.d
+          printf '[Service]\nNice=0\n' \
+            > config/includes.chroot/etc/systemd/system/dede-camera.service.d/ci.conf
           # CI-only local 24/7 channel "Dede Film" (05): three 40 s test films.
           python3 "$GITHUB_WORKSPACE/tests/iptv/render_test_films.py" \
             config/includes.chroot/srv/dede-tv/media/film
@@ -1163,7 +1174,7 @@ jobs:
             # logged ActiveAE::InitSink errors. Provide emulated Intel HDA with
             # a silent host backend (no host sound server required).
             set +e
-            timeout --signal=TERM --kill-after=5s 2400s \
+            timeout --signal=TERM --kill-after=5s 3600s \
               qemu-system-x86_64 -accel tcg -machine q35 -m 2048 -smp 2 \
               -display none -vga none -device VGA,id=video0 \
               -audiodev none,id=ci_audio \
@@ -1321,7 +1332,7 @@ jobs:
             status=$?
             # Always show the guest timeline (any later check may fail first).
             echo "::group::$mode guest TV timeline"
-            grep -aE 'DEDE_CI_KODI:|DEDE_GUARD:|DEDE_AUTOPLAY:|DEDE_WATCHDOG:|DEDE_CI_HANG:|DEDE_CI_CRASH: (channel|kodi)|DEDE_CI_VIRTUAL:|NRestarts' \
+            grep -aE 'DEDE_CI_KODI:|DEDE_GUARD:|DEDE_AUTOPLAY:|DEDE_WATCHDOG:|DEDE_CI_HANG:|DEDE_CI_CRASH: (channel|kodi)|DEDE_CI_VIRTUAL:|DEDE_MEDIA:|DEDE_CAMERA:|dede-camera|python3\[[0-9]+\]: ([A-Za-z]+Error|Traceback)|NRestarts' \
               "boot-logs/$mode.log" \
               | grep -avE 'timeout waiting for (buffer|render)|stream stalled|checker error' || true
             grep -a 'DEDE_CI_ADMIN_RESTART' "boot-logs/$mode.log" || true
@@ -1515,7 +1526,7 @@ jobs:
           cp "$vars" boot-logs/stick-vars.fd
           monitor="$PWD/boot-logs/stick.monitor.sock"
           set +e
-          timeout --signal=TERM --kill-after=5s 3000s \
+          timeout --signal=TERM --kill-after=5s 3600s \
             qemu-system-x86_64 -accel tcg -machine q35 -m 2048 -smp 2 \
             -display none -vga std \
             -nic "user,id=net0,model=e1000e,hostfwd=tcp:127.0.0.1:18084-:8080" \
@@ -1727,6 +1738,17 @@ jobs:
             usr/local/libexec/dede-iptv-provision \
             usr/local/libexec/dede-tv-guard \
             usr/local/lib/dede-tv/dede_kodi_rpc.py \
+            usr/local/lib/dede-tv/dede_lineup.py \
+            usr/local/libexec/dede-lineup-apply \
+            usr/local/libexec/dede-media-optimize \
+            usr/local/libexec/dede-camera-backup \
+            usr/local/lib/dede-tv/vendor/tapo_v4/tapo_v4.py \
+            usr/local/lib/dede-tv/vendor/tapo_v4/tapo_media.py \
+            etc/systemd/system/dede-camera.service \
+            etc/systemd/system/dede-media.service \
+            etc/systemd/system/multi-user.target.wants/dede-media.service \
+            usr/bin/vainfo \
+            etc/tmpfiles.d/dede-lineup.conf \
             etc/systemd/system/dede-tv-guard.service \
             usr/local/libexec/dede-kodi-watchdog \
             usr/local/libexec/dede-virtual-sync \
