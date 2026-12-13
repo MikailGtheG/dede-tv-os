@@ -489,6 +489,41 @@ class DeadChannelTests(unittest.TestCase):
         self.guard.next_channel(self.clock.now, 5)
         self.assertEqual(self.kodi.opened(), [12])
 
+    def run_for(self, seconds, step=2):
+        end = self.clock.now + seconds
+        while self.clock.now < end:
+            self.guard.tick()
+            self.clock.now += step
+
+    def test_frozen_picture_is_skipped_although_the_address_answers(self):
+        # Opa's TV: channel 9 kept "loading" with 391 retries in 6.5 hours.
+        self.guard.on_notification(on_play({"type": "channel", "id": 12}))
+        self.kodi.playing, self.kodi.caching = True, True
+        self.run_for(guard_module.STALL_S + guard_module.GIVE_UP_S + 10)
+        self.assertEqual(self.dead.dead, {"iptv:c2": 1_765_000_000})
+        self.assertEqual(self.kodi.opened()[-1], 13)
+        self.assertTrue(any(line.startswith("channel 2 without picture for") for line in self.logs))
+
+    def test_channel_that_never_opens_is_skipped_although_the_address_answers(self):
+        self.fail_to_open(12)
+        self.run_for(guard_module.GIVE_UP_S + 4)
+        self.assertIn("iptv:c2", self.dead.dead)
+        self.assertEqual(self.kodi.opened()[-1], 13)
+
+    def test_no_picture_during_an_outage_is_no_dead_channel(self):
+        self.source = False
+        self.guard.on_notification(on_play({"type": "channel", "id": 12}))
+        self.kodi.playing, self.kodi.caching = True, True
+        self.run_for(guard_module.STALL_S + guard_module.GIVE_UP_S + 10)
+        self.assertEqual(self.dead.saved, [])
+        self.assertEqual(self.kodi.opened()[-1], 50)  # own channel instead
+
+    def test_own_channel_without_picture_is_retried_not_skipped(self):
+        self.guard.on_notification(on_play({"type": "channel", "id": 50}))
+        self.kodi.playing, self.kodi.caching = True, True
+        self.run_for(guard_module.STALL_S + guard_module.GIVE_UP_S + 10)
+        self.assertEqual(self.dead.saved, [])
+
     def test_answering_address_is_not_dead(self):
         self.fail_to_open(12)
         self.assertEqual(self.dead.saved, [])
