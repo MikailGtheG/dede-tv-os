@@ -7,8 +7,10 @@ import json
 import os
 import shutil
 import tempfile
+import sys
 import threading
 import time
+import types
 import unittest
 from unittest import mock
 from pathlib import Path
@@ -27,6 +29,15 @@ class FakeCamera:
     def __init__(self, free_share, clips, capacity=100 * GB, clip_bytes=GB):
         self.capacity, self.free_share = capacity, free_share
         self.recordings, self.clip_bytes, self.fetched = clips, clip_bytes, []
+        self.deletable, self.delete_fails, self.deleted = True, False, []
+
+    def can_delete(self):
+        return self.deletable
+
+    def delete(self, clips):
+        if self.delete_fails:
+            raise OSError("camera busy")
+        self.deleted.extend(clips)
 
     def sd(self):
         return {"video_total_space_accurate": f"{self.capacity}B",
@@ -87,6 +98,64 @@ class RoundTests(unittest.TestCase):
         self.assertEqual(camera.fetched[15], clips(30)[15][0])
         self.assertLessEqual(self.store.used(), 15 * GB)
         self.assertEqual(len(self.store.unsent()), 0)
+
+    def test_uploaded_clips_are_deleted_on_the_camera(self):
+        camera, cloud = FakeCamera(0.10, clips(3)), FakeCloud()
+        self.run_round(camera, cloud)
+        self.assertEqual(camera.deleted, [])          # not uploaded yet
+        camera.free_share = 0.35
+        status = self.run_round(camera, cloud)
+        self.assertEqual(camera.deleted, clips(3))
+        self.assertEqual((status["deleted"], self.store.state["to_delete"]), (3, []))
+
+    def test_failed_upload_deletes_nothing(self):
+        camera = FakeCamera(0.35, [])
+        (self.store.dir / cam.clip_name(*clips(1)[0])).write_bytes(b"x")
+        self.run_round(camera, FakeCloud(fail=True))
+        self.assertEqual(camera.deleted, [])
+
+    def test_failed_delete_is_retried_and_unsupported_is_dropped(self):
+        camera, cloud = FakeCamera(0.35, []), FakeCloud()
+        (self.store.dir / cam.clip_name(*clips(1)[0])).write_bytes(b"x")
+        camera.delete_fails = True
+        status = self.run_round(camera, cloud)
+        self.assertEqual(status["error"], "delete")
+        self.assertEqual(self.store.state["to_delete"], [list(clips(1)[0])])
+        camera.delete_fails = False
+        self.run_round(camera, cloud)
+        self.assertEqual(camera.deleted, clips(1))
+        (self.store.dir / cam.clip_name(*clips(2)[1])).write_bytes(b"x")
+        camera.deletable = False
+        status = self.run_round(camera, cloud)
+        self.assertEqual((camera.deleted, self.store.state["to_delete"]), (clips(1), []))
+        self.assertNotIn("error", status)
+
+    def test_delete_request_is_the_apps(self):
+        sent = []
+        v4 = types.ModuleType("tapo_v4.tapo_v4")
+
+        class TapoV4Error(Exception):
+            pass
+
+        v4.TapoV4Error = TapoV4Error
+
+        class Api:
+            def get_device_info(self):
+                return {"mac": "5C-E9-31-00-11-22"}
+
+            def request(self, method, params=None):
+                sent.append((method, params))
+                if params["playback_delete"]["device_list"][0]["device_mac"] != "5CE931001122":
+                    raise TapoV4Error(-40106)
+                return {}
+
+        camera = cam.Camera.__new__(cam.Camera)
+        camera.api = Api()
+        with mock.patch.dict(sys.modules, {"tapo_v4": types.ModuleType("tapo_v4"), "tapo_v4.tapo_v4": v4}):
+            camera.delete([(10, 70)])
+        self.assertEqual(sent[0], ("deleteVideosBatched", {"playback_delete": {"device_list": [
+            {"device_mac": "5C-E9-31-00-11-22", "record_list": [{"start_time": 10, "end_time": 70}]}]}}))
+        self.assertEqual(sent[1][1]["playback_delete"]["device_list"][0]["device_mac"], "5CE931001122")
 
     def test_buffer_waits_until_full_or_room_or_a_day(self):
         camera, cloud = FakeCamera(0.10, clips(3)), FakeCloud()
