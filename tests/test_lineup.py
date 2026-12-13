@@ -166,9 +166,15 @@ class ProvisionFetchTests(unittest.TestCase):
     def serve(self, body):
         import http.server
         import threading
+        agents = self.agents = []
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
+                agents.append(self.headers.get("User-Agent", ""))
+                if agents[-1].startswith("Python-urllib"):
+                    self.send_response(403)
+                    self.end_headers()
+                    return
                 self.send_response(200)
                 self.end_headers()
                 self.wfile.write(body)
@@ -196,6 +202,15 @@ class ProvisionFetchTests(unittest.TestCase):
         self.assertFalse(self.module.fetch_copy(dead, timeout=2))
         self.module.SOURCE_ID.write_text(self.module.source_id(dead) + "\n")
         self.assertTrue(self.module.fetch_copy(dead, timeout=2))
+
+    def test_large_playlist_with_kodi_user_agent(self):
+        # Providers may refuse Python's user agent; lists of many channels
+        # are larger than a few MB.
+        big = IPTV + "".join(f"#EXTINF:-1,Extra {n}\nhttp://tv.example/x{n}.m3u8\n" for n in range(120_000))
+        url = self.serve(big.encode())
+        self.assertTrue(self.module.fetch_copy(url))
+        self.assertGreater(self.module.SOURCE_COPY.stat().st_size, 4 * 1024 * 1024)
+        self.assertTrue(self.agents[0].startswith("Kodi/"))
 
     def test_no_playlist_is_not_kept(self):
         url = self.serve(b"<html>login</html>")
