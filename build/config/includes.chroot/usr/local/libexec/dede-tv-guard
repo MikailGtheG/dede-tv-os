@@ -69,6 +69,9 @@ STATS_MONTHS = 13
 STATS_MAX_GAP_S = 10
 # Dead channels are tried again this often; twice in a row brings one back.
 REVIVE_EVERY_S = 30 * 60
+# An internet channel without a picture this long (stalled or not opening)
+# while the source answers is skipped like a dead one and rechecked with them.
+GIVE_UP_S = 45
 REVIVE_GAP_S = 5
 
 
@@ -480,6 +483,25 @@ class Guard:
         self.next_channel(now, number)
         return True
 
+    def give_up(self, now):
+        """No picture for GIVE_UP_S on an internet channel while the source
+        answers: noted as dead and the next channel opened. True if so."""
+        if self.offline or self.failing_since is None or now - self.failing_since < GIVE_UP_S:
+            return False
+        channels = self.channels.get()
+        if not channels or self.target is None:
+            return False
+        number = self.number_of(self.target)
+        if number not in channels or self.probe() is not True:
+            return False
+        dead = dict(self.dead.get())
+        dead[channels[number][0]] = int(self.wall())
+        self.dead.save(dead)
+        log(f"channel {number} without picture for {int(now - self.failing_since)}s, "
+            "skipped until it answers again")
+        self.next_channel(now, number)
+        return True
+
     def next_channel(self, now, number):
         result = self.call("PVR.GetChannels", {"channelgroupid": "alltv",
                                                "properties": ["channelnumber"]})
@@ -600,7 +622,7 @@ class Guard:
                     self.failing_since = now
                     self.next_retry = now
                     log(f"picture frozen on channel id {self.target} (external stream stalled)")
-                if self.fall_back(now):
+                if self.fall_back(now) or self.give_up(now):
                     return
                 if now >= self.next_retry:
                     self.retry(now, "stalled")
@@ -629,6 +651,8 @@ class Guard:
             log(f"channel id {self.target} not playing (external stream unavailable)")
             if self.fall_back(now) or self.check_dead(now):
                 return
+        elif self.give_up(now):
+            return
         elif now >= self.next_retry:
             self.retry(now, "unavailable")
 
