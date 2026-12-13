@@ -554,7 +554,7 @@ def run(guest):
     for _ in range(6):
         guest.remote_key("f1", settle=2)
     # The CI guest reports the volume every few seconds, later under load.
-    deadline = time.monotonic() + 20
+    deadline = time.monotonic() + 45
     while (seen := volumes_seen()[before:])[-1:] != [60] and time.monotonic() < deadline:
         time.sleep(2)
     print(f"DEDE_E2E: remote: volumes after the presses {seen}", flush=True)
