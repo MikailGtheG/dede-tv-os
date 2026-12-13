@@ -2,7 +2,7 @@
 the guard's short notice when the internet goes away or comes back. Also
 keeps the chosen sound output (audio.py), handles the channel keys (keys.py,
 own channels only while offline: offline.py) and closes an untouched
-channel list."""
+channel list. The clock line and the Ezan come from prayer.py."""
 import os
 import queue
 import re
@@ -15,6 +15,7 @@ import xbmcvfs
 import audio
 import keys
 import offline
+import prayer
 
 CODE_FILE = "/run/dede-tv-admin/setup-code"
 PORT = 8080
@@ -91,6 +92,9 @@ def run():
         lambda text: xbmc.log(text, xbmc.LOGINFO))
     channel_keys = keys.Keys(own, xbmc.executeJSONRPC, home,
                              lambda text: xbmc.log(text, xbmc.LOGINFO))
+    prayers = prayer.Prayer(lambda method, params: channel_keys.call(method, params), home,
+                            lambda text: xbmc.log(text, xbmc.LOGINFO),
+                            lambda: xbmc.getLanguage(xbmc.ISO_639_1))
     monitor = Monitor()
     shown = None
     tone = os.path.join(xbmcvfs.translatePath("special://temp/"), "dede-test-tone.wav")
@@ -123,6 +127,10 @@ def run():
             home.setProperty("dede.setup.url", url)
             home.setProperty("dede.setup.code", code)
             shown = (code, url)
+        try:
+            prayers.tick()
+        except (OSError, ValueError, TypeError, AttributeError) as error:
+            xbmc.log(f"DEDE_PRAYER: {type(error).__name__}", xbmc.LOGWARNING)
         notice = read_notice()
         if notice != home.getProperty("dede.notice"):
             home.setProperty("dede.notice", notice)
@@ -139,6 +147,7 @@ def run():
     home.clearProperty("dede.setup.url")
     home.clearProperty("dede.notice")
     home.clearProperty("dede.number")
+    prayers.stop()
     own.update(False)
 
 

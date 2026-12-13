@@ -1745,6 +1745,10 @@ jobs:
             usr/local/lib/dede-tv/vendor/tapo_v4/tapo_v4.py \
             usr/local/lib/dede-tv/vendor/tapo_v4/tapo_media.py \
             etc/systemd/system/dede-camera.service \
+            usr/local/libexec/dede-prayer \
+            etc/systemd/system/dede-prayer.service \
+            etc/systemd/system/multi-user.target.wants/dede-prayer.service \
+            usr/share/kodi/addons/service.dede-setup/prayer.py \
             etc/systemd/system/dede-media.service \
             etc/systemd/system/multi-user.target.wants/dede-media.service \
             usr/bin/vainfo \

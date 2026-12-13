@@ -143,6 +143,9 @@ MAX_LINEUP = 2000
 CAMERA_CONFIG = Path(os.environ.get("DEDE_CAMERA_CONFIG", "/etc/dede-tv/cameras.json"))
 CAMERA_PUBLIC = Path(os.environ.get("DEDE_CAMERA_PUBLIC", "/etc/dede-tv/cameras-public.json"))
 CAMERA_UNIT = "dede-camera.service"
+PRAYER_CONFIG = Path(os.environ.get("DEDE_PRAYER_CONFIG", "/etc/dede-tv/prayer.json"))
+PRAYER_UNIT = "dede-prayer.service"
+PRAYERS = ("imsak", "ogle", "ikindi", "aksam", "yatsi")
 CAMERA_NAME = re.compile(r"[A-Za-z0-9ÄÖÜäöüßÇçĞğİıŞşÖö _-]{1,40}")
 CAMERA_HOST = re.compile(r"[A-Za-z0-9.-]{1,253}|\[[0-9A-Fa-f:]{2,39}\]")
 SECRET = re.compile(r"[^\x00-\x1f\x7f]{1,128}")
@@ -1045,6 +1048,23 @@ def apply_cameras(request):
     log(f"camera module {'on' if ready else 'off'}, {len(cameras)} cameras")
 
 
+def apply_prayer(request):
+    """Place (Diyanet place id of ezanvakti.emushaf.net) and the prayers
+    at which the TV plays the Ezan."""
+    if set(request) != {"id", "kind", "place_id", "place_name", "ezan"} \
+            or not isinstance(request["place_id"], str) or not re.fullmatch(r"[0-9]{0,6}", request["place_id"]) \
+            or not isinstance(request["place_name"], str) \
+            or not re.fullmatch(r"[^\x00-\x1f\x7f<>]{0,60}", request["place_name"]) \
+            or not isinstance(request["ezan"], dict) or set(request["ezan"]) != set(PRAYERS) \
+            or not all(isinstance(v, bool) for v in request["ezan"].values()):
+        raise Refused("bad-request")
+    config = {"place_id": request["place_id"], "place_name": request["place_name"], "ezan": request["ezan"]}
+    write_root_file(PRAYER_CONFIG, json.dumps(config, ensure_ascii=False, indent=1) + "\n")
+    subprocess.run([SYSTEMCTL, "restart", PRAYER_UNIT], check=False, timeout=60)
+    log(f"prayer times: place {config['place_id'] or 'none'}, "
+        f"Ezan at {', '.join(k for k, v in config['ezan'].items() if v) or 'none'}")
+
+
 def write_camera_secrets(text):
     """Only root and the camera service (group dede-cam) may read it."""
     path = CAMERA_CONFIG
@@ -1070,6 +1090,8 @@ def apply(request, sync):
     """Apply one request; returns a new device's configuration, if any."""
     if request.get("kind") == "cameras":
         return apply_cameras(request)
+    if request.get("kind") == "prayer":
+        return apply_prayer(request)
     if request.get("kind") == "lineup":
         return apply_lineup(request)
     if request.get("kind") == "dead-release":
