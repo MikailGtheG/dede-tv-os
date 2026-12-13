@@ -55,7 +55,7 @@ import check_qemu_channel as channel_check  # noqa: E402
 from check_qemu_tv_visual import classify as stock_kodi_check, read_ppm  # noqa: E402
 
 FIRST_PICTURE_TIMEOUT = int(os.environ.get("DEDE_E2E_FIRST_PICTURE_TIMEOUT", "240"))
-TOTAL_STEPS = 90
+TOTAL_STEPS = 91
 HANG_TIMEOUT = int(os.environ.get("DEDE_E2E_HANG_TIMEOUT", "420"))
 PAUSE_FLAG = os.environ.get("DEDE_E2E_PAUSE_FLAG", "/tmp/dede-iptv-outage")
 SERIAL_LOG = os.environ.get("DEDE_E2E_SERIAL_LOG", "/dev/null")
@@ -602,6 +602,11 @@ def run(guest):
                                                "cam_password_0": "kamera-geheim"})
           and admin_page_contains(session, "/cameras", 'class="warn"', timeout=300)
           and not admin_page_contains(session, "/cameras", "kamera-geheim"))
+    # Ezan: an uploaded MP3, played on the TV from the console's test; the
+    # channel stops for it and comes back afterwards.
+    session = admin_session()
+    check("ezan-plays-and-channel-returns", session is not None and admin_ezan(session)
+          and wait_for(guest, "ezan-channel-back", "kanald", timeout=120))
     # Channel list: ATV moved before TRT 1, Show TV blocked; the TV restarts
     # with the new numbers (1 ATV, 4 Dede Film) and kanald keeps its 3.
     session = admin_session()
@@ -1560,6 +1565,47 @@ def admin_audio(session, output, device):
             print(f"DEDE_E2E: admin: Kodi sound output {seen[-1:]} instead of {device}", flush=True)
         time.sleep(2)
     print(f"DEDE_E2E: admin: sound output {output} {'PASS' if ok else 'FAIL'} ({status} {location})", flush=True)
+    return ok
+
+
+def admin_ezan(session):
+    """Upload a short MP3 as the Ezan and play it on the TV."""
+    cookies, csrf = session
+    with tempfile.TemporaryDirectory() as work:
+        path = Path(work) / "ezan.mp3"
+        made = subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=520:duration=4",
+                               "-c:a", "libmp3lame", "-b:a", "64k", str(path)],
+                              capture_output=True, text=True, timeout=120)
+        if made.returncode != 0:
+            print(f"DEDE_E2E: admin: Ezan MP3 not made: {made.stderr[-200:]}", flush=True)
+            return False
+        audio = path.read_bytes()
+    boundary = "----dedeE2E" + os.urandom(8).hex()
+    body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"csrf\"\r\n\r\n{csrf}\r\n"
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"ezan\"; filename=\"ezan.mp3\"\r\n"
+            f"Content-Type: audio/mpeg\r\n\r\n").encode() + audio + f"\r\n--{boundary}--\r\n".encode()
+    url = urllib.parse.urlsplit(ADMIN_URL)
+    connection = http.client.HTTPConnection(url.hostname, url.port, timeout=120)
+    try:
+        connection.request("POST", "/prayer/ezan", body=body, headers={
+            "Content-Type": f"multipart/form-data; boundary={boundary}", "Origin": ADMIN_URL,
+            "Cookie": "; ".join(f"{k}={v}" for k, v in cookies.items())})
+        reply = connection.getresponse()
+        reply.read()
+        saved = reply.status == 303 and (reply.getheader("Location") or "").endswith("n=ezan-saved")
+    except OSError as exc:
+        print(f"DEDE_E2E: admin: Ezan upload {type(exc).__name__}: {exc}", flush=True)
+        return False
+    finally:
+        connection.close()
+    started = serial_count("DEDE_PRAYER: Ezan for Ezan")
+    ended = serial_count("DEDE_PRAYER: Ezan over, channel back")
+    status, location, _, _ = admin_request("POST", "/prayer/test", {"csrf": csrf}, cookies)
+    ok = (saved and status == 303 and location.endswith("n=ezan-test")
+          and wait_serial_count("DEDE_PRAYER: Ezan for Ezan", started + 1, timeout=60)
+          and wait_serial_count("DEDE_PRAYER: Ezan over, channel back", ended + 1, timeout=120))
+    print(f"DEDE_E2E: admin: Ezan {'PASS' if ok else 'FAIL'} (upload {'ok' if saved else 'failed'}, {status} {location})",
+          flush=True)
     return ok
 
 

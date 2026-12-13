@@ -21,8 +21,9 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from check_qemu_tv_visual import read_ppm  # noqa: E402
 
-# Video area that the vision's left-side channel list never covers.
-VIDEO_RECT = (0.80, 0.08, 0.95, 0.22)
+# Video area that neither the left-side channel list nor the clock (top
+# right) ever covers.
+VIDEO_RECT = (0.80, 0.24, 0.95, 0.34)
 # Channel list panel area (left third, vertically central).
 PANEL_RECT = (0.06, 0.35, 0.30, 0.65)
 # Home ("no picture") screen: skin background colour, list panel on the left.

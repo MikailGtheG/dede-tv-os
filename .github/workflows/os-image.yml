@@ -103,7 +103,7 @@ jobs:
       - name: Build pinned administration console
         shell: bash
         env:
-          DEDE_WEB_SHA: 85f80119c8aa715a620fd7a2bdb9afb5add7bd13
+          DEDE_WEB_SHA: f4205a4db12ad31701ab6be81e048d47bc3674e9
         run: |
           set -euo pipefail
           mkdir -p /tmp/dede-web-source
@@ -141,7 +141,7 @@ jobs:
       - name: Package pinned experimental Dede TV skin
         shell: bash
         env:
-          DEDE_SKIN_SHA: ea5996929a2e77cf08576ced3b68bc6ec8e6e3db
+          DEDE_SKIN_SHA: 73b770701b53f10adc7dbcc14835226acd31383c
           DEDE_ESTUARY_SHA: d1a1d48c3cb3722d39264ffdd8132f755ffecd27
         run: |
           set -euo pipefail
@@ -511,7 +511,7 @@ jobs:
           ) &
           while true; do
             tail -n0 -F /home/dede/.kodi/temp/kodi.log 2>/dev/null \
-              | grep --line-buffered -aE 'OpenFile|CloseFile|OnPlayBack|CCurlFile|SwitchToChannel|Previous channel|fatal|FATAL|terminate|Exception|error <general>|warning <general>|DEDE_VIRTUAL|DEDE_AUDIO|DEDE_LIVE|DEDE_OFFLINE|DEDE_LIST|DEDE_KEYS|PVR|Playback|Player|resolve|plugin:' \
+              | grep --line-buffered -aE 'OpenFile|CloseFile|OnPlayBack|CCurlFile|SwitchToChannel|Previous channel|fatal|FATAL|terminate|Exception|error <general>|warning <general>|DEDE_VIRTUAL|DEDE_AUDIO|DEDE_LIVE|DEDE_OFFLINE|DEDE_LIST|DEDE_KEYS|DEDE_PRAYER|PVR|Playback|Player|resolve|plugin:' \
               | grep --line-buffered -avE 'DBus|VDPAU|CAESinkALSA|parentheses|custom window|asked to focus' \
               | redact | sed -u 's/^/DEDE_CI_KODI: log| /' > /dev/ttyS0
             sleep 2

@@ -183,6 +183,15 @@ def _signed_in_post(self, state, body):
         if state["broken"] != "restore-ignored":
             state["on_apply"]()
         return self.reply(303, location="/apply/" + "f" * 32 + "?back=/system")
+    if self.path == "/prayer/ezan":
+        mp3 = 'name="ezan"; filename="ezan.mp3"'.encode() in body and (b"ID3" in body or b"\xff\xfb" in body)
+        state["ezan"] = mp3
+        return self.reply(303, location="/prayer?n=ezan-saved" if mp3 else "/prayer?n=ezan-bad")
+    if self.path == "/prayer/test":
+        if state.get("ezan") and state["broken"] != "ezan-stuck":
+            state["tv"].serial_line("DEDE_CI_KODI: log| info <general>: DEDE_PRAYER: Ezan for Ezan")
+            state["tv"].serial_line("DEDE_CI_KODI: log| info <general>: DEDE_PRAYER: Ezan over, channel back")
+        return self.reply(303, location="/prayer?n=ezan-test")
     # Built here, so the default upload (this very file) does not contain it.
     vp9 = 'name="film"; filename="{}.webm"'.format("Kurz Film").encode()
     if self.path == "/channels/7/upload" and vp9 in body:
@@ -902,6 +911,11 @@ class E2ESelfTest(unittest.TestCase):
     def test_missing_statistics_are_caught(self):
         steps = dict(self.run_against(FakeTv(broken="no-stats")))
         self.assertFalse(steps["stats-records-viewing"])
+        self.assertTrue(steps["lineup-saved"])
+
+    def test_ezan_that_never_ends_is_caught(self):
+        steps = dict(self.run_against(FakeTv(broken="ezan-stuck")))
+        self.assertFalse(steps["ezan-plays-and-channel-returns"])
         self.assertTrue(steps["lineup-saved"])
 
     def test_silent_or_leaking_camera_module_is_caught(self):
