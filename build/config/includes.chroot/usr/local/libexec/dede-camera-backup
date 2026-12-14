@@ -11,8 +11,10 @@ Per camera, every few minutes:
   * uploads the buffered recordings to Nextcloud (WebDAV) once the buffer is
     full, the card has 30 % free again, or the oldest is a day old; uploaded
     ones stay downloadable in the console until their place is needed.
-A recording asked for in the console is fetched from the camera at once
-(relay), even if it is not due yet.
+Once a recording is safely in Nextcloud it is deleted on the camera, if the
+camera offers that (component playbackDelete, deleteVideosBatched as the
+Tapo app sends it). A recording asked for in the console is fetched from the
+camera at once (relay), even if it is not due yet.
 
 Configuration: /etc/dede-tv/cameras.json (written by dede-admin-apply).
 Status for the console: /run/dede-camera/status.json.
@@ -42,6 +44,7 @@ BUFFER_SHARE = 0.15     # buffer per camera, of the card's capacity
 DISK_RESERVE = 0.10     # of this machine's disk, never used for the buffer
 MAX_AGE_S = 24 * 3600   # an unsent recording is uploaded after this long
 CLIPS_PER_ROUND = 40
+DELETE_BATCH = 20
 LISTING_DAYS = 400
 
 
@@ -94,6 +97,30 @@ class Camera:
 
     def sd(self):
         return self.api.get_sd_status() or {}
+
+    def can_delete(self):
+        if not hasattr(self, "_can_delete"):
+            result = self.api.request("getAppComponentList", {"app_component": {"name": "app_component_list"}})
+            versions = {c.get("name"): c.get("version") for c in
+                        result.get("app_component", {}).get("app_component_list", [])}
+            self._can_delete = int(versions.get("playbackDelete") or 0) >= 1
+        return self._can_delete
+
+    def delete(self, clips):
+        """Deletes [(start, end)] on the card, as the Tapo app does."""
+        from tapo_v4.tapo_v4 import TapoV4Error
+        records = [{"start_time": start, "end_time": end} for start, end in clips]
+        mac = str(self.api.get_device_info().get("mac", ""))
+        # The app sends the MAC it knows; the camera reports it with dashes.
+        error = None
+        for variant in dict.fromkeys([mac, mac.replace("-", "").replace(":", "").upper()]):
+            try:
+                self.api.request("deleteVideosBatched", {"playback_delete": {"device_list": [
+                    {"device_mac": variant, "record_list": records}]}})
+                return
+            except TapoV4Error as failed:
+                error = failed
+        raise error
 
     def clips(self, since):
         """[(start, end)] of the recordings from `since` on, oldest first."""
@@ -187,6 +214,7 @@ class Store:
             self.state = {}
         self.state.setdefault("last_end", 0)
         self.state.setdefault("sent", [])
+        self.state.setdefault("to_delete", [])
 
     def save(self):
         fd, temp = tempfile.mkstemp(dir=self.dir, prefix=".state.")
@@ -261,11 +289,36 @@ def round_for(name, camera, store, cloud, now=None, limit_for=buffer_limit):
                 log(f"{name}: upload stopped ({error})")
                 break
             store.mark_sent(clip.name)
+            start = clip_start(clip.name)
+            seconds = re.search(r"-(\d+)s\.mp4$", clip.name)
+            if seconds:
+                store.state["to_delete"].append([start, start + int(seconds.group(1))])
             status["sent"] += 1
         store.save()
+    if store.state["to_delete"]:
+        delete_sent(name, camera, store, status)
     status.update(buffered=store.used(), unsent=len(store.unsent()), limit=limit,
                   last=store.state["last_end"] or None)
     return status
+
+
+def delete_sent(name, camera, store, status):
+    """Deletes uploaded recordings on the camera; kept for the next round
+    if that fails, dropped if the camera cannot delete."""
+    try:
+        if not camera.can_delete():
+            store.state["to_delete"] = []
+            store.save()
+            return
+        while store.state["to_delete"]:
+            batch = store.state["to_delete"][:DELETE_BATCH]
+            camera.delete([tuple(c) for c in batch])
+            store.state["to_delete"] = store.state["to_delete"][len(batch):]
+            status["deleted"] = status.get("deleted", 0) + len(batch)
+            store.save()
+    except Exception as error:  # noqa: BLE001 - deleting is optional
+        status["error"] = "delete"
+        log(f"{name}: deleting on the camera failed ({type(error).__name__})")
 
 
 def relay(cameras, root=ROOT):
