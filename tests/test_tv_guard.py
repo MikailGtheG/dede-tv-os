@@ -156,8 +156,29 @@ class GuardTests(unittest.TestCase):
             self.guard.tick()
             self.clock.now += 2
         self.assertGreaterEqual(self.kodi.count("GUI.SetFullscreen"), 1)
+        self.assertTrue(self.guard.failing)
+        for _ in range(guard_module.RECOVERY_STABLE_S // 2 + 1):
+            self.kodi.position += 2000
+            self.guard.tick()
+            self.clock.now += 2
         self.assertFalse(self.guard.failing)
         self.assertEqual(self.guard.attempts, 0)
+
+    def test_transient_recovery_preserves_failure_history(self):
+        self.guard.on_notification(on_play({"type": "channel", "id": 4}))
+        self.run_for(30, step=1)
+        since = self.guard.failing_since
+        self.assertIsNotNone(since)
+        self.kodi.playing = True
+        for _ in range(5):
+            self.kodi.position += 2000
+            self.guard.tick()
+            self.clock.now += 2
+        self.assertEqual(self.guard.failing_since, since)
+        self.kodi.playing = False
+        self.guard.tick()
+        self.assertIsNone(self.guard.healthy_since)
+        self.assertEqual(self.guard.failing_since, since)
 
     def test_frozen_position_restarts_channel(self):
         self.guard.on_notification(on_play({"type": "channel", "id": 2}))
