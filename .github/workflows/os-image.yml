@@ -1,7 +1,7 @@
 name: Debian 13 prototype ISO
 on:
   push:
-    branches: [feat/initial-foundation]
+    branches: [feat/initial-foundation, dev/claude/v1.6.0]
     paths:
       - 'build/**'
       - '.github/workflows/os-image.yml'
