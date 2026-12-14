@@ -324,6 +324,9 @@ class Guard:
             self.healthy_since = None
             self.attempts = 0
             self.last_time = None
+            self.last_progress = self.clock()
+            self.caching_since = None
+            self.checking = None
 
     def pending_choice(self):
         """keys.py publishes before Player.Open. Only honour a choice newer
@@ -355,7 +358,9 @@ class Guard:
     def position_ms(self, playerid):
         props = self.call("Player.GetProperties",
                           {"playerid": playerid, "properties": ["time"]})
-        t = (props or {}).get("time") or {}
+        t = (props or {}).get("time")
+        if not isinstance(t, dict) or not any(k in t for k in ("hours", "minutes", "seconds", "milliseconds")):
+            return None
         try:
             return ((int(t.get("hours", 0)) * 60 + int(t.get("minutes", 0))) * 60
                     + int(t.get("seconds", 0))) * 1000 + int(t.get("milliseconds", 0))
@@ -380,13 +385,15 @@ class Guard:
             self.last_time = position
             self.last_progress = now
             return self.caching_since is not None and now - self.caching_since >= STALL_S
-        return (now - self.last_progress >= STALL_S or
-                (self.caching_since is not None and now - self.caching_since >= STALL_S))
+        return self.caching_since is not None and now - self.caching_since >= STALL_S
 
     def retry(self, now, reason):
         self.attempts += 1
         delay = BACKOFF_S[min(self.attempts, len(BACKOFF_S) - 1)]
         self.next_retry = now + delay
+        self.last_time = None
+        self.last_progress = now
+        self.caching_since = None
         log(f"{reason}: retry {self.attempts} of channel id {self.target}, next in {delay}s")
         self.opening_until = now + OPEN_GRACE_S
         self.call("Player.Open", {"item": {"channelid": self.target}}, timeout=15)
@@ -478,6 +485,8 @@ class Guard:
         channels = self.channels.get()
         if self.offline or not channels or self.target is None or self.checking is not None:
             return False
+        if self.target in self.own_channels():
+            return False
         number = self.number_of(self.target)
         if number not in channels:
             return False
@@ -501,6 +510,10 @@ class Guard:
         except Exception as error:  # noqa: BLE001 - a failed check decides nothing
             log(f"channel check failed ({type(error).__name__})")
             return False
+        if target != self.target or not self.failing or self.healthy_since is not None:
+            return False
+        if target in self.own_channels() or self.channels.get().get(number, (None,))[0] != key:
+            return False
         dead = dict(self.dead.get())
         dead[key] = int(self.wall())
         self.dead.save(dead)
@@ -515,19 +528,9 @@ class Guard:
         answers: noted as dead and the next channel opened. True if so."""
         if self.offline or self.failing_since is None or now - self.failing_since < GIVE_UP_S:
             return False
-        channels = self.channels.get()
-        if not channels or self.target is None:
+        if self.healthy_since is not None or now < self.next_check:
             return False
-        number = self.number_of(self.target)
-        if number not in channels or self.probe() is not True:
-            return False
-        dead = dict(self.dead.get())
-        dead[channels[number][0]] = int(self.wall())
-        self.dead.save(dead)
-        log(f"channel {number} without picture for {int(now - self.failing_since)}s, "
-            "skipped until it answers again")
-        self.next_channel(now, number)
-        return True
+        return self.check_dead(now)
 
     def next_channel(self, now, number):
         result = self.call("PVR.GetChannels", {"channelgroupid": "alltv",
@@ -649,6 +652,8 @@ class Guard:
                         self.healthy_since = None
                         self.attempts = 0
             elif self.target is not None:
+                if window == WINDOW_CHANNEL_LIST or now < self.opening_until:
+                    return
                 self.healthy_since = None
                 self.watch(now, None)
                 if not self.failing:
