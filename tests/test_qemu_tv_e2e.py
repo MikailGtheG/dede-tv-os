@@ -109,6 +109,10 @@ class FakeAdmin(BaseHTTPRequestHandler):
                                        f'<pre class="config">{state["peer"]}</pre>')
             if self.path == "/lineup":
                 return self.reply(200, lineup_page(state["tv"], *state["tv"].lineup_draft()))
+            if self.path == "/stats" and state["broken"] != "no-stats":
+                return self.reply(200, "<tr><td>TRT 1</td><td>0:12</td></tr>")
+            if self.path == "/stats/viewing.csv" and state["broken"] != "no-stats":
+                return self.reply(200, "start,start_utc,seconds,number,key,name\n1,x,300,1,iptv:trt1.dede.test,TRT 1\n")
             if self.path == "/channels":
                 return self.reply(200, " ".join(state["channels"]))
             if self.path == "/channels/7":
@@ -867,6 +871,11 @@ class E2ESelfTest(unittest.TestCase):
         steps = dict(self.run_against(FakeTv(broken="release-ignored")))
         self.assertTrue(steps["dead-channel-number-skipped"])
         self.assertFalse(steps["released-channel-chosen-again"])
+
+    def test_missing_statistics_are_caught(self):
+        steps = dict(self.run_against(FakeTv(broken="no-stats")))
+        self.assertFalse(steps["stats-records-viewing"])
+        self.assertTrue(steps["lineup-saved"])
 
     def test_ignored_lineup_is_caught(self):
         steps = dict(self.run_against(FakeTv(broken="lineup-ignored")))

@@ -16,6 +16,9 @@ Keeps live TV running without ever showing Kodi's technical error UI:
     the IPTV source itself is unreachable (no internet, provider down), it
     plays one of the own channels instead and notes the loss for the skin;
     when the source is back it only notes that, the channel stays;
+  * keeps a small viewing log (channel, start, seconds with a picture) for
+    the console's statistics: one line per channel and at most 5 minutes,
+    one file per month, kept for 13 months;
   * notes an internet channel as dead when it does not play while the source
     answers and its own address does not, and switches to the next channel;
     dead channels are grey and skipped (dede_lineup), and come back by
@@ -24,6 +27,8 @@ Keeps live TV running without ever showing Kodi's technical error UI:
 Talks only to Kodi's loopback JSON-RPC port. Logs never contain URLs.
 """
 import concurrent.futures
+import csv
+import io
 import os
 import sys
 import time
@@ -57,6 +62,11 @@ OWN_GROUP = "Eigene Sender"
 IPTV_CONFIG = Path(os.environ.get("DEDE_IPTV_CONFIG", "/etc/dede-tv/iptv.conf"))
 NOTICE = Path(os.environ.get("DEDE_TV_NOTICE", "/run/dede-tv-guard/notice"))
 PLAYLIST = Path(os.environ.get("HOME", "/home/dede")) / ".local/share/dede-tv/iptv.m3u"
+STATS = Path(os.environ.get("DEDE_STATS_DIR", "/srv/dede-tv/stats"))
+STATS_CHUNK_S = 5 * 60
+STATS_MONTHS = 13
+# A longer gap between two checks (a suspended machine) is not counted.
+STATS_MAX_GAP_S = 10
 # Dead channels are tried again this often; twice in a row brings one back.
 REVIVE_EVERY_S = 30 * 60
 REVIVE_GAP_S = 5
@@ -148,6 +158,64 @@ class DeadStore:
             self.dead = dict(dead)
 
 
+class Viewing:
+    """Seconds with a picture per channel, written as CSV lines
+    (start unix time, start UTC, seconds, number, key, name) into
+    viewing-YYYY-MM.csv."""
+
+    HEADER = "start,start_utc,seconds,number,key,name\n"
+
+    def __init__(self, directory=STATS, wall=time.time):
+        self.dir, self.wall = Path(directory), wall
+        self.channel, self.start, self.seconds = None, None, 0.0
+
+    def add(self, channel, seconds, describe):
+        if channel != self.channel:
+            self.flush(describe)
+            self.channel = channel
+        if channel is None or seconds <= 0:
+            return
+        if self.start is None:
+            self.start = self.wall() - seconds
+        self.seconds += seconds
+        if self.seconds >= STATS_CHUNK_S:
+            self.flush(describe)
+
+    def flush(self, describe):
+        start, seconds, channel = self.start, round(self.seconds), self.channel
+        self.start, self.seconds = None, 0.0
+        if channel is None or start is None or seconds < 1:
+            return
+        try:
+            number, key, name = describe(channel)
+            stamp = time.gmtime(start)
+            path = self.dir / f"viewing-{time.strftime('%Y-%m', stamp)}.csv"
+            line = io.StringIO()
+            csv.writer(line, lineterminator="\n").writerow(
+                [int(start), time.strftime("%Y-%m-%dT%H:%M:%SZ", stamp), seconds,
+                 "" if number is None else number, key, name])
+            new = not path.exists()
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o640)
+            # Readable by the console (group dede) despite the guard's umask.
+            os.fchmod(fd, 0o640)
+            with os.fdopen(fd, "a", encoding="utf-8") as out:
+                out.write((self.HEADER if new else "") + line.getvalue())
+            if new:
+                self.prune(stamp)
+        except (OSError, RpcError) as error:
+            log(f"viewing log not written ({type(error).__name__})")
+
+    def prune(self, stamp):
+        oldest = (stamp.tm_year * 12 + stamp.tm_mon - 1) - (STATS_MONTHS - 1)
+        for old in self.dir.glob("viewing-*.csv"):
+            try:
+                year, month = (int(x) for x in old.stem[len("viewing-"):].split("-"))
+            except ValueError:
+                continue
+            if year * 12 + month - 1 < oldest:
+                old.unlink(missing_ok=True)
+
+
 class Inline:
     """Runs a job at once (tests); the TV checks addresses in a worker
     thread, so Kodi's error dialogs keep being closed meanwhile."""
@@ -179,7 +247,7 @@ def log(message):
 class Guard:
     def __init__(self, call=None, clock=time.monotonic, probe=None, notify=None,
                  channels=None, alive=None, dead=None, wall=time.time, worker=None,
-                 sleep=time.sleep):
+                 sleep=time.sleep, stats=None):
         self.call = call or rpc
         self.clock = clock
         self.probe = probe or source_reachable
@@ -190,6 +258,9 @@ class Guard:
         self.wall = wall
         self.worker = worker or concurrent.futures.ThreadPoolExecutor(max_workers=1)
         self.sleep = sleep
+        self.stats = stats
+        self.watched_at = None
+        self.described = {}
         self.checking = None
         self.reviving = None
         self.open_failed = False
@@ -470,6 +541,28 @@ class Guard:
                     back[key] = number
         return back
 
+    # -- viewing statistics ------------------------------------------------
+    def describe(self, channelid):
+        """(number, line-up key, name) of a channel, for the viewing log."""
+        if channelid not in self.described:
+            details = (self.call("PVR.GetChannelDetails",
+                                 {"channelid": channelid, "properties": ["channelnumber"]})
+                       or {}).get("channeldetails") or {}
+            number = details.get("channelnumber") if type(details.get("channelnumber")) is int else None
+            listed = dede_lineup.read_json(dede_lineup.SUMMARY, {}).get("channels") or []
+            key = next((c.get("key") for c in listed if isinstance(c, dict)
+                        and c.get("number") == number and number is not None), "") or ""
+            self.described[channelid] = (number, key, str(details.get("label") or ""))
+        return self.described[channelid]
+
+    def watch(self, now, channel):
+        """Counts the time since the last check for the channel with a
+        picture now (None: none)."""
+        elapsed = 0.0 if self.watched_at is None else min(now - self.watched_at, STATS_MAX_GAP_S)
+        self.watched_at = now
+        if self.stats is not None:
+            self.stats.add(channel, elapsed, self.describe)
+
     def tick(self):
         now = self.clock()
         self.watch_source(now)
@@ -491,6 +584,7 @@ class Guard:
             if self.last_time is None:
                 self.last_progress = now
             if not self.stalled(now, self.position_ms(playerid)):
+                self.watch(now, self.target)
                 # An own channel that plays again (after a film change) is
                 # a fallback candidate again.
                 self.tried.discard(self.target)
@@ -500,6 +594,7 @@ class Guard:
                 self.failing_since = None
                 self.attempts = 0
             elif self.target is not None:
+                self.watch(now, None)
                 if not self.failing:
                     self.failing = True
                     self.failing_since = now
@@ -512,6 +607,7 @@ class Guard:
             return
         self.last_time = None
         self.caching_since = None
+        self.watch(now, None)
         if self.target is None or window == WINDOW_CHANNEL_LIST:
             return
         if self.reopen_now:
@@ -540,7 +636,7 @@ class Guard:
 def run():
     # The runtime directory outlives a restart; an outage is noted afresh.
     NOTICE.unlink(missing_ok=True)
-    guard = Guard()
+    guard = Guard(stats=Viewing())
     connection = None
     next_tick = 0.0
     while True:
@@ -548,6 +644,7 @@ def run():
             if connection is None:
                 connection = Connection()
                 guard.call = connection.call
+                guard.described.clear()  # numbers may have changed with the restart
                 log("connected to Kodi")
             for document in connection.notifications(wait=0.5):
                 guard.on_notification(document)

@@ -598,5 +598,73 @@ class ChannelAliveTests(unittest.TestCase):
         self.assertFalse(guard_module.channel_alive(f"http://127.0.0.1:{port}/x.m3u8", timeout=2))
 
 
+class ViewingTests(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        self.wall = [1_765_000_000.0]
+        self.viewing = guard_module.Viewing(self.dir, wall=lambda: self.wall[0])
+        self.names = {11: (1, "iptv:trt1", "TRT 1"), 50: (5, "own:Film", "Film, \"neu\"")}
+
+    def play(self, channel, seconds, step=2):
+        for _ in range(int(seconds / step)):
+            self.wall[0] += step
+            self.viewing.add(channel, step, self.names.__getitem__)
+
+    def rows(self, month="2025-12"):
+        import csv
+        with open(self.dir / f"viewing-{month}.csv", encoding="utf-8") as handle:
+            return list(csv.DictReader(handle))
+
+    def test_one_line_per_channel_and_five_minutes(self):
+        self.play(11, 700)
+        self.play(50, 60)
+        self.play(None, 30)
+        rows = self.rows()
+        self.assertEqual([(r["number"], r["key"], r["seconds"]) for r in rows],
+                         [("1", "iptv:trt1", "300"), ("1", "iptv:trt1", "300"),
+                          ("1", "iptv:trt1", "100"), ("5", "own:Film", "60")])
+        self.assertEqual(rows[3]["name"], 'Film, "neu"')
+        self.assertEqual(int(rows[1]["start"]) - int(rows[0]["start"]), 300)
+        self.assertEqual(rows[0]["start_utc"], "2025-12-06T05:46:40Z")
+        self.assertEqual((self.dir / "viewing-2025-12.csv").stat().st_mode & 0o777, 0o640)
+
+    def test_nothing_counted_without_a_picture(self):
+        self.play(None, 600)
+        self.assertEqual(list(self.dir.iterdir()), [])
+
+    def test_old_months_go(self):
+        for month in ("2024-10", "2024-11", "2024-12", "2025-11", "notes"):
+            (self.dir / f"viewing-{month}.csv").write_text("x\n")
+        self.play(11, 10)
+        self.play(None, 2)
+        left = sorted(p.name for p in self.dir.iterdir())
+        self.assertEqual(left, ["viewing-2024-12.csv", "viewing-2025-11.csv", "viewing-2025-12.csv",
+                                "viewing-notes.csv"])
+
+    def test_guard_counts_only_while_the_picture_runs(self):
+        kodi, clock = FakeKodi(), Clock()
+
+        class Stats:
+            seen = []
+
+            def add(self, channel, seconds, describe):
+                self.seen.append((channel, seconds))
+
+        stats = Stats()
+        guard = guard_module.Guard(call=kodi, clock=clock, stats=stats)
+        guard.on_notification(on_play({"type": "channel", "id": 4}))
+        kodi.playing = True
+        for _ in range(3):
+            kodi.position += 2000
+            guard.tick()
+            clock.now += 2
+        kodi.playing = False
+        guard.tick()
+        self.assertEqual(stats.seen, [(4, 0.0), (4, 2.0), (4, 2.0), (None, 2.0)])
+
+
 if __name__ == "__main__":
     unittest.main()

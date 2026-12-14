@@ -55,7 +55,7 @@ import check_qemu_channel as channel_check  # noqa: E402
 from check_qemu_tv_visual import classify as stock_kodi_check, read_ppm  # noqa: E402
 
 FIRST_PICTURE_TIMEOUT = int(os.environ.get("DEDE_E2E_FIRST_PICTURE_TIMEOUT", "240"))
-TOTAL_STEPS = 86
+TOTAL_STEPS = 87
 HANG_TIMEOUT = int(os.environ.get("DEDE_E2E_HANG_TIMEOUT", "420"))
 PAUSE_FLAG = os.environ.get("DEDE_E2E_PAUSE_FLAG", "/tmp/dede-iptv-outage")
 SERIAL_LOG = os.environ.get("DEDE_E2E_SERIAL_LOG", "/dev/null")
@@ -578,6 +578,11 @@ def run(guest):
     check("backup-download", bool(backup))
     check("backup-restore", bool(backup) and backup_restore(session, backup)
           and wait_restart(guest, "kanald"))
+    # Viewing statistics: the time each channel ran, and the log as CSV.
+    session = admin_session()
+    check("stats-records-viewing", session is not None
+          and admin_page_contains(session, "/stats", "<td>TRT 1</td>")
+          and admin_page_contains(session, "/stats/viewing.csv", ",iptv:trt1.dede.test,TRT 1"))
     # Channel list: ATV moved before TRT 1, Show TV blocked; the TV restarts
     # with the new numbers (1 ATV, 4 Dede Film) and kanald keeps its 3.
     session = admin_session()

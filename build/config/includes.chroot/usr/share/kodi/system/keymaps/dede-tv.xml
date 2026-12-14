@@ -11,7 +11,8 @@
     CH+ / CH-     next / previous channel   (also Up/Down, Page Up/Down)
     0-9           enter channel number
                   (channel keys and digits go through service.dede-setup,
-                  which switches also while a channel is still opening)
+                  which switches also while a channel is still opening,
+                  Kodi's busy dialog included)
     Vol+ / Vol- / Mute
     Back, Left, Right, Menu, Info, Stop ... nothing (stays on TV)
   Home (no picture: start-up or channel unavailable):
@@ -225,4 +226,101 @@
       <nine>NotifyAll(dede,digit-9)</nine>
     </remote>
   </Home>
+
+  <!-- While a channel opens Kodi shows its busy dialog, which would swallow
+       the channel keys: they go to service.dede-setup here as well. -->
+  <BusyDialog>
+    <keyboard>
+      <up>NotifyAll(dede,channel-next)</up>
+      <down>NotifyAll(dede,channel-previous)</down>
+      <pageup>NotifyAll(dede,channel-next)</pageup>
+      <pagedown>NotifyAll(dede,channel-previous)</pagedown>
+      <zero>NotifyAll(dede,digit-0)</zero>
+      <one>NotifyAll(dede,digit-1)</one>
+      <two>NotifyAll(dede,digit-2)</two>
+      <three>NotifyAll(dede,digit-3)</three>
+      <four>NotifyAll(dede,digit-4)</four>
+      <five>NotifyAll(dede,digit-5)</five>
+      <six>NotifyAll(dede,digit-6)</six>
+      <seven>NotifyAll(dede,digit-7)</seven>
+      <eight>NotifyAll(dede,digit-8)</eight>
+      <nine>NotifyAll(dede,digit-9)</nine>
+      <numpadzero>NotifyAll(dede,digit-0)</numpadzero>
+      <numpadone>NotifyAll(dede,digit-1)</numpadone>
+      <numpadtwo>NotifyAll(dede,digit-2)</numpadtwo>
+      <numpadthree>NotifyAll(dede,digit-3)</numpadthree>
+      <numpadfour>NotifyAll(dede,digit-4)</numpadfour>
+      <numpadfive>NotifyAll(dede,digit-5)</numpadfive>
+      <numpadsix>NotifyAll(dede,digit-6)</numpadsix>
+      <numpadseven>NotifyAll(dede,digit-7)</numpadseven>
+      <numpadeight>NotifyAll(dede,digit-8)</numpadeight>
+      <numpadnine>NotifyAll(dede,digit-9)</numpadnine>
+    </keyboard>
+    <remote>
+      <up>NotifyAll(dede,channel-next)</up>
+      <down>NotifyAll(dede,channel-previous)</down>
+      <pageplus>NotifyAll(dede,channel-next)</pageplus>
+      <pageminus>NotifyAll(dede,channel-previous)</pageminus>
+      <channelplus>NotifyAll(dede,channel-next)</channelplus>
+      <channelminus>NotifyAll(dede,channel-previous)</channelminus>
+      <zero>NotifyAll(dede,digit-0)</zero>
+      <one>NotifyAll(dede,digit-1)</one>
+      <two>NotifyAll(dede,digit-2)</two>
+      <three>NotifyAll(dede,digit-3)</three>
+      <four>NotifyAll(dede,digit-4)</four>
+      <five>NotifyAll(dede,digit-5)</five>
+      <six>NotifyAll(dede,digit-6)</six>
+      <seven>NotifyAll(dede,digit-7)</seven>
+      <eight>NotifyAll(dede,digit-8)</eight>
+      <nine>NotifyAll(dede,digit-9)</nine>
+    </remote>
+  </BusyDialog>
+
+  <BusyDialogNoCancel>
+    <keyboard>
+      <up>NotifyAll(dede,channel-next)</up>
+      <down>NotifyAll(dede,channel-previous)</down>
+      <pageup>NotifyAll(dede,channel-next)</pageup>
+      <pagedown>NotifyAll(dede,channel-previous)</pagedown>
+      <zero>NotifyAll(dede,digit-0)</zero>
+      <one>NotifyAll(dede,digit-1)</one>
+      <two>NotifyAll(dede,digit-2)</two>
+      <three>NotifyAll(dede,digit-3)</three>
+      <four>NotifyAll(dede,digit-4)</four>
+      <five>NotifyAll(dede,digit-5)</five>
+      <six>NotifyAll(dede,digit-6)</six>
+      <seven>NotifyAll(dede,digit-7)</seven>
+      <eight>NotifyAll(dede,digit-8)</eight>
+      <nine>NotifyAll(dede,digit-9)</nine>
+      <numpadzero>NotifyAll(dede,digit-0)</numpadzero>
+      <numpadone>NotifyAll(dede,digit-1)</numpadone>
+      <numpadtwo>NotifyAll(dede,digit-2)</numpadtwo>
+      <numpadthree>NotifyAll(dede,digit-3)</numpadthree>
+      <numpadfour>NotifyAll(dede,digit-4)</numpadfour>
+      <numpadfive>NotifyAll(dede,digit-5)</numpadfive>
+      <numpadsix>NotifyAll(dede,digit-6)</numpadsix>
+      <numpadseven>NotifyAll(dede,digit-7)</numpadseven>
+      <numpadeight>NotifyAll(dede,digit-8)</numpadeight>
+      <numpadnine>NotifyAll(dede,digit-9)</numpadnine>
+    </keyboard>
+    <remote>
+      <up>NotifyAll(dede,channel-next)</up>
+      <down>NotifyAll(dede,channel-previous)</down>
+      <pageplus>NotifyAll(dede,channel-next)</pageplus>
+      <pageminus>NotifyAll(dede,channel-previous)</pageminus>
+      <channelplus>NotifyAll(dede,channel-next)</channelplus>
+      <channelminus>NotifyAll(dede,channel-previous)</channelminus>
+      <zero>NotifyAll(dede,digit-0)</zero>
+      <one>NotifyAll(dede,digit-1)</one>
+      <two>NotifyAll(dede,digit-2)</two>
+      <three>NotifyAll(dede,digit-3)</three>
+      <four>NotifyAll(dede,digit-4)</four>
+      <five>NotifyAll(dede,digit-5)</five>
+      <six>NotifyAll(dede,digit-6)</six>
+      <seven>NotifyAll(dede,digit-7)</seven>
+      <eight>NotifyAll(dede,digit-8)</eight>
+      <nine>NotifyAll(dede,digit-9)</nine>
+    </remote>
+  </BusyDialogNoCancel>
+
 </keymap>
