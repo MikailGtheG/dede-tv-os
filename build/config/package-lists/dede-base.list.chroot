@@ -43,6 +43,8 @@ systemd-resolved
 systemd-timesyncd
 # ffprobe measures local 24/7 channel video durations.
 ffmpeg
+# What the graphics card decodes and encodes (dede-media-optimize).
+vainfo
 # Remote access over WireGuard (wg-quick needs ip from iproute2).
 wireguard-tools
 iproute2

@@ -114,9 +114,15 @@ class FakeAdmin(BaseHTTPRequestHandler):
             if self.path == "/stats/viewing.csv" and state["broken"] != "no-stats":
                 return self.reply(200, "start,start_utc,seconds,number,key,name\n1,x,300,1,iptv:trt1.dede.test,TRT 1\n")
             if self.path == "/channels":
-                return self.reply(200, " ".join(state["channels"]))
+                ready = '<p class="msg ok" role="status">2 / 2 film hazır</p>' if state.get("optimized") else ""
+                return self.reply(200, " ".join(state["channels"]) + ready)
             if self.path == "/channels/7":
-                return self.reply(200, " ".join(state["films"]))
+                page = " ".join(state["films"])
+                if state.get("optimizing"):
+                    # Converted in the background: shown as .mkv from the next look on.
+                    state["films"] = [f.replace("Kurz Film.webm", "Kurz Film.mkv") for f in state["films"]]
+                    state["optimized"] = True
+                return self.reply(200, page)
             if self.path == "/controls":
                 return self.reply(200, '<input type="radio" name="output" value="auto" checked>'
                                        '<input type="radio" name="output" value="internal">')
@@ -171,6 +177,13 @@ def _signed_in_post(self, state, body):
         if state["broken"] != "restore-ignored":
             state["on_apply"]()
         return self.reply(303, location="/apply/" + "f" * 32 + "?back=/system")
+    # Built here, so the default upload (this very file) does not contain it.
+    vp9 = 'name="film"; filename="{}.webm"'.format("Kurz Film").encode()
+    if self.path == "/channels/7/upload" and vp9 in body:
+        state["films"].append("Kurz Film.webm")
+        state["optimizing"] = state["broken"] != "not-optimized"
+        state["on_apply"]()
+        return self.reply(303, location="/apply/" + "9" * 31 + "8" + "?back=/channels/7")
     if self.path == "/channels/7/upload":
         ok = f'name="csrf"\r\n\r\n{"c" * 64}'.encode() in body and 'filename="Ders Üçgen.mkv"'.encode() in body
         if not ok or state["broken"] == "admin-upload-fails":
@@ -871,6 +884,11 @@ class E2ESelfTest(unittest.TestCase):
         steps = dict(self.run_against(FakeTv(broken="release-ignored")))
         self.assertTrue(steps["dead-channel-number-skipped"])
         self.assertFalse(steps["released-channel-chosen-again"])
+
+    def test_films_left_as_uploaded_are_caught(self):
+        steps = dict(self.run_against(FakeTv(broken="not-optimized")))
+        self.assertTrue(steps["film-upload-webm"])
+        self.assertFalse(steps["films-optimized"])
 
     def test_missing_statistics_are_caught(self):
         steps = dict(self.run_against(FakeTv(broken="no-stats")))

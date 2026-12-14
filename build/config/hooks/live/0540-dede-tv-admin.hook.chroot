@@ -33,6 +33,10 @@ fi
 chmod 0755 /usr/local/libexec/dede-remote /usr/local/libexec/dede-start-volume
 ln -sfn ../dede-remote.service \
   /etc/systemd/system/multi-user.target.wants/dede-remote.service
+# Films of the own channels: even loudness, graphics-card codec (background).
+chmod 0755 /usr/local/libexec/dede-media-optimize
+ln -sfn ../dede-media.service \
+  /etc/systemd/system/multi-user.target.wants/dede-media.service
 # Live picture for the remote in the browser (only grabs while watched).
 chmod 0755 /usr/local/libexec/dede-live
 ln -sfn ../dede-live.service \

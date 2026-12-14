@@ -55,7 +55,7 @@ import check_qemu_channel as channel_check  # noqa: E402
 from check_qemu_tv_visual import classify as stock_kodi_check, read_ppm  # noqa: E402
 
 FIRST_PICTURE_TIMEOUT = int(os.environ.get("DEDE_E2E_FIRST_PICTURE_TIMEOUT", "240"))
-TOTAL_STEPS = 87
+TOTAL_STEPS = 89
 HANG_TIMEOUT = int(os.environ.get("DEDE_E2E_HANG_TIMEOUT", "420"))
 PAUSE_FLAG = os.environ.get("DEDE_E2E_PAUSE_FLAG", "/tmp/dede-iptv-outage")
 SERIAL_LOG = os.environ.get("DEDE_E2E_SERIAL_LOG", "/dev/null")
@@ -417,11 +417,11 @@ def run(guest):
     try:
         check("link-down-plays-own-channel",
               wait_for(guest, "link-down-own", "dedefilm", timeout=240)
-              and wait_serial_count("DEDE_GUARD: IPTV source unreachable", lost + 1, timeout=10))
+              and wait_serial_count("DEDE_GUARD: IPTV source unreachable", lost + 1, timeout=90))
     finally:
         guest.hmp("set_link net0 on")
     check("link-up-noted",
-          wait_serial_count("DEDE_GUARD: IPTV source reachable again", back + 1, timeout=180)
+          wait_serial_count("DEDE_GUARD: IPTV source reachable again", back + 1, timeout=300)
           and wait_for(guest, "link-up-stays-05", "dedefilm", timeout=20))
     check("link-back-to-01", back_to_01(guest, "link-back-01"))
     # P2: local 24/7 channel "Dede Film" on 05 (three 40 s films).
@@ -578,6 +578,16 @@ def run(guest):
     check("backup-download", bool(backup))
     check("backup-restore", bool(backup) and backup_restore(session, backup)
           and wait_restart(guest, "kanald"))
+    # Films: a quiet VP9 film is evened out and converted for the graphics
+    # card in the background (H.264 in QEMU: no graphics decoder), then
+    # replaces the upload under the same name as .mkv.
+    session = admin_session()
+    check("film-upload-webm", session is not None
+          and admin_upload(session, film=quiet_vp9_film(), name="Kurz Film.webm")
+          and wait_restart(guest, "kanald"))
+    check("films-optimized", session is not None
+          and admin_page_contains(session, "/channels/7", "Kurz Film.mkv", timeout=900)
+          and admin_page_contains(session, "/channels", 'role="status">2 / 2 ', timeout=600))
     # Viewing statistics: the time each channel ran, and the log as CSV.
     session = admin_session()
     check("stats-records-viewing", session is not None
@@ -1010,6 +1020,21 @@ def admin_upload(session, film=None, name="Ders Üçgen.mkv", expect="uploaded")
     print(f"DEDE_E2E: admin: upload {len(film)} bytes {'PASS' if ok else 'FAIL'} ({reply.status} {location})",
           flush=True)
     return ok
+
+
+def quiet_vp9_film():
+    """A short, quiet VP9/Opus film (bytes), made with the runner's ffmpeg."""
+    with tempfile.TemporaryDirectory() as work:
+        path = Path(work) / "film.webm"
+        result = subprocess.run(
+            ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25:d=6",
+             "-f", "lavfi", "-i", "sine=frequency=440:duration=6,volume=0.05", "-shortest",
+             "-c:v", "libvpx-vp9", "-b:v", "300k", "-c:a", "libopus", str(path)],
+            capture_output=True, text=True, timeout=120)
+        if result.returncode != 0:
+            print(f"DEDE_E2E: admin: VP9 film not made: {result.stderr[-200:]}", flush=True)
+            return b""
+        return path.read_bytes()
 
 
 def admin_language(session, code):

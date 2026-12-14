@@ -1,0 +1,38 @@
+[Unit]
+Description=Dede TV: films even in loudness and playable by the graphics card (background)
+After=local-fs.target dede-fix-owners.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/libexec/dede-media-optimize
+Restart=always
+RestartSec=30
+StandardOutput=journal+console
+# The console's user owns the films; the graphics card encodes (render).
+User=dede-admin
+Group=dede
+SupplementaryGroups=render video
+UMask=0027
+# Only time the TV leaves unused: the idle CPU class and idle disk access.
+CPUSchedulingPolicy=idle
+IOSchedulingClass=idle
+CPUWeight=1
+IOWeight=1
+MemoryMax=1G
+RuntimeDirectory=dede-media
+RuntimeDirectoryMode=0755
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/srv/dede-tv/media
+PrivateTmp=true
+PrivateNetwork=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictNamespaces=true
+LockPersonality=true
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target
