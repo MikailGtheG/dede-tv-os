@@ -20,6 +20,11 @@ DEFAULT_RPC = rpc
 
 CHANNEL_WAIT_S = int(os.environ.get("DEDE_AUTOPLAY_CHANNEL_WAIT", "240"))
 START_WAIT_S = int(os.environ.get("DEDE_AUTOPLAY_START_WAIT", "60"))
+# A PVR client that connects late (e.g. its EPG download still retrying)
+# adds its channels seconds after the others: wait until the list is stable.
+SETTLE_POLLS = 4
+SETTLE_MAX_POLLS = 30
+SETTLE_STEP_S = 2.0
 
 
 def tv_channels():
@@ -73,6 +78,25 @@ def choose(channels):
     return min(channels, key=lambda c: (number(c), c["channelid"]))
 
 
+def settled(channels):
+    ids = {c["channelid"] for c in channels}
+    stable = 0
+    for _ in range(SETTLE_MAX_POLLS):
+        if stable >= SETTLE_POLLS:
+            break
+        time.sleep(SETTLE_STEP_S)
+        try:
+            newer = tv_channels()
+        except (OSError, RpcError):
+            newer = []
+        newer_ids = {c["channelid"] for c in newer}
+        if newer and newer_ids != ids:
+            channels, ids, stable = newer, newer_ids, 0
+        else:
+            stable += 1
+    return channels
+
+
 def dede_skin_active():
     result = rpc("Settings.GetSettingValue", {"setting": "lookandfeel.skin"})
     return isinstance(result, dict) and result.get("value") == "skin.dede-tv"
@@ -111,6 +135,7 @@ def main():
         # No IPTV source configured or reachable: stay on the TV home screen.
         print("DEDE_AUTOPLAY: no TV channels available", file=sys.stderr)
         return 1
+    channels = settled(channels)
     if wait_for(playing, 1, step=1.0):
         print("DEDE_AUTOPLAY: playback started meanwhile")
         return 0
