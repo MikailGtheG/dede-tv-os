@@ -113,6 +113,12 @@ class FakeAdmin(BaseHTTPRequestHandler):
                 return self.reply(200, "<tr><td>TRT 1</td><td>0:12</td></tr>")
             if self.path == "/stats/viewing.csv" and state["broken"] != "no-stats":
                 return self.reply(200, "start,start_utc,seconds,number,key,name\n1,x,300,1,iptv:trt1.dede.test,TRT 1\n")
+            if self.path == "/cameras":
+                saved = state.get("camera_password")
+                if not saved or state["broken"] == "camera-silent":
+                    return self.reply(200, "<p>Noch kein Bericht</p>")
+                leak = saved if state["broken"] == "camera-leak" else ""
+                return self.reply(200, f'<strong class="warn">Kamera nicht erreichbar</strong>{leak}')
             if self.path == "/channels":
                 ready = '<p class="msg ok" role="status">2 / 2 film hazır</p>' if state.get("optimized") else ""
                 return self.reply(200, " ".join(state["channels"]) + ready)
@@ -256,6 +262,9 @@ def _signed_in_post(self, state, body):
         elif act == "toggle":
             blocked ^= {order[row]}
         return self.reply(200, lineup_page(tv, order, blocked))
+    if self.path == "/cameras" and form.get("enabled") == "1":
+        state["camera_password"] = form.get("cam_password_0")
+        return self.reply(303, location="/apply/" + "e" * 31 + "6" + "?back=/cameras")
     if self.path == "/system/measure":
         state["measured"] = state["broken"] != "no-measurement"
         return self.reply(303, location="/apply/" + "6" * 32 + "?back=/system")
@@ -894,6 +903,12 @@ class E2ESelfTest(unittest.TestCase):
         steps = dict(self.run_against(FakeTv(broken="no-stats")))
         self.assertFalse(steps["stats-records-viewing"])
         self.assertTrue(steps["lineup-saved"])
+
+    def test_silent_or_leaking_camera_module_is_caught(self):
+        for broken in ("camera-silent", "camera-leak"):
+            steps = dict(self.run_against(FakeTv(broken=broken)))
+            self.assertFalse(steps["camera-module-reports"], broken)
+            self.assertTrue(steps["lineup-saved"], broken)
 
     def test_ignored_lineup_is_caught(self):
         steps = dict(self.run_against(FakeTv(broken="lineup-ignored")))

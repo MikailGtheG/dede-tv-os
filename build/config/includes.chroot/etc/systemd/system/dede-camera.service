@@ -1,0 +1,39 @@
+[Unit]
+Description=Dede TV camera module: back up Tapo SD-card recordings to Nextcloud
+Wants=network-online.target
+After=network-online.target dede-fix-owners.service
+# Switched on in the console (dede-admin-apply writes the configuration).
+ConditionPathExists=/etc/dede-tv/cameras.json
+
+[Service]
+Type=simple
+ExecStartPre=/usr/bin/python3 -c "import json,sys; sys.exit(0 if json.load(open('/etc/dede-tv/cameras.json')).get('enabled') else 1)"
+ExecStart=/usr/bin/python3 /usr/local/libexec/dede-camera-backup
+Restart=on-failure
+RestartSec=60
+StandardOutput=journal+console
+User=dede-cam
+Group=dede-cam
+SupplementaryGroups=dede
+UMask=0027
+Nice=10
+IOSchedulingClass=idle
+MemoryMax=512M
+RuntimeDirectory=dede-camera
+RuntimeDirectoryMode=0755
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/srv/dede-tv/cameras
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictNamespaces=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=true
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

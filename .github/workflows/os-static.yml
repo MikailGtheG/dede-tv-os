@@ -251,6 +251,8 @@ jobs:
           python3 -m unittest discover -s tests -p "test_lineup.py" -v
           command -v ffmpeg >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q ffmpeg; }
           python3 -m unittest discover -s tests -p "test_media_optimize.py" -v
+          python3 -c "import requests" 2>/dev/null || python3 -m pip install --quiet requests
+          python3 -m unittest discover -s tests -p "test_camera_backup.py" -v
           python3 -m unittest discover -s tests -p "test_fix_owners.py" -v
           sh -n build/config/hooks/live/0560-dede-update.hook.chroot
           sh -n build/config/hooks/live/0550-dede-data.hook.chroot
