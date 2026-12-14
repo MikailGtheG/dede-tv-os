@@ -7,7 +7,7 @@ ExecStart=/usr/bin/python3 /usr/local/libexec/dede-admin-apply
 UMask=0077
 NoNewPrivileges=true
 ProtectSystem=strict
-ReadWritePaths=/etc/dede-tv /etc/wireguard /var/lib/dede-tv-admin
+ReadWritePaths=/etc/dede-tv /etc/wireguard /var/lib/dede-tv-admin -/srv/dede-tv/lineup
 # Asks dede-remote for the next key press (learn).
 ReadWritePaths=-/run/dede-remote
 # Developer mode: the SSH key and its end time.

@@ -43,7 +43,7 @@ NoNewPrivileges=true
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectSystem=strict
-ReadWritePaths=/home/dede /run/dede-tv
+ReadWritePaths=/home/dede /run/dede-tv -/srv/dede-tv/lineup
 ProtectHome=read-only
 PrivateTmp=true
 

@@ -1,0 +1,68 @@
+#!/usr/bin/python3
+"""Apply the channel line-up (dede_lineup) at every kiosk start, after
+dede-iptv-provision and dede-virtual-sync wrote their playlists: numbers
+both playlists in the administrator's order, leaves blocked channels out and
+lists every channel for the administration console (channels.json).
+
+Runs as the TV user. Exit 0 = applied, 1 = not applied (TV still starts)."""
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, os.environ.get("DEDE_TV_LIB", "/usr/local/lib/dede-tv"))
+import dede_lineup  # noqa: E402
+
+HOME = Path(os.environ.get("HOME", "/home/dede"))
+DATA = HOME / ".local" / "share" / "dede-tv"
+IPTV_SOURCE = DATA / "iptv-source.m3u"
+IPTV_PLAYLIST = DATA / "iptv.m3u"
+OWN_PLAYLIST = DATA / "virtual.m3u"
+INSTANCES = HOME / ".kodi" / "userdata" / "addon_data" / "pvr.iptvsimple"
+
+
+def log(message, error=False):
+    print(f"DEDE_LINEUP: {message}", file=sys.stderr if error else sys.stdout, flush=True)
+
+
+def read(path):
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def uses(instance, playlist):
+    """True if that IPTV Simple instance reads this playlist file."""
+    settings = read(INSTANCES / instance) or ""
+    return f">{playlist}<" in settings
+
+
+def main():
+    iptv_text = read(IPTV_SOURCE) if uses("instance-settings-1.xml", IPTV_PLAYLIST) else None
+    own_text = read(OWN_PLAYLIST) if uses("instance-settings-2.xml", OWN_PLAYLIST) else None
+    iptv_header, iptv = dede_lineup.parse_m3u(iptv_text or "", "iptv")
+    own_header, own = dede_lineup.parse_m3u(own_text or "", "own")
+    lineup = dede_lineup.read_lineup()
+    if iptv_text is None and (INSTANCES / "instance-settings-1.xml").exists():
+        # Kodi fetches the internet channels itself this time: their numbers
+        # are the provider's, so the own channels keep theirs too.
+        lineup = None
+    entries = dede_lineup.assign(iptv, own, lineup)
+    shown = [e for e in entries if e["number"] is not None]
+    try:
+        if iptv_text is not None:
+            dede_lineup.write_atomic(IPTV_PLAYLIST, dede_lineup.render_m3u(
+                iptv_header, [e for e in shown if e["kind"] == "iptv"]), mode=0o600)
+        if own_text is not None:
+            dede_lineup.write_atomic(OWN_PLAYLIST, dede_lineup.render_m3u(
+                own_header, [e for e in shown if e["kind"] == "own"]), mode=0o600)
+        dede_lineup.write_atomic(dede_lineup.SUMMARY, dede_lineup.summary(entries))
+    except OSError as error:
+        log(f"not applied ({type(error).__name__})", error=True)
+        return 1
+    log(f"{len(shown)} channels shown, {len(entries) - len(shown)} blocked")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
