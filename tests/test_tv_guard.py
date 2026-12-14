@@ -7,6 +7,8 @@ from pathlib import Path
 import socket
 import sys
 import unittest
+import tempfile
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 LIB = ROOT / "build/config/includes.chroot/usr/local/lib/dede-tv"
@@ -76,6 +78,9 @@ def on_play(item):
 
 class GuardTests(unittest.TestCase):
     def setUp(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.request = Path(tmp) / "channel-request"
+        self.enterContext(patch.object(guard_module, "REQUEST", self.request))
         self.kodi = FakeKodi()
         self.clock = Clock()
         self.guard = guard_module.Guard(call=self.kodi, clock=self.clock)
@@ -199,6 +204,36 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(self.kodi.opened(), [5])
         self.assertFalse(any("unavailable" in line for line in self.logs))
         self.assertTrue(any("programme item ended, continuing" in line for line in self.logs))
+
+    def test_channel_key_after_eof_wins_before_onplay(self):
+        self.guard.on_notification(on_play({"type": "channel", "id": 70}))
+        self.guard.on_notification({"method": "Player.OnStop", "params": {"data": {"end": True}}})
+        self.clock.now += 0.138
+        self.request.write_text(f"{self.clock.now} 10")
+        self.run_for(guard_module.OPEN_GRACE_S - 1, step=1)
+        self.assertEqual(self.guard.target, 10)
+        self.assertEqual(self.kodi.opened(), [], "do not interrupt the viewer's open")
+        self.run_for(10, step=1)
+        self.assertEqual(self.kodi.opened(), [10], "retry only the new channel")
+
+    def test_old_channel_stop_after_new_play_is_ignored(self):
+        self.guard.on_notification(on_play({"type": "channel", "id": 10}))
+        self.guard.on_notification({"method": "Player.OnStop", "params": {"data": {
+            "end": True, "item": {"type": "channel", "id": 70}}}})
+        self.guard.tick()
+        self.assertEqual(self.kodi.opened(), [])
+
+    def test_stale_or_invalid_requests_do_not_block_natural_continuation(self):
+        for request in ("999 10", "1001 10", "invalid"):
+            with self.subTest(request=request):
+                self.guard.on_notification(on_play({"type": "channel", "id": 70}))
+                self.request.write_text(request)
+                if request == "1001 10":
+                    self.clock.now += guard_module.OPEN_GRACE_S + 1
+                self.guard.on_notification({"method": "Player.OnStop", "params": {"data": {"end": True}}})
+                self.kodi.calls.clear()
+                self.guard.tick()
+                self.assertEqual(self.kodi.opened(), [70])
 
     def test_slow_continuation_is_not_opened_twice(self):
         # Seen in a one-core VM: the next film needed more than 2 s, the

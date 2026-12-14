@@ -53,6 +53,7 @@ TICK_S = 2.0
 # film (plugin.video.dede-virtual, up to 10 s), and slow machines need
 # longer. Opening it again meanwhile only aborts that attempt.
 OPEN_GRACE_S = 20
+REQUEST = Path("/run/dede-tv/channel-request")
 # Fallback to own channels: after this long without a picture, ask whether
 # the IPTV source is reachable at all; while it is not, check every so often.
 FALLBACK_AFTER_S = 15
@@ -282,12 +283,17 @@ class Guard:
         self.last_progress = 0.0
         self.caching_since = None
         self.reopen_now = False
+        self.last_play = 0.0
         self.opening_until = 0.0
 
     # -- notifications -------------------------------------------------
     def on_notification(self, document):
         if document.get("method") == "Player.OnStop":
             data = (document.get("params") or {}).get("data") or {}
+            item = data.get("item") or {}
+            if (isinstance(item, dict) and item.get("type") == "channel"
+                    and type(item.get("id")) is int and item["id"] != self.target):
+                return  # late stop from the previous channel
             if data.get("end") is True and self.target is not None:
                 # A local 24/7 channel's film ended: the next one is due now.
                 self.reopen_now = True
@@ -301,16 +307,33 @@ class Guard:
                 self.target = None
                 self.failing = False
             return
+        self.last_play = self.clock()
+        self.select_channel(item["id"])
+
+    def select_channel(self, channel):
         self.reopen_now = False
         self.open_failed = False
         self.opening_until = self.clock() + OPEN_GRACE_S
-        if item["id"] != self.target:
+        if channel != self.target:
             # A new request by the viewer: forget the old channel's failures.
-            self.target = item["id"]
+            self.target = channel
             self.failing = False
             self.failing_since = None
             self.attempts = 0
             self.last_time = None
+
+    def pending_choice(self):
+        """keys.py publishes before Player.Open. Only honour a choice newer
+        than the last OnPlay and still within the normal opening grace."""
+        try:
+            with REQUEST.open(encoding="ascii") as handle:
+                stamp, channel = handle.read(64).split()
+            stamp, channel = float(stamp), int(channel)
+        except (OSError, ValueError):
+            return None
+        if self.last_play < stamp and 0 <= self.clock() - stamp < OPEN_GRACE_S and channel > 0:
+            return channel
+        return None
 
     # -- periodic check ------------------------------------------------
     def window(self):
@@ -633,6 +656,13 @@ class Guard:
         if self.target is None or window == WINDOW_CHANNEL_LIST:
             return
         if self.reopen_now:
+            choice = self.pending_choice()
+            if choice is not None:
+                # The keys already sent Player.Open. Wait for its OnPlay,
+                # and retry the chosen channel if the open never completes.
+                log(f"programme ended during switch to channel id {choice}")
+                self.select_channel(choice)
+                return
             self.reopen_now = False
             log(f"channel id {self.target}: programme item ended, continuing")
             self.opening_until = now + OPEN_GRACE_S

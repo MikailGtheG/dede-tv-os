@@ -8,6 +8,7 @@ import struct
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -88,6 +89,32 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(data[:size], self.iso.read_bytes()[:size])
         self.assertEqual(data[size:], b"\xff" * (100 * 2048 - size))
         self.assertIn("blockdev --rereadpt", self.calls.read_text())
+
+    def test_busy_reread_recovers_then_settles_before_partitioning(self):
+        busy = subprocess.CalledProcessError(1, ["blockdev"],
+                                             stderr="blockdev: ioctl error on BLKRRPART: Device or resource busy")
+        ok = subprocess.CompletedProcess([], 0, "")
+        with patch.object(subprocess, "run", side_effect=[ok, busy, ok, ok]) as run, \
+                patch.object(self.install.time, "sleep") as sleep:
+            self.install.reread_partitions("/dev/sdb")
+        sleep.assert_called_once()
+        settle = ["udevadm", "settle"]
+        reread = ["blockdev", "--rereadpt", "/dev/sdb"]
+        self.assertEqual([list(c.args[0]) for c in run.call_args_list], [settle, reread, reread, settle])
+        self.assertEqual(run.call_args_list[1].kwargs["env"]["LC_ALL"], "C")
+
+    def test_busy_retries_are_bounded_and_other_errors_propagate(self):
+        for message, count in (("BLKRRPART: Device or resource busy", 6),
+                               ("BLKRRPART: Input/output error", 1), ("open: Device or resource busy", 1)):
+            error = subprocess.CalledProcessError(1, ["blockdev"], stderr=message)
+            with self.subTest(message=message), patch.object(self.install, "run"), \
+                    patch.object(subprocess, "run", side_effect=error) as run, \
+                    patch.object(self.install.time, "sleep") as sleep, \
+                    self.assertRaises(subprocess.CalledProcessError) as caught:
+                self.install.reread_partitions("/dev/sdb")
+            self.assertIs(caught.exception, error)
+            self.assertEqual(run.call_count, count)
+            self.assertEqual(sleep.call_count, count - 1)
 
     def test_partitions_of_a_used_stick_behind_the_image_are_dropped(self):
         # Real sfdisk on a disk file: the image's partition stays, the

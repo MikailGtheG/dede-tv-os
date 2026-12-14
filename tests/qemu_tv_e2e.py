@@ -654,7 +654,7 @@ def run_persistence(guest):
     check("cd-large-upload-refused", session is not None and admin_create_channel(session)
           and admin_upload(session, LARGE_FILM, "Gross.mkv", expect="needs-install"))
     if not check("installed-to-disk", session is not None and request_install(session, "sda")
-                 and serial_contains("DEDE_INSTALL: installed to /dev/sda", timeout=1500)):
+                 and wait_for_install()):
         return steps
     # The owner removes the CD and restarts.
     guest.hmp("eject -f cdrom")
@@ -750,7 +750,7 @@ def run_stick(guest):
     check("stick-admin-setup", admin_setup())
     session = admin_session()
     if not check("stick-installed-to-disk", session is not None and request_install(session, "sda")
-                 and serial_contains("DEDE_INSTALL: installed to /dev/sda", timeout=1500)):
+                 and wait_for_install()):
         return steps
     in_use = serial_count(IN_USE)
     guest.hmp("device_del stick")
@@ -1825,13 +1825,21 @@ def virtual_positions_ok(minimum, timeout=60):
         time.sleep(2)
 
 
-def serial_contains(*needles, timeout=30):
+def wait_for_install():
+    return serial_contains("DEDE_INSTALL: installed to /dev/sda", timeout=1500,
+                           fail_on="DEDE_INSTALL: failed:")
+
+
+def serial_contains(*needles, timeout=30, fail_on=None):
     """The guest's serial console (QEMU -serial) shows the guard's events."""
     deadline = time.monotonic() + timeout
     while True:
         try:
             text = Path(SERIAL_LOG).read_bytes().decode("utf-8", "replace")
             for line in text.splitlines():
+                if fail_on and fail_on in line:
+                    print(f"DEDE_E2E: serial: {line.strip()[:300]}", flush=True)
+                    return False
                 if all(needle in line for needle in needles):
                     print(f"DEDE_E2E: serial: {line.strip()[:200]}", flush=True)
                     return True

@@ -7,6 +7,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -49,13 +50,30 @@ class AllChannels(Kodi):
 class KeysTests(unittest.TestCase):
     def setUp(self):
         self.kodi, self.logs, self.home = AllChannels(), [], Home()
-        tmp = tempfile.mkdtemp()
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.object(keys, "REQUEST", Path(tmp) / "channel-request"))
         self.own = offline.Offline(self.kodi.rpc, self.kodi.builtins.append, self.home,
                                    f"{tmp}/keymaps/dede-offline.xml", self.logs.append)
         self.keys = keys.Keys(self.own, self.kodi.rpc, self.home, self.logs.append)
 
     def wait_digits(self):
         self.keys.tick(time.monotonic() + keys.DIGIT_WAIT_S)
+
+    def test_choice_is_visible_before_open(self):
+        rpc = self.keys.rpc
+
+        def observe(text):
+            if json.loads(text)["method"] == "Player.Open":
+                stamp, channel = keys.REQUEST.read_text().split()
+                self.assertEqual(int(channel), 10)
+                self.assertLessEqual(float(stamp), time.monotonic())
+            return rpc(text)
+
+        self.keys.rpc = observe
+        self.keys.handle("digit-0")
+        self.keys.handle("digit-1")
+        self.wait_digits()
+        self.assertEqual(self.kodi.opened, [10])
 
     def test_channel_keys_switch_at_once(self):
         self.keys.on_play(json.dumps({"item": {"id": 20, "type": "channel"}, "player": {"playerid": 1}}))

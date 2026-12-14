@@ -695,6 +695,20 @@ def _fast_clock():
         yield now
 
 
+class InstallWaitTest(unittest.TestCase):
+    def test_explicit_error_stops_wait_immediately(self):
+        with patch.object(Path, "read_bytes", return_value=b"DEDE_INSTALL: failed: blockdev exited 1"), \
+                patch.object(e2e.time, "sleep", side_effect=AssertionError("waited after failure")):
+            self.assertFalse(e2e.wait_for_install())
+
+    def test_busy_is_not_terminal_and_success_is_required(self):
+        with patch.object(Path, "read_bytes", side_effect=[b"DEDE_INSTALL: busy, retrying",
+                                                          b"DEDE_INSTALL: installed to /dev/sda"]), \
+                patch.object(e2e.time, "sleep") as sleep:
+            self.assertTrue(e2e.wait_for_install())
+        sleep.assert_called_once()
+
+
 class MediaWaitTest(unittest.TestCase):
     def wait(self, pages, **limits):
         def response(page):
