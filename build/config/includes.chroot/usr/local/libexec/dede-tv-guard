@@ -73,6 +73,7 @@ REVIVE_EVERY_S = 30 * 60
 # An internet channel without a picture this long (stalled or not opening)
 # while the source answers is skipped like a dead one and rechecked with them.
 GIVE_UP_S = 45
+RECOVERY_STABLE_S = 45
 REVIVE_GAP_S = 5
 
 
@@ -270,6 +271,7 @@ class Guard:
         self.open_failed = False
         self.next_revive = clock() + REVIVE_EVERY_S
         self.failing_since = None
+        self.healthy_since = None
         self.offline = False
         self.next_probe = 0.0
         self.next_check = 0.0
@@ -319,6 +321,7 @@ class Guard:
             self.target = channel
             self.failing = False
             self.failing_since = None
+            self.healthy_since = None
             self.attempts = 0
             self.last_time = None
 
@@ -435,6 +438,7 @@ class Guard:
         self.target = choice
         self.failing = False
         self.failing_since = None
+        self.healthy_since = None
         self.attempts = 0
         self.last_time = None
         self.opening_until = now + OPEN_GRACE_S
@@ -539,6 +543,7 @@ class Guard:
         self.target = channelid
         self.failing = False
         self.failing_since = None
+        self.healthy_since = None
         self.attempts = 0
         self.last_time = None
         self.open_failed = False
@@ -621,6 +626,7 @@ class Guard:
             self.call("Input.Back")
             # Kodi gave up opening: no need to wait out the opening grace.
             self.open_failed = self.target is not None
+            self.healthy_since = None
             return
         playerid = self.video_player()
         if playerid is not None:
@@ -634,11 +640,16 @@ class Guard:
                 # a fallback candidate again.
                 self.tried.discard(self.target)
                 if self.failing:
-                    log(f"channel id {self.target} recovered after {self.attempts} retries")
-                self.failing = False
-                self.failing_since = None
-                self.attempts = 0
+                    if self.healthy_since is None:
+                        self.healthy_since = now
+                    if now - self.healthy_since >= RECOVERY_STABLE_S:
+                        log(f"channel id {self.target} recovered after {self.attempts} retries")
+                        self.failing = False
+                        self.failing_since = None
+                        self.healthy_since = None
+                        self.attempts = 0
             elif self.target is not None:
+                self.healthy_since = None
                 self.watch(now, None)
                 if not self.failing:
                     self.failing = True
@@ -650,6 +661,7 @@ class Guard:
                 if now >= self.next_retry:
                     self.retry(now, "stalled")
             return
+        self.healthy_since = None
         self.last_time = None
         self.caching_since = None
         self.watch(now, None)
@@ -670,6 +682,8 @@ class Guard:
             return
         # Retries keep the opening grace going; the fallback must not wait for it.
         if self.failing and self.fall_back(now):
+            return
+        if self.failing and self.give_up(now):
             return
         if now < self.opening_until and not self.open_failed:
             return
