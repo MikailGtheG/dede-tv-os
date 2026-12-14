@@ -220,7 +220,21 @@ class ApplyTests(unittest.TestCase):
         (self.tmp / "lineup").mkdir()
         dead = self.tmp / "lineup" / "dead.json"
         dead.write_text(json.dumps({"iptv:a": 1, "iptv:b": 2}))
-        self.assertTrue(self.send({"kind": "dead-release", "key": "iptv:a"})["ok"])
+        from test_tv_guard import guard_module
+        store = guard_module.DeadStore(dead)
+        stale = dict(store.get())
+        old = os.umask(0o077)
+        try:
+            self.assertTrue(self.send({"kind": "dead-release", "key": "iptv:a"})["ok"])
+        finally:
+            os.umask(old)
+        self.assertEqual(dead.stat().st_mode & 0o777, 0o644)
+        now = int(time.time())
+        self.assertTrue(store.protected("iptv:a", now + 890))
+        self.assertFalse(store.protected("iptv:a", now + 901))
+        store.save(stale)
+        store.get()
+        store.save(stale)  # late result must not undo the manual release
         self.assertEqual(json.loads(dead.read_text()), {"iptv:b": 2})
         self.assertTrue(self.send({"kind": "dead-release", "key": "iptv:zzz"})["ok"])
         self.assertEqual(self.send({"kind": "dead-release", "key": "../x"})["error"], "bad-request")

@@ -113,10 +113,10 @@ class OfflineTests(unittest.TestCase):
         self.own.step(1)
         self.assertEqual(self.kodi.opened, [])
 
-    def test_only_own_channels_can_be_chosen(self):
+    def test_explicit_offline_retry(self):
         self.own.update(True)
         self.own.handle("select", "2")
-        self.assertEqual(self.kodi.builtins, ["Action(reloadkeymaps)"])
+        self.assertEqual(self.kodi.builtins[-1], "Action(Select)")
         self.own.handle("select", "7")
         self.assertEqual(self.kodi.builtins[-1], "Action(Select)")
 
@@ -125,19 +125,31 @@ class OfflineTests(unittest.TestCase):
         self.own.handle("select", "2")
         self.assertEqual(self.kodi.opened, [])
 
-    def test_dead_channels_grey_and_not_chosen_online(self):
+    def test_dead_channels_grey_but_selectable_online(self):
         self.own.update(False, [2])
         self.assertTrue(self.keymap.exists())
         self.assertEqual(self.home.props["dede.dead.1"], "2")
         self.assertNotIn("dede.offline", self.home.props)
         self.own.handle("select", "2")
-        self.assertEqual(self.kodi.builtins, ["Action(reloadkeymaps)"])
-        self.assertIn("DEDE_OFFLINE: channel 2 not available", self.logs)
+        self.assertEqual(self.kodi.builtins[-1], "Action(Select)")
         self.own.handle("select", "1")
         self.assertEqual(self.kodi.builtins[-1], "Action(Select)")
         self.own.update(False, [])
         self.assertFalse(self.keymap.exists())
         self.assertEqual(self.home.props["dede.dead.1"], "")
+
+    def test_full_list_and_local_collision(self):
+        listed = [{"key": f"iptv:{n}", "number": n} for n in range(1, 2001)]
+        (self.tmp / "dead.json").write_text(json.dumps({e["key"]: 1 for e in listed}))
+        (self.tmp / "channels.json").write_text(json.dumps({"channels": listed}))
+        self.own.update(False, offline.read_dead(str(self.tmp)))
+        self.assertEqual(self.home.props["dede.dead.2000"], "2000")
+        listed.append({"key": "own:film", "number": 2})
+        (self.tmp / "channels.json").write_text(json.dumps({"channels": listed}))
+        self.own.update(False, offline.read_dead(str(self.tmp)))
+        self.assertNotIn(2, self.own.dead)
+        self.assertEqual(self.home.props["dede.dead.2000"], "")
+        self.assertEqual(self.home.props["dede.dead.21"], "22")
 
     def test_dead_numbers_from_the_guard_and_the_line_up(self):
         (self.tmp / "dead.json").write_text(json.dumps({"iptv:atv": 1, "iptv:gone": 2}))

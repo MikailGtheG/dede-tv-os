@@ -115,26 +115,25 @@ class KeysTests(unittest.TestCase):
         self.assertEqual(self.kodi.opened, [70], "no channel 9")
         self.assertIn("DEDE_KEYS: no channel 9", self.logs)
 
-    def test_offline_only_own_channels(self):
+    def test_offline_steps_own_but_explicit_selection_retries(self):
         self.own.update(True)
         self.keys.on_play(json.dumps({"item": {"id": 10, "type": "channel"}}))
         self.keys.handle("channel-next")       # 1 -> 5 (own only)
-        self.keys.handle("digit-2")            # internet channel: nothing
+        self.keys.handle("digit-2")            # explicit retry
         self.wait_digits()
         self.keys.handle("digit-7")
         self.wait_digits()
-        self.assertEqual(self.kodi.opened, [50, 70])
+        self.assertEqual(self.kodi.opened, [50, 20, 70])
         self.keys.handle("select", "2")
-        self.assertEqual(self.kodi.builtins, ["Action(reloadkeymaps)"])
+        self.assertEqual(self.kodi.builtins[-1], "Action(Select)")
 
     def test_dead_channels_are_skipped(self):
         self.own.update(False, [2, 5])
         self.keys.on_play(json.dumps({"item": {"id": 10, "type": "channel"}}))
         self.keys.handle("channel-next")       # 1 -> 7 (2 and 5 dead)
-        self.keys.handle("digit-2")            # dead: nothing
+        self.keys.handle("digit-2")            # retry despite grey
         self.wait_digits()
-        self.assertEqual(self.kodi.opened, [70])
-        self.assertIn("DEDE_KEYS: no channel 2", self.logs)
+        self.assertEqual(self.kodi.opened, [70, 20])
 
     def test_bad_messages_do_nothing(self):
         for message in ("digit-", "digit-12", "digit-x", "reboot", ""):

@@ -257,7 +257,8 @@ def _signed_in_post(self, state, body):
         blocked = {listed[int(i)] for i in form.get("blocked", "").split(",") if i}
         if form.get("release"):
             if state["broken"] != "release-ignored":
-                tv.dead.discard(listed[int(form["release"])])
+                tv.dead.discard(form["release"])
+                tv.released = True
             return self.reply(303, location="/apply/" + "e" * 31 + "4" + "?back=/lineup")
         act, _, row = form.get("act", "").partition(":")
         if act == "save":
@@ -321,7 +322,7 @@ def lineup_page(tv, order, blocked):
     """The console's channel list: rows in draft order, positions as values."""
     listed = tv.lineup_keys()
     rows = "".join(f'<div class="row film"><span class="title">{NAMES[k]}<span class="size">x</span>'
-                   + (f'<button name="release" value="{listed.index(k)}">' if k in tv.dead else "")
+                   + (f'<button name="release" value="{k}" data-index="{listed.index(k)}">' if k in tv.dead else "")
                    + "</span></div>" for k in order)
     return (f'<input type="hidden" name="order" value="{",".join(str(listed.index(k)) for k in order)}">'
             f'<input type="hidden" name="blocked" value="{",".join(sorted(str(listed.index(k)) for k in blocked))}">'
@@ -366,6 +367,7 @@ class FakeTv:
         self.list_idle = 0
         self.opening = False
         self.dead = set()
+        self.released = False
         self.lineup = None
         self.numbers = {"1": 0, "2": 1, "3": 2, "4": 3, "5": 4, "6": 5}
 
@@ -468,7 +470,8 @@ class FakeTv:
                 self.highlight = max(self.highlight - 1, 0)
             elif name == "ret" and own_only and ORDER[self.highlight] != "dedefilm":
                 self.serial_line(f"DEDE_CI_KODI: log| DEDE_OFFLINE: channel {self.highlight + 1} "
-                                 "not available")
+                                 "selected")
+                self.index, self.list_open = self.highlight, False
             elif name == "ret":
                 self.index, self.list_open = self.highlight, False
             elif name == "esc":
@@ -489,7 +492,8 @@ class FakeTv:
         elif name == "esc" and self.broken == "back-leaves-tv":
             self.home = True
         elif name.isdigit() and own_only:
-            self.serial_line(f"DEDE_CI_KODI: log| DEDE_KEYS: no channel {name}")
+            self.serial_line(f"DEDE_CI_KODI: log| DEDE_KEYS: channel {name}")
+            self.index = int(name) - 1
         elif name.isdigit() and self.broken != "no-number-entry":
             self.entry += name
             if self.entry == "07":
@@ -503,13 +507,13 @@ class FakeTv:
                 self.entry, self.opening = "", True
             elif self.entry == "90":
                 self.entry = ""
-                if "offline" in self.dead:
-                    self.serial_line("DEDE_CI_KODI: log| DEDE_KEYS: no channel 90")
-                    return
                 self.serial_line("DEDE_CI_KODI: log| DEDE_KEYS: channel 90")
                 self.serial_line("DEDE_GUARD: channel id 7 not playing (external stream unavailable)")
                 if self.broken == "dead-not-skipped":
                     self.home = True
+                    return
+                if self.released:
+                    self.serial_line("DEDE_GUARD: channel 90 manually released, keeping selection")
                     return
                 self.dead.add("offline")
                 self.serial_line("DEDE_GUARD: channel 90 dead, skipped until it answers again")
@@ -953,7 +957,7 @@ class E2ESelfTest(unittest.TestCase):
 
     def test_release_that_does_nothing_is_caught(self):
         steps = dict(self.run_against(FakeTv(broken="release-ignored")))
-        self.assertTrue(steps["dead-channel-number-skipped"])
+        self.assertTrue(steps["dead-channel-number-retried"])
         self.assertFalse(steps["released-channel-chosen-again"])
 
     def test_films_left_as_uploaded_are_caught(self):
@@ -995,7 +999,7 @@ class E2ESelfTest(unittest.TestCase):
         steps = dict(self.run_against(FakeTv(broken="offline-keys-ignored")))
         self.assertTrue(steps["outage-plays-own-channel"])
         self.assertFalse(steps["outage-up-stays-own"])
-        self.assertFalse(steps["outage-grey-not-chosen"])
+        self.assertFalse(steps["outage-grey-retried"])
 
     def test_missing_outage_recovery_is_caught(self):
         steps = dict(self.run_against(FakeTv(broken="no-recovery")))

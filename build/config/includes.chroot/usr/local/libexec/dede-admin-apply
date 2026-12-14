@@ -63,6 +63,7 @@ Request kinds:
 """
 import importlib.machinery
 import importlib.util
+import fcntl
 import ipaddress
 import json
 import os
@@ -978,28 +979,44 @@ def apply_dead_release(request):
     key = request.get("key")
     if set(request) != {"id", "kind", "key"} or not isinstance(key, str) or not CHANNEL_KEY.fullmatch(key):
         raise Refused("bad-request")
-    path = LINEUP_DIR / "dead.json"
-    if path.is_symlink():
+    if not key.startswith("iptv:"):
         raise Refused("bad-request")
+    # Lock the directory, not the inode that gets replaced. The guard
+    # takes this same lock before applying a probe result.
+    directory = os.open(LINEUP_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        path = LINEUP_DIR / "dead.json"
+        if path.is_symlink():
+            raise Refused("bad-request")
+        if not path.exists():
+            return None
         dead = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        dead = {}
-    if not isinstance(dead, dict) or key not in dead:
-        return None
-    del dead[key]
-    owner = path.stat()
-    temp = path.with_name(f".dead.json.{os.getpid()}")
-    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as target:
-            target.write(json.dumps(dead, ensure_ascii=False, sort_keys=True) + "\n")
-        # The guard (TV user) keeps writing this file.
-        os.chown(temp, owner.st_uid, owner.st_gid)
-        os.replace(temp, path)
-    except BaseException:
-        temp.unlink(missing_ok=True)
-        raise
+        if not isinstance(dead, dict) or key not in dead:
+            return None
+        del dead[key]
+        owner = path.stat()
+        grace = LINEUP_DIR / "released.json"
+        if grace.is_symlink():
+            raise Refused("bad-request")
+        until = json.loads(grace.read_text()) if grace.exists() else {}
+        now = int(time.time())
+        until = {k: v for k, v in until.items() if isinstance(v, int) and v > now}
+        until[key] = now + 15 * 60
+        for dest, data in ((grace, until), (path, dead)):
+            fd, temp = tempfile.mkstemp(dir=LINEUP_DIR)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as target:
+                    json.dump(data, target, ensure_ascii=False, sort_keys=True)
+                    target.write("\n")
+                    target.flush()
+                    os.fchown(fd, owner.st_uid, owner.st_gid)
+                    os.fchmod(fd, 0o644)  # service umask is 0077
+                os.replace(temp, dest)
+            finally:
+                Path(temp).unlink(missing_ok=True)
+    finally:
+        os.close(directory)
     log("dead channel released")
     return None
 
