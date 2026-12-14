@@ -320,8 +320,7 @@ def run(guest):
         return steps
     # A dead channel (90 answers 404 while the source answers) is noted as
     # dead and left for the next channel at once (91, frozen). The remote
-    # works from there; 90 is skipped from then on, until it is released in
-    # the console.
+    # works from there. Explicit selection can always retry channel 90.
     time.sleep(6)
     chosen = serial_count("DEDE_KEYS: channel 90")
     guest.key("9", settle=0.3)
@@ -337,20 +336,19 @@ def run(guest):
     time.sleep(6)
     guest.key("9", settle=0.3)
     guest.key("0", settle=1)
-    check("dead-channel-number-skipped", serial_contains("DEDE_KEYS: no channel 90", timeout=20)
-          and wait_for(guest, "dead-skipped-01", "trt1", timeout=15)
-          and serial_count("DEDE_KEYS: channel 90") == chosen + 1)
+    check("dead-channel-number-retried",
+          wait_serial_count("DEDE_KEYS: channel 90", chosen + 2, timeout=20)
+          and wait_serial_count("DEDE_GUARD: switching to channel 91", 2, timeout=90))
     session = admin_session()
     check("dead-channel-released", session is not None and admin_release_dead(session, "Test Offline"))
     time.sleep(4)
     switched = serial_count("DEDE_GUARD: switching to channel 91")
     guest.key("9", settle=0.3)
     guest.key("0", settle=1)
-    released = wait_serial_count("DEDE_KEYS: channel 90", chosen + 2, timeout=20)
-    # Still dead: noted again and left again; then back to 01.
-    released = released and wait_serial_count("DEDE_GUARD: switching to channel 91", switched + 1,
-                                              timeout=90)
+    released = wait_serial_count("DEDE_KEYS: channel 90", chosen + 3, timeout=20)
+    released = released and serial_contains("DEDE_GUARD: channel 90 manually released", timeout=60)
     time.sleep(4)
+    released = released and serial_count("DEDE_GUARD: switching to channel 91") == switched
     guest.key("1", settle=1)
     check("released-channel-chosen-again", released and wait_for(guest, "released-then-01", "trt1"))
     # A channel whose server never answers (92) must not hold the remote:
@@ -375,7 +373,7 @@ def run(guest):
         check("outage-notice-shown",
               wait_serial_count("DEDE_CI_NOTICE: offline visible=True", notices + 1, timeout=30))
         # Only own channels while offline: Up stays on 05 (the only one),
-        # and a grey channel in the list cannot be chosen.
+        # but a grey channel can be retried explicitly.
         check("outage-own-channels-only",
               serial_contains("DEDE_OFFLINE: only own channels", timeout=20))
         after_film_change()
@@ -386,18 +384,18 @@ def run(guest):
         guest.key("ret", settle=2)
         guest.key("up", settle=1)
         guest.key("ret", settle=2)
-        check("outage-grey-not-chosen",
-              serial_contains("DEDE_OFFLINE: channel 4 not available", timeout=15)
-              and wait_for(guest, "outage-grey", "dedefilm", mode="overlay", timeout=15))
-        guest.key("esc", settle=2)
-        # The number of an internet channel does nothing during the outage.
+        check("outage-grey-retried",
+              serial_contains("DEDE_OFFLINE: channel 4 selected", timeout=15)
+              and wait_serial_count("DEDE_GUARD: playing own channel", fallen + 1, timeout=90)
+              and wait_for(guest, "outage-grey", "dedefilm", timeout=45))
         after_film_change()
         fallen = serial_count("DEDE_GUARD: playing own channel")
+        attempts = serial_count("DEDE_KEYS: channel 2")
         guest.key("2", settle=8)
-        check("outage-number-ignored",
-              serial_contains("DEDE_KEYS: no channel 2", timeout=15)
-              and wait_for(guest, "outage-number-own", "dedefilm", timeout=20)
-              and serial_count("DEDE_GUARD: playing own channel") == fallen
+        check("outage-number-retried",
+              wait_serial_count("DEDE_KEYS: channel 2", attempts + 1, timeout=15)
+              and wait_serial_count("DEDE_GUARD: playing own channel", fallen + 1, timeout=90)
+              and wait_for(guest, "outage-number-own", "dedefilm", timeout=45)
               and serial_count("DEDE_CI_NOTICE: offline visible=True") == notices + 1)
     finally:
         # Do not poison later tests when capture/monitor operations fail.
@@ -1354,12 +1352,12 @@ def admin_release_dead(session, name):
     cookies, _ = session
     status, _, page, _ = admin_request("GET", "/lineup", cookies=cookies)
     names, order, blocked = lineup_draft(page)
-    release = re.findall(r'name="release" value="([0-9]+)"', page)
-    listed = [names[int(order.split(",").index(i))] for i in release] if order else []
+    release = re.findall(r'name="release" value="([^"]+)" data-index="([0-9]+)"', page)
+    listed = [names[order.split(",").index(i)] for _, i in release] if order else []
     if status != 200 or listed != [name]:
         print(f"DEDE_E2E: lineup: dead channels {listed} instead of {[name]} ({status})", flush=True)
         return False
-    return admin_form(session, "/lineup", {"order": order, "blocked": blocked, "release": release[0]})
+    return admin_form(session, "/lineup", {"order": order, "blocked": blocked, "release": html.unescape(release[0][0])})
 
 
 def wait_for_optimized_films(session, timeout=900, stall=360):

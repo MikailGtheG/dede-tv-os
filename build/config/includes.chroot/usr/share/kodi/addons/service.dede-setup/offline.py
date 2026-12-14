@@ -1,10 +1,4 @@
-"""While the guard notes the IPTV source as unreachable: the internet
-channels are grey in the channel list and cannot be chosen, and the channel
-keys only move between the own channels (keys.py). Channels the guard noted
-as dead (dead.json) are grey and skipped the same way at any time.
-
-An extra keymap (only while offline or with dead channels) sends OK in the
-channel list here; otherwise Kodi's own channel list is untouched."""
+"""Grey is advisory. Explicit selection always retries a visible channel."""
 import json
 import os
 
@@ -12,7 +6,7 @@ OWN_GROUP = "Eigene Sender"
 # The skin compares each list row with this many dede.own.<n> and
 # dede.dead.<n> properties.
 SLOTS = 50
-DEAD_SLOTS = 20
+DEAD_SLOTS = 2000
 LINEUP_DIR = "/srv/dede-tv/lineup"
 
 
@@ -40,8 +34,11 @@ def read_dead(directory=LINEUP_DIR):
     """Numbers of the channels the guard noted as dead."""
     dead = read_json(os.path.join(directory, "dead.json"))
     listed = read_json(os.path.join(directory, "channels.json")).get("channels") or []
-    return sorted(c["number"] for c in listed if isinstance(c, dict) and c.get("key") in dead
-                  and type(c.get("number")) is int)[:DEAD_SLOTS]
+    own = {c.get("number") for c in listed if isinstance(c, dict)
+           and str(c.get("key")).startswith("own:") and type(c.get("number")) is int}
+    return sorted({c["number"] for c in listed if isinstance(c, dict)
+                   and str(c.get("key")).startswith("iptv:") and c.get("key") in dead
+                   and type(c.get("number")) is int and c["number"] not in own})[:DEAD_SLOTS]
 
 
 def read_offline(path):
@@ -83,8 +80,10 @@ class Offline:
         """Called every second; refreshes the own channels while offline."""
         dead = list(dead)
         if dead != self.dead:
-            self.dead = dead
-            for slot in range(DEAD_SLOTS):
+            previous, self.dead = self.dead, dead
+            for slot in range(max(len(previous), len(dead))):
+                if slot < min(len(previous), len(dead)) and previous[slot] == dead[slot]:
+                    continue
                 value = str(dead[slot]) if slot < len(dead) else ""
                 self.home.setProperty(f"dede.dead.{slot + 1}", value)
         if offline != self.offline:
@@ -120,12 +119,8 @@ class Offline:
         if not self.active:
             return
         if message == "select":
-            allowed = focused_number in {str(number) for _, number in self.own} if self.offline \
-                else focused_number not in {str(number) for number in self.dead}
-            if allowed:
-                self.builtin("Action(Select)")
-            else:
-                self.log(f"DEDE_OFFLINE: channel {focused_number} not available")
+            self.log(f"DEDE_OFFLINE: channel {focused_number} selected")
+            self.builtin("Action(Select)")
 
     def step(self, direction):
         if not self.own:

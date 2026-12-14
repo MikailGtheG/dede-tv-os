@@ -42,17 +42,17 @@ class Keys:
         if item.get("type") == "channel" and type(item.get("id")) is int:
             self.current = item["id"]
 
-    def channels(self):
+    def channels(self, explicit=False):
         """[(channel id, number)] of every TV channel but dead ones (own ones only
         while offline), by number."""
-        if self.own.offline:
+        if self.own.offline and not explicit:
             return list(self.own.own)
         result = self.call("PVR.GetChannels", {"channelgroupid": "alltv",
                                                "properties": ["channelnumber"]}) or {}
         found = [(c["channelid"], c["channelnumber"]) for c in result.get("channels") or []
                  if isinstance(c, dict) and type(c.get("channelid")) is int
                  and type(c.get("channelnumber")) is int]
-        return sorted((c for c in found if c[1] not in self.own.dead), key=lambda c: c[1])
+        return sorted((c for c in found if explicit or c[1] not in self.own.dead), key=lambda c: c[1])
 
     def handle(self, message, focused_number=""):
         if message == "select":
@@ -76,7 +76,7 @@ class Keys:
         self.open(*channels[index])
 
     def type_digit(self, digit, now=None):
-        self.digits = (self.digits + digit)[-3:]
+        self.digits = (self.digits + digit)[-4:]
         self.digits_due = (time.monotonic() if now is None else now) + DIGIT_WAIT_S
         self.home.setProperty("dede.number", self.digits)
 
@@ -87,7 +87,7 @@ class Keys:
         digits, self.digits, self.digits_due = self.digits, "", None
         self.home.clearProperty("dede.number")
         number = int(digits) if digits else None
-        channel = next((c for c in self.channels() if c[1] == number), None)
+        channel = next((c for c in self.channels(explicit=True) if c[1] == number), None)
         if channel is None:
             self.log(f"DEDE_KEYS: no channel {number}")
             return

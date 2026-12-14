@@ -42,6 +42,10 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends python3
           python3 tests/test_tv_guard.py GuardTests.test_constant_live_clock_does_not_restart_channel DeadChannelTests.test_local_channel_number_collision_never_greyed DeadChannelTests.test_buffering_with_answering_address_is_not_greyed DeadChannelTests.test_dead_channel_noted_and_next_one_opened_at_once DeadChannelTests.test_no_picture_during_an_outage_is_no_dead_channel
+          python3 tests/test_tv_guard.py DeadChannelTests.test_late_failure_cannot_interrupt_a_working_player DeadChannelTests.test_three_definitive_failures_required DeadChannelTests.test_reordered_duplicate_ids_keep_original_keys DeadChannelTests.test_explicit_retry_restores_playing_channel
+          python3 tests/test_admin_apply.py ApplyTests.test_dead_channel_released
+          python3 tests/test_offline_channels.py
+          python3 tests/test_channel_keys.py
       - name: Install Debian 13 live-build dependencies
         shell: bash
         run: |
@@ -119,7 +123,7 @@ jobs:
       - name: Build pinned administration console
         shell: bash
         env:
-          DEDE_WEB_SHA: f4205a4db12ad31701ab6be81e048d47bc3674e9
+          DEDE_WEB_SHA: 32fa1fd0ae3ae2f61cd89e9b6ae2589e994714ca
         run: |
           set -euo pipefail
           mkdir -p /tmp/dede-web-source
@@ -157,7 +161,7 @@ jobs:
       - name: Package pinned experimental Dede TV skin
         shell: bash
         env:
-          DEDE_SKIN_SHA: 73b770701b53f10adc7dbcc14835226acd31383c
+          DEDE_SKIN_SHA: 6e64dc0f681dd609b50b8c90e94acc1f04548608
           DEDE_ESTUARY_SHA: d1a1d48c3cb3722d39264ffdd8132f755ffecd27
         run: |
           set -euo pipefail

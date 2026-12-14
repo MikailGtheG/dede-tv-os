@@ -486,6 +486,9 @@ class FakeDead:
     def get(self):
         return self.dead
 
+    def protected(self, key, now):
+        return False
+
     def save(self, dead):
         self.dead = dict(dead)
         self.saved.append(dict(dead))
@@ -527,6 +530,60 @@ class DeadChannelTests(unittest.TestCase):
         self.kodi.window = guard_module.WINDOW_FULLSCREEN
         self.clock.now += 2
         self.guard.tick()
+
+    def test_late_failure_cannot_interrupt_a_working_player(self):
+        from concurrent.futures import Future
+        from unittest.mock import Mock
+        future = Future()
+        self.guard.worker = Mock()
+        self.guard.worker.submit.return_value = future
+        self.fail_to_open(12)
+        self.kodi.playing = True
+        future.set_result(True)
+        self.guard.tick()
+        self.assertEqual(self.dead.saved, [])
+        self.assertEqual(self.kodi.opened(), [])
+
+    def test_explicit_retry_restores_playing_channel(self):
+        self.dead.dead = {"iptv:c2": 1}
+        self.guard.offline = True
+        self.guard.on_notification(on_play({"type": "channel", "id": 12}))
+        self.kodi.playing = True
+        self.run_for(4)
+        self.assertIn("iptv:c2", self.dead.dead)
+        self.run_for(6)
+        self.assertFalse(self.guard.offline)
+        self.assertEqual(self.dead.dead, {})
+
+    def test_three_definitive_failures_required(self):
+        from unittest.mock import Mock
+        for replies, expected in (([False, True], False), ([None], False),
+                                  ([False, False, True], False), ([False] * 3, True)):
+            self.guard.alive = Mock(side_effect=replies)
+            self.assertEqual(self.guard.gone("example"), expected)
+            self.assertEqual(self.guard.alive.call_count, len(replies))
+
+    def test_reordered_duplicate_ids_keep_original_keys(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            lib = guard_module.dede_lineup
+            h, entries = lib.parse_m3u('#EXTINF:-1 tvg-id="X",HD\nhttp://hd\n'
+                                       '#EXTINF:-1 tvg-id="X",SD\nhttp://sd\n')
+            entries = lib.assign(entries, [], {"order": ["iptv:X#2", "iptv:X"], "blocked": set()})
+            (root / "list").write_text(lib.render_m3u(h, entries))
+            (root / "summary").write_text(lib.summary(entries))
+            with patch.object(lib, "SUMMARY", root / "summary"):
+                self.assertEqual(guard_module.Channels(root / "list").get()[1], ("iptv:X#2", "http://sd"))
+
+    def test_recheck_at_two_five_and_fifteen_minutes(self):
+        from unittest.mock import Mock
+        self.guard.alive = Mock(return_value=False)
+        self.dead.dead = {"iptv:c2": 1000}
+        self.guard.wall = self.clock
+        for seconds, count in [(119, 0), (120, 1), (250, 1), (300, 2), (890, 2), (900, 3)]:
+            self.clock.now = 1000 + seconds
+            self.guard.revive(self.clock.now)
+            self.assertEqual(self.guard.alive.call_count, count)
 
     def test_dead_channel_noted_and_next_one_opened_at_once(self):
         self.answers["http://tv.example/2.m3u8"] = False
@@ -689,11 +746,20 @@ class ChannelAliveTests(unittest.TestCase):
         base = self.serve(b"", status=404)
         self.assertFalse(guard_module.channel_alive(base + "/x.m3u8"))
 
-    def test_refused_connection_is_dead(self):
+    def test_provider_rejection_is_inconclusive(self):
+        base = self.serve(b"", status=403)
+        self.assertIsNone(guard_module.channel_alive(base + "/live"))
+        with tempfile.TemporaryDirectory() as d:
+            config = Path(d) / "iptv"
+            config.write_text("M3U_URL=" + base + "/list")
+            with patch.object(guard_module, "IPTV_CONFIG", config):
+                self.assertIsNone(guard_module.source_reachable())
+
+    def test_refused_connection_is_inconclusive(self):
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
             port = probe.getsockname()[1]
-        self.assertFalse(guard_module.channel_alive(f"http://127.0.0.1:{port}/x.m3u8", timeout=2))
+        self.assertIsNone(guard_module.channel_alive(f"http://127.0.0.1:{port}/x.m3u8", timeout=2))
 
 
 class ViewingTests(unittest.TestCase):
