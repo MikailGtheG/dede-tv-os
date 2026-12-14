@@ -7,6 +7,9 @@ only between the own channels. Typed digits show in the banner
 (dede.number)."""
 import json
 import time
+from pathlib import Path
+
+REQUEST = Path("/run/dede-tv/channel-request")
 
 DIGIT_WAIT_S = 1.5
 # A channel without picture and sound yet is stopped first: Kodi ends a new
@@ -39,17 +42,17 @@ class Keys:
         if item.get("type") == "channel" and type(item.get("id")) is int:
             self.current = item["id"]
 
-    def channels(self):
+    def channels(self, explicit=False):
         """[(channel id, number)] of every TV channel but dead ones (own ones only
         while offline), by number."""
-        if self.own.offline:
+        if self.own.offline and not explicit:
             return list(self.own.own)
         result = self.call("PVR.GetChannels", {"channelgroupid": "alltv",
                                                "properties": ["channelnumber"]}) or {}
         found = [(c["channelid"], c["channelnumber"]) for c in result.get("channels") or []
                  if isinstance(c, dict) and type(c.get("channelid")) is int
                  and type(c.get("channelnumber")) is int]
-        return sorted((c for c in found if c[1] not in self.own.dead), key=lambda c: c[1])
+        return sorted((c for c in found if explicit or c[1] not in self.own.dead), key=lambda c: c[1])
 
     def handle(self, message, focused_number=""):
         if message == "select":
@@ -73,7 +76,7 @@ class Keys:
         self.open(*channels[index])
 
     def type_digit(self, digit, now=None):
-        self.digits = (self.digits + digit)[-3:]
+        self.digits = (self.digits + digit)[-4:]
         self.digits_due = (time.monotonic() if now is None else now) + DIGIT_WAIT_S
         self.home.setProperty("dede.number", self.digits)
 
@@ -84,7 +87,7 @@ class Keys:
         digits, self.digits, self.digits_due = self.digits, "", None
         self.home.clearProperty("dede.number")
         number = int(digits) if digits else None
-        channel = next((c for c in self.channels() if c[1] == number), None)
+        channel = next((c for c in self.channels(explicit=True) if c[1] == number), None)
         if channel is None:
             self.log(f"DEDE_KEYS: no channel {number}")
             return
@@ -100,5 +103,13 @@ class Keys:
             deadline = time.monotonic() + STOP_WAIT_S
             while self.call("Player.GetActivePlayers", {}) and time.monotonic() < deadline:
                 time.sleep(0.1)
+        # OnPlay can lag behind Open. Tell the guard about this choice
+        # first, so an EOF in that gap cannot restart the old channel.
+        try:
+            temp = REQUEST.with_suffix(".tmp")
+            temp.write_text(f"{time.monotonic()} {channel}", encoding="ascii")
+            temp.replace(REQUEST)
+        except OSError as error:
+            self.log(f"DEDE_KEYS: cannot notify guard ({type(error).__name__})")
         self.started = False
         self.call("Player.Open", {"item": {"channelid": channel}})

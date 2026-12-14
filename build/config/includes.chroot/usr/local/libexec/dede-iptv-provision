@@ -22,6 +22,7 @@ import os
 import stat
 import sys
 import tempfile
+import time
 import urllib.request
 from pathlib import Path
 from xml.sax.saxutils import escape
@@ -36,6 +37,7 @@ SOURCE_ID = DATA / "iptv-source.id"
 PLAYLIST = DATA / "iptv.m3u"
 FETCH_TIMEOUT_S = 15
 FETCH_TRIES = 2
+FETCH_RETRY_DELAY_S = 5
 MAX_PLAYLIST = 64 * 1024 * 1024
 # Some providers refuse Python's default user agent; Kodi's own is accepted.
 USER_AGENT = "Kodi/21.2 (X11; Linux x86_64) DedeTV"
@@ -127,6 +129,8 @@ def fetch_copy(url, timeout=FETCH_TIMEOUT_S):
                   f"{str(reason)[:80]})", file=sys.stderr)
             if isinstance(error, ValueError):
                 break
+            if attempt < FETCH_TRIES:
+                time.sleep(FETCH_RETRY_DELAY_S)
     try:
         return SOURCE_ID.read_text(encoding="ascii").strip() == source_id(url) and SOURCE_COPY.is_file()
     except (OSError, UnicodeDecodeError):

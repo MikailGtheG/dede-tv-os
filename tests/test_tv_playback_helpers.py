@@ -199,6 +199,29 @@ class AutoplayChoiceTests(unittest.TestCase):
             self.assertEqual(autoplay.main(), 0)
         self.assertEqual(state["opened"], 10)
 
+    def test_waits_for_channels_of_a_late_pvr_client(self):
+        state = {"lists": 0, "opened": None}
+
+        def fake(method, params=None, timeout=5.0):
+            if method == "Player.GetActivePlayers":
+                return [{"playerid": 1, "type": "video"}] if state["opened"] else []
+            if method == "Settings.GetSettingValue":
+                return {"value": "skin.dede-tv"}
+            if method == "PVR.GetChannels":
+                state["lists"] += 1
+                own = [channel(2, 5)]
+                return {"channels": own if state["lists"] < 3 else own + [channel(6, 1)]}
+            if method == "Player.Open":
+                state["opened"] = params["item"]["channelid"]
+                return "OK"
+            if method == "GUI.SetFullscreen":
+                return True
+            raise AssertionError(method)
+        with patch.object(autoplay, "rpc", side_effect=fake), \
+             patch.object(autoplay.time, "sleep"):
+            self.assertEqual(autoplay.main(), 0)
+        self.assertEqual(state["opened"], 6)
+
     def test_no_channels_fails_without_opening(self):
         def fake(method, params=None, timeout=5.0):
             if method == "Player.GetActivePlayers":

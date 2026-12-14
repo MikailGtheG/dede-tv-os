@@ -28,6 +28,7 @@ Talks only to Kodi's loopback JSON-RPC port. Logs never contain URLs.
 """
 import concurrent.futures
 import csv
+import fcntl
 import io
 import os
 import sys
@@ -53,6 +54,7 @@ TICK_S = 2.0
 # film (plugin.video.dede-virtual, up to 10 s), and slow machines need
 # longer. Opening it again meanwhile only aborts that attempt.
 OPEN_GRACE_S = 20
+REQUEST = Path("/run/dede-tv/channel-request")
 # Fallback to own channels: after this long without a picture, ask whether
 # the IPTV source is reachable at all; while it is not, check every so often.
 FALLBACK_AFTER_S = 15
@@ -67,17 +69,17 @@ STATS_CHUNK_S = 5 * 60
 STATS_MONTHS = 13
 # A longer gap between two checks (a suspended machine) is not counted.
 STATS_MAX_GAP_S = 10
-# Dead channels are tried again this often; twice in a row brings one back.
-REVIVE_EVERY_S = 30 * 60
+REVIVE_EVERY_S = 120
+USER_AGENT = "Kodi/21.2 (X11; Linux x86_64) DedeTV"
 # An internet channel without a picture this long (stalled or not opening)
 # while the source answers is skipped like a dead one and rechecked with them.
 GIVE_UP_S = 45
+RECOVERY_STABLE_S = 45
 REVIVE_GAP_S = 5
 
 
 def source_reachable():
-    """True/False for the IPTV source (any HTTP answer below 500 counts as
-    reachable: a single dead channel is not an outage); None without one."""
+    """Only a successful playlist response can confirm an isolated fault."""
     url = None
     try:
         for line in IPTV_CONFIG.read_text(encoding="utf-8").splitlines():
@@ -87,26 +89,28 @@ def source_reachable():
         return None
     if not url or not url.startswith(("http://", "https://")):
         return None
-    request = urllib.request.Request(url, headers={"Range": "bytes=0-0"})
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     try:
         with urllib.request.urlopen(request, timeout=PROBE_TIMEOUT_S) as reply:
-            return reply.status < 500
+            return 200 <= reply.status < 300 and reply.read(128).lstrip(b"\xef\xbb\xbf \r\n\t").startswith(b"#EXTM3U")
     except urllib.error.HTTPError as error:
-        return error.code < 500
+        return None if error.code < 500 else False
     except (OSError, ValueError):
         return False
 
 
 def channel_alive(url, timeout=PROBE_TIMEOUT_S):
-    """True if the channel's own address answers with a stream (an HLS
-    playlist must be one); False if not."""
+    """True for stream data, False for a missing stream, None if inconclusive."""
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as reply:
+        request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        with urllib.request.urlopen(request, timeout=timeout) as reply:
             if reply.status >= 400:
                 return False
             start = reply.read(4096)
+    except urllib.error.HTTPError as error:
+        return False if error.code in (404, 410) else None
     except (OSError, ValueError):
-        return False
+        return None
     path = urllib.parse.urlsplit(url).path.lower()
     return start.lstrip(b"\xef\xbb\xbf \t\r\n").startswith(b"#EXTM3U") \
         if path.endswith((".m3u8", ".m3u")) else bool(start)
@@ -121,7 +125,7 @@ class Channels:
 
     def get(self):
         try:
-            stamp = os.stat(self.path).st_mtime_ns
+            stamp = (os.stat(self.path).st_mtime_ns, dede_lineup.SUMMARY.stat().st_mtime_ns)
         except OSError:
             self.stamp, self.by_number = None, {}
             return self.by_number
@@ -132,8 +136,16 @@ class Channels:
             except OSError:
                 text = ""
             _, entries = dede_lineup.parse_m3u(text, "iptv")
-            self.by_number = {e["number"]: (e["key"], e["url"]) for e in entries
-                              if e["number"] is not None}
+            # Re-parsing a sorted playlist renumbers duplicate tvg-ids.
+            # Use the original keys and reject ambiguous numbers.
+            listed = dede_lineup.read_json(dede_lineup.SUMMARY, {}).get("channels", [])
+            keys = {}
+            for entry in listed:
+                n = entry.get("number")
+                if type(n) is int:
+                    keys[n] = entry.get("key") if n not in keys else None
+            self.by_number = {e["number"]: (keys[e["number"]], e["url"]) for e in entries
+                              if str(keys.get(e["number"])).startswith("iptv:")}
         return self.by_number
 
 
@@ -152,13 +164,30 @@ class DeadStore:
             self.stamp, self.dead = stamp, dede_lineup.read_dead(self.path)
         return self.dead
 
+    def protected(self, key, now):
+        return dede_lineup.read_dead(self.path.with_name("released.json")).get(key, 0) > now
+
     def save(self, dead):
+        # Merge only this caller's delta with fresh state under the same
+        # directory lock used by dede-admin-apply.
+        before = self.dead
         try:
-            dede_lineup.write_dead(dead, self.path)
-            self.stamp, self.dead = os.stat(self.path).st_mtime_ns, dict(dead)
+            directory = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                fcntl.flock(directory, fcntl.LOCK_EX)
+                current = dede_lineup.read_dead(self.path)
+                for key in before.keys() - dead.keys():
+                    if current.get(key) == before[key]:
+                        del current[key]
+                for key in dead.keys() - before.keys():
+                    if not self.protected(key, time.time()):
+                        current[key] = dead[key]
+                dede_lineup.write_dead(current, self.path)
+                self.stamp, self.dead = self.path.stat().st_mtime_ns, current
+            finally:
+                os.close(directory)
         except OSError as error:
             log(f"cannot note dead channels ({type(error).__name__})")
-            self.dead = dict(dead)
 
 
 class Viewing:
@@ -268,7 +297,11 @@ class Guard:
         self.reviving = None
         self.open_failed = False
         self.next_revive = clock() + REVIVE_EVERY_S
+        self.recheck = {}
+        self.next_stream_check = 0
+        self.playing_since = None
         self.failing_since = None
+        self.healthy_since = None
         self.offline = False
         self.next_probe = 0.0
         self.next_check = 0.0
@@ -282,12 +315,17 @@ class Guard:
         self.last_progress = 0.0
         self.caching_since = None
         self.reopen_now = False
+        self.last_play = 0.0
         self.opening_until = 0.0
 
     # -- notifications -------------------------------------------------
     def on_notification(self, document):
         if document.get("method") == "Player.OnStop":
             data = (document.get("params") or {}).get("data") or {}
+            item = data.get("item") or {}
+            if (isinstance(item, dict) and item.get("type") == "channel"
+                    and type(item.get("id")) is int and item["id"] != self.target):
+                return  # late stop from the previous channel
             if data.get("end") is True and self.target is not None:
                 # A local 24/7 channel's film ended: the next one is due now.
                 self.reopen_now = True
@@ -301,16 +339,39 @@ class Guard:
                 self.target = None
                 self.failing = False
             return
+        self.last_play = self.clock()
+        self.select_channel(item["id"])
+
+    def select_channel(self, channel):
+        self.checking = None
+        self.playing_since = None
         self.reopen_now = False
         self.open_failed = False
         self.opening_until = self.clock() + OPEN_GRACE_S
-        if item["id"] != self.target:
+        if channel != self.target:
             # A new request by the viewer: forget the old channel's failures.
-            self.target = item["id"]
+            self.target = channel
             self.failing = False
             self.failing_since = None
+            self.healthy_since = None
             self.attempts = 0
             self.last_time = None
+            self.last_progress = self.clock()
+            self.caching_since = None
+            self.next_stream_check = 0
+
+    def pending_choice(self):
+        """keys.py publishes before Player.Open. Only honour a choice newer
+        than the last OnPlay and still within the normal opening grace."""
+        try:
+            with REQUEST.open(encoding="ascii") as handle:
+                stamp, channel = handle.read(64).split()
+            stamp, channel = float(stamp), int(channel)
+        except (OSError, ValueError):
+            return None
+        if self.last_play < stamp and 0 <= self.clock() - stamp < OPEN_GRACE_S and channel > 0:
+            return channel
+        return None
 
     # -- periodic check ------------------------------------------------
     def window(self):
@@ -329,7 +390,9 @@ class Guard:
     def position_ms(self, playerid):
         props = self.call("Player.GetProperties",
                           {"playerid": playerid, "properties": ["time"]})
-        t = (props or {}).get("time") or {}
+        t = (props or {}).get("time")
+        if not isinstance(t, dict) or not any(k in t for k in ("hours", "minutes", "seconds", "milliseconds")):
+            return None
         try:
             return ((int(t.get("hours", 0)) * 60 + int(t.get("minutes", 0))) * 60
                     + int(t.get("seconds", 0))) * 1000 + int(t.get("milliseconds", 0))
@@ -354,13 +417,15 @@ class Guard:
             self.last_time = position
             self.last_progress = now
             return self.caching_since is not None and now - self.caching_since >= STALL_S
-        return (now - self.last_progress >= STALL_S or
-                (self.caching_since is not None and now - self.caching_since >= STALL_S))
+        return self.caching_since is not None and now - self.caching_since >= STALL_S
 
     def retry(self, now, reason):
         self.attempts += 1
         delay = BACKOFF_S[min(self.attempts, len(BACKOFF_S) - 1)]
         self.next_retry = now + delay
+        self.last_time = None
+        self.last_progress = now
+        self.caching_since = None
         log(f"{reason}: retry {self.attempts} of channel id {self.target}, next in {delay}s")
         self.opening_until = now + OPEN_GRACE_S
         self.call("Player.Open", {"item": {"channelid": self.target}}, timeout=15)
@@ -412,6 +477,7 @@ class Guard:
         self.target = choice
         self.failing = False
         self.failing_since = None
+        self.healthy_since = None
         self.attempts = 0
         self.last_time = None
         self.opening_until = now + OPEN_GRACE_S
@@ -451,22 +517,36 @@ class Guard:
         channels = self.channels.get()
         if self.offline or not channels or self.target is None or self.checking is not None:
             return False
+        if self.target in self.own_channels():
+            return False
         number = self.number_of(self.target)
         if number not in channels:
             return False
         key, url = channels[number]
-        self.checking = (self.target, number, key, self.worker.submit(self.gone, url))
+        if now < self.next_stream_check:
+            return False
+        if self.dead.protected(key, self.wall()):
+            log(f"channel {number} manually released, keeping selection")
+            self.next_stream_check = now + 20
+            return False
+        self.next_stream_check = now + 20
+        self.checking = (self.target, number, key, self.worker.submit(self.gone, url), url)
         return self.collect_dead(now)
 
     def gone(self, url):
-        return not self.alive(url) and self.probe() is True
+        for attempt in range(3):
+            if attempt:
+                self.sleep(2)
+            if self.alive(url) is not False:
+                return False
+        return self.probe() is True
 
     def collect_dead(self, now):
         """Notes a checked channel as dead and, if the viewer is still on it,
         switches to the next one. True if it switched."""
         if self.checking is None or not self.checking[3].done():
             return False
-        target, number, key, future = self.checking
+        target, number, key, future, url = self.checking
         self.checking = None
         try:
             if not future.result():
@@ -474,9 +554,19 @@ class Guard:
         except Exception as error:  # noqa: BLE001 - a failed check decides nothing
             log(f"channel check failed ({type(error).__name__})")
             return False
+        if target != self.target or not self.failing or self.healthy_since is not None:
+            return False
+        if (self.offline or self.video_player() is not None or self.pending_choice() is not None
+                or self.window() == WINDOW_CHANNEL_LIST or target in self.own_channels()
+                or self.number_of(target) != number or self.channels.get().get(number) != (key, url)
+                or self.dead.protected(key, self.wall())):
+            return False
         dead = dict(self.dead.get())
-        dead[key] = int(self.wall())
-        self.dead.save(dead)
+        if key not in dead:
+            dead[key] = int(self.wall())
+            self.dead.save(dead)
+            if key not in self.dead.get():
+                return False
         log(f"channel {number} dead, skipped until it answers again")
         if target != self.target:
             return False  # the viewer chose another channel meanwhile
@@ -484,23 +574,12 @@ class Guard:
         return True
 
     def give_up(self, now):
-        """No picture for GIVE_UP_S on an internet channel while the source
-        answers: noted as dead and the next channel opened. True if so."""
+        """Recheck a prolonged failure. A timeout alone cannot mark a channel."""
         if self.offline or self.failing_since is None or now - self.failing_since < GIVE_UP_S:
             return False
-        channels = self.channels.get()
-        if not channels or self.target is None:
+        if self.healthy_since is not None or now < self.opening_until:
             return False
-        number = self.number_of(self.target)
-        if number not in channels or self.probe() is not True:
-            return False
-        dead = dict(self.dead.get())
-        dead[channels[number][0]] = int(self.wall())
-        self.dead.save(dead)
-        log(f"channel {number} without picture for {int(now - self.failing_since)}s, "
-            "skipped until it answers again")
-        self.next_channel(now, number)
-        return True
+        return self.check_dead(now)
 
     def next_channel(self, now, number):
         result = self.call("PVR.GetChannels", {"channelgroupid": "alltv",
@@ -516,6 +595,7 @@ class Guard:
         self.target = channelid
         self.failing = False
         self.failing_since = None
+        self.healthy_since = None
         self.attempts = 0
         self.last_time = None
         self.open_failed = False
@@ -528,13 +608,17 @@ class Guard:
         if self.reviving is None:
             if now < self.next_revive:
                 return
-            self.next_revive = now + REVIVE_EVERY_S
+            self.next_revive = now + 10
             dead = self.dead.get()
             if not dead or self.offline:
                 return
             # Blocked or not loaded now: decided later.
             candidates = {key: (number, url) for number, (key, url) in self.channels.get().items()
-                          if key in dead}
+                          if key in dead and self.wall() >= self.recheck.get(key, dead[key] + 120)}
+            for key in candidates:
+                since = dead[key]
+                self.recheck[key] = next((since + delay for delay in (300, 900)
+                                          if since + delay > self.wall()), self.wall() + 900)
             if not candidates:
                 return
             self.reviving = self.worker.submit(self.answering, candidates)
@@ -549,6 +633,7 @@ class Guard:
         dead = dict(self.dead.get())
         for key, number in sorted(back.items(), key=lambda item: item[1]):
             if dead.pop(key, None) is not None:
+                self.recheck.pop(key, None)
                 log(f"channel {number} answers again")
         if dead != self.dead.get():
             self.dead.save(dead)
@@ -598,6 +683,7 @@ class Guard:
             self.call("Input.Back")
             # Kodi gave up opening: no need to wait out the opening grace.
             self.open_failed = self.target is not None
+            self.healthy_since = None
             return
         playerid = self.video_player()
         if playerid is not None:
@@ -606,16 +692,43 @@ class Guard:
             if self.last_time is None:
                 self.last_progress = now
             if not self.stalled(now, self.position_ms(playerid)):
+                self.checking = None
                 self.watch(now, self.target)
+                # Kodi creates a player before it has decoded a frame.
+                # Require uninterrupted playback before clearing a warning.
+                if self.caching_since is not None:
+                    self.playing_since = None
+                elif self.playing_since is None:
+                    self.playing_since = now
+                elif (now - self.playing_since >= 5 and self.target is not None
+                      and (self.dead.get() or self.offline) and self.target not in self.own_channels()):
+                    number = self.number_of(self.target)
+                    key = self.channels.get().get(number, (None,))[0]
+                    if key and self.offline:
+                        self.offline = False
+                        self.tried.clear()
+                        self.notify("online")
+                    if key in self.dead.get():
+                        dead = dict(self.dead.get())
+                        del dead[key]
+                        self.dead.save(dead)
+                        self.recheck.pop(key, None)
                 # An own channel that plays again (after a film change) is
                 # a fallback candidate again.
                 self.tried.discard(self.target)
                 if self.failing:
-                    log(f"channel id {self.target} recovered after {self.attempts} retries")
-                self.failing = False
-                self.failing_since = None
-                self.attempts = 0
+                    if self.healthy_since is None:
+                        self.healthy_since = now
+                    if now - self.healthy_since >= RECOVERY_STABLE_S:
+                        log(f"channel id {self.target} recovered after {self.attempts} retries")
+                        self.failing = False
+                        self.failing_since = None
+                        self.healthy_since = None
+                        self.attempts = 0
             elif self.target is not None:
+                if window == WINDOW_CHANNEL_LIST or now < self.opening_until:
+                    return
+                self.healthy_since = None
                 self.watch(now, None)
                 if not self.failing:
                     self.failing = True
@@ -627,12 +740,21 @@ class Guard:
                 if now >= self.next_retry:
                     self.retry(now, "stalled")
             return
+        self.healthy_since = None
+        self.playing_since = None
         self.last_time = None
         self.caching_since = None
         self.watch(now, None)
         if self.target is None or window == WINDOW_CHANNEL_LIST:
             return
         if self.reopen_now:
+            choice = self.pending_choice()
+            if choice is not None:
+                # The keys already sent Player.Open. Wait for its OnPlay,
+                # and retry the chosen channel if the open never completes.
+                log(f"programme ended during switch to channel id {choice}")
+                self.select_channel(choice)
+                return
             self.reopen_now = False
             log(f"channel id {self.target}: programme item ended, continuing")
             self.opening_until = now + OPEN_GRACE_S
@@ -640,6 +762,8 @@ class Guard:
             return
         # Retries keep the opening grace going; the fallback must not wait for it.
         if self.failing and self.fall_back(now):
+            return
+        if self.failing and self.give_up(now):
             return
         if now < self.opening_until and not self.open_failed:
             return
@@ -651,8 +775,6 @@ class Guard:
             log(f"channel id {self.target} not playing (external stream unavailable)")
             if self.fall_back(now) or self.check_dead(now):
                 return
-        elif self.give_up(now):
-            return
         elif now >= self.next_retry:
             self.retry(now, "unavailable")
 
@@ -660,6 +782,14 @@ class Guard:
 def run():
     # The runtime directory outlives a restart; an outage is noted afresh.
     NOTICE.unlink(missing_ok=True)
+    # Discard legacy automatic verdicts once. Never touch lineup.json.
+    marker = dede_lineup.DEAD.with_name(".guard-v2")
+    if marker.parent.is_dir() and not marker.exists():
+        try:
+            dede_lineup.write_dead({})
+            dede_lineup.write_atomic(marker, "2\n")
+        except OSError as error:
+            log(f"cannot reset legacy channel state ({type(error).__name__})")
     guard = Guard(stats=Viewing())
     connection = None
     next_tick = 0.0

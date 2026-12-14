@@ -23,9 +23,10 @@ CapabilityBoundingSet=
 AmbientCapabilities=
 ProtectSystem=strict
 ProtectHome=true
-# Channel folders, uploaded films and recordings asked for from a camera;
+# Channel folders, uploaded films, recordings asked for from a camera and
+# the Ezan file with place-list requests;
 # nothing else is writable.
-ReadWritePaths=/srv/dede-tv/media -/srv/dede-tv/cameras/requests
+ReadWritePaths=/srv/dede-tv/media -/srv/dede-tv/cameras/requests -/srv/dede-tv/prayer
 PrivateTmp=true
 PrivateDevices=true
 ProtectKernelTunables=true

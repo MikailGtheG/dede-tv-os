@@ -7,6 +7,8 @@ from pathlib import Path
 import socket
 import sys
 import unittest
+import tempfile
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 LIB = ROOT / "build/config/includes.chroot/usr/local/lib/dede-tv"
@@ -76,6 +78,9 @@ def on_play(item):
 
 class GuardTests(unittest.TestCase):
     def setUp(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.request = Path(tmp) / "channel-request"
+        self.enterContext(patch.object(guard_module, "REQUEST", self.request))
         self.kodi = FakeKodi()
         self.clock = Clock()
         self.guard = guard_module.Guard(call=self.kodi, clock=self.clock)
@@ -151,16 +156,37 @@ class GuardTests(unittest.TestCase):
             self.guard.tick()
             self.clock.now += 2
         self.assertGreaterEqual(self.kodi.count("GUI.SetFullscreen"), 1)
+        self.assertTrue(self.guard.failing)
+        for _ in range(guard_module.RECOVERY_STABLE_S // 2 + 1):
+            self.kodi.position += 2000
+            self.guard.tick()
+            self.clock.now += 2
         self.assertFalse(self.guard.failing)
         self.assertEqual(self.guard.attempts, 0)
 
-    def test_frozen_position_restarts_channel(self):
+    def test_transient_recovery_preserves_failure_history(self):
+        self.guard.on_notification(on_play({"type": "channel", "id": 4}))
+        self.run_for(30, step=1)
+        since = self.guard.failing_since
+        self.assertIsNotNone(since)
+        self.kodi.playing = True
+        for _ in range(5):
+            self.kodi.position += 2000
+            self.guard.tick()
+            self.clock.now += 2
+        self.assertEqual(self.guard.failing_since, since)
+        self.kodi.playing = False
+        self.guard.tick()
+        self.assertIsNone(self.guard.healthy_since)
+        self.assertEqual(self.guard.failing_since, since)
+
+    def test_constant_live_clock_does_not_restart_channel(self):
         self.guard.on_notification(on_play({"type": "channel", "id": 2}))
         self.kodi.playing = True
         self.run_for(28, step=2)
         self.assertEqual(self.kodi.opened(), [])
         self.run_for(10, step=2)
-        self.assertEqual(self.kodi.opened(), [2])
+        self.assertEqual(self.kodi.opened(), [])
 
     def test_endless_buffering_restarts_even_if_programme_clock_advances(self):
         self.guard.on_notification(on_play({"type": "channel", "id": 2}))
@@ -199,6 +225,36 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(self.kodi.opened(), [5])
         self.assertFalse(any("unavailable" in line for line in self.logs))
         self.assertTrue(any("programme item ended, continuing" in line for line in self.logs))
+
+    def test_channel_key_after_eof_wins_before_onplay(self):
+        self.guard.on_notification(on_play({"type": "channel", "id": 70}))
+        self.guard.on_notification({"method": "Player.OnStop", "params": {"data": {"end": True}}})
+        self.clock.now += 0.138
+        self.request.write_text(f"{self.clock.now} 10")
+        self.run_for(guard_module.OPEN_GRACE_S - 1, step=1)
+        self.assertEqual(self.guard.target, 10)
+        self.assertEqual(self.kodi.opened(), [], "do not interrupt the viewer's open")
+        self.run_for(10, step=1)
+        self.assertEqual(self.kodi.opened(), [10], "retry only the new channel")
+
+    def test_old_channel_stop_after_new_play_is_ignored(self):
+        self.guard.on_notification(on_play({"type": "channel", "id": 10}))
+        self.guard.on_notification({"method": "Player.OnStop", "params": {"data": {
+            "end": True, "item": {"type": "channel", "id": 70}}}})
+        self.guard.tick()
+        self.assertEqual(self.kodi.opened(), [])
+
+    def test_stale_or_invalid_requests_do_not_block_natural_continuation(self):
+        for request in ("999 10", "1001 10", "invalid"):
+            with self.subTest(request=request):
+                self.guard.on_notification(on_play({"type": "channel", "id": 70}))
+                self.request.write_text(request)
+                if request == "1001 10":
+                    self.clock.now += guard_module.OPEN_GRACE_S + 1
+                self.guard.on_notification({"method": "Player.OnStop", "params": {"data": {"end": True}}})
+                self.kodi.calls.clear()
+                self.guard.tick()
+                self.assertEqual(self.kodi.opened(), [70])
 
     def test_slow_continuation_is_not_opened_twice(self):
         # Seen in a one-core VM: the next film needed more than 2 s, the
@@ -430,6 +486,9 @@ class FakeDead:
     def get(self):
         return self.dead
 
+    def protected(self, key, now):
+        return False
+
     def save(self, dead):
         self.dead = dict(dead)
         self.saved.append(dict(dead))
@@ -472,6 +531,60 @@ class DeadChannelTests(unittest.TestCase):
         self.clock.now += 2
         self.guard.tick()
 
+    def test_late_failure_cannot_interrupt_a_working_player(self):
+        from concurrent.futures import Future
+        from unittest.mock import Mock
+        future = Future()
+        self.guard.worker = Mock()
+        self.guard.worker.submit.return_value = future
+        self.fail_to_open(12)
+        self.kodi.playing = True
+        future.set_result(True)
+        self.guard.tick()
+        self.assertEqual(self.dead.saved, [])
+        self.assertEqual(self.kodi.opened(), [])
+
+    def test_explicit_retry_restores_playing_channel(self):
+        self.dead.dead = {"iptv:c2": 1}
+        self.guard.offline = True
+        self.guard.on_notification(on_play({"type": "channel", "id": 12}))
+        self.kodi.playing = True
+        self.run_for(4)
+        self.assertIn("iptv:c2", self.dead.dead)
+        self.run_for(6)
+        self.assertFalse(self.guard.offline)
+        self.assertEqual(self.dead.dead, {})
+
+    def test_three_definitive_failures_required(self):
+        from unittest.mock import Mock
+        for replies, expected in (([False, True], False), ([None], False),
+                                  ([False, False, True], False), ([False] * 3, True)):
+            self.guard.alive = Mock(side_effect=replies)
+            self.assertEqual(self.guard.gone("example"), expected)
+            self.assertEqual(self.guard.alive.call_count, len(replies))
+
+    def test_reordered_duplicate_ids_keep_original_keys(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            lib = guard_module.dede_lineup
+            h, entries = lib.parse_m3u('#EXTINF:-1 tvg-id="X",HD\nhttp://hd\n'
+                                       '#EXTINF:-1 tvg-id="X",SD\nhttp://sd\n')
+            entries = lib.assign(entries, [], {"order": ["iptv:X#2", "iptv:X"], "blocked": set()})
+            (root / "list").write_text(lib.render_m3u(h, entries))
+            (root / "summary").write_text(lib.summary(entries))
+            with patch.object(lib, "SUMMARY", root / "summary"):
+                self.assertEqual(guard_module.Channels(root / "list").get()[1], ("iptv:X#2", "http://sd"))
+
+    def test_recheck_at_two_five_and_fifteen_minutes(self):
+        from unittest.mock import Mock
+        self.guard.alive = Mock(return_value=False)
+        self.dead.dead = {"iptv:c2": 1000}
+        self.guard.wall = self.clock
+        for seconds, count in [(119, 0), (120, 1), (250, 1), (300, 2), (890, 2), (900, 3)]:
+            self.clock.now = 1000 + seconds
+            self.guard.revive(self.clock.now)
+            self.assertEqual(self.guard.alive.call_count, count)
+
     def test_dead_channel_noted_and_next_one_opened_at_once(self):
         self.answers["http://tv.example/2.m3u8"] = False
         self.fail_to_open(12)
@@ -495,20 +608,19 @@ class DeadChannelTests(unittest.TestCase):
             self.guard.tick()
             self.clock.now += step
 
-    def test_frozen_picture_is_skipped_although_the_address_answers(self):
+    def test_buffering_with_answering_address_is_not_greyed(self):
         # Opa's TV: channel 9 kept "loading" with 391 retries in 6.5 hours.
         self.guard.on_notification(on_play({"type": "channel", "id": 12}))
         self.kodi.playing, self.kodi.caching = True, True
         self.run_for(guard_module.STALL_S + guard_module.GIVE_UP_S + 10)
-        self.assertEqual(self.dead.dead, {"iptv:c2": 1_765_000_000})
-        self.assertEqual(self.kodi.opened()[-1], 13)
-        self.assertTrue(any(line.startswith("channel 2 without picture for") for line in self.logs))
+        self.assertEqual(self.dead.saved, [])
+        self.assertEqual(set(self.kodi.opened()), {12})
 
     def test_channel_that_never_opens_is_skipped_although_the_address_answers(self):
         self.fail_to_open(12)
         self.run_for(guard_module.GIVE_UP_S + 4)
-        self.assertIn("iptv:c2", self.dead.dead)
-        self.assertEqual(self.kodi.opened()[-1], 13)
+        self.assertEqual(self.dead.saved, [])
+        self.assertEqual(set(self.kodi.opened()), {12})
 
     def test_no_picture_during_an_outage_is_no_dead_channel(self):
         self.source = False
@@ -534,6 +646,14 @@ class DeadChannelTests(unittest.TestCase):
         self.source = False
         self.fail_to_open(12)
         self.assertEqual(self.dead.saved, [])
+
+    def test_local_channel_number_collision_never_greyed(self):
+        self.kodi.own = [{"channelid": 12, "channelnumber": 2}]
+        self.answers["http://tv.example/2.m3u8"] = False
+        self.fail_to_open(12)
+        self.run_for(180)
+        self.assertEqual(self.dead.saved, [])
+        self.assertEqual(set(self.kodi.opened()), {12})
 
     def test_own_channel_is_never_noted_dead(self):
         self.fail_to_open(50)
@@ -586,7 +706,7 @@ class DeadChannelTests(unittest.TestCase):
         self.guard.on_notification(on_play({"type": "channel", "id": 13}))
         later.set_result(self.guard.gone(*later.args))
         self.guard.tick()
-        self.assertEqual(self.dead.dead, {"iptv:c2": 1_765_000_000})
+        self.assertEqual(self.dead.saved, [])
         self.assertEqual(self.kodi.opened(), [])
 
     def test_no_revival_checks_before_their_time(self):
@@ -626,11 +746,20 @@ class ChannelAliveTests(unittest.TestCase):
         base = self.serve(b"", status=404)
         self.assertFalse(guard_module.channel_alive(base + "/x.m3u8"))
 
-    def test_refused_connection_is_dead(self):
+    def test_provider_rejection_is_inconclusive(self):
+        base = self.serve(b"", status=403)
+        self.assertIsNone(guard_module.channel_alive(base + "/live"))
+        with tempfile.TemporaryDirectory() as d:
+            config = Path(d) / "iptv"
+            config.write_text("M3U_URL=" + base + "/list")
+            with patch.object(guard_module, "IPTV_CONFIG", config):
+                self.assertIsNone(guard_module.source_reachable())
+
+    def test_refused_connection_is_inconclusive(self):
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
             port = probe.getsockname()[1]
-        self.assertFalse(guard_module.channel_alive(f"http://127.0.0.1:{port}/x.m3u8", timeout=2))
+        self.assertIsNone(guard_module.channel_alive(f"http://127.0.0.1:{port}/x.m3u8", timeout=2))
 
 
 class ViewingTests(unittest.TestCase):

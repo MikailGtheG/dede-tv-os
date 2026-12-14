@@ -253,6 +253,8 @@ jobs:
           python3 -m unittest discover -s tests -p "test_media_optimize.py" -v
           python3 -c "import requests" 2>/dev/null || python3 -m pip install --quiet requests
           python3 -m unittest discover -s tests -p "test_camera_backup.py" -v
+          python3 -m unittest discover -s tests -p "test_prayer.py" -v
+          python3 -m unittest discover -s tests -p "test_kodi_prayer.py" -v
           python3 -m unittest discover -s tests -p "test_fix_owners.py" -v
           sh -n build/config/hooks/live/0560-dede-update.hook.chroot
           sh -n build/config/hooks/live/0550-dede-data.hook.chroot
@@ -484,7 +486,7 @@ jobs:
         run: |
           set -euo pipefail
           workflow=.github/workflows/os-image.yml
-          grep -Fq 'DEDE_SKIN_SHA: ea5996929a2e77cf08576ced3b68bc6ec8e6e3db' "$workflow"
+          grep -Fq 'DEDE_SKIN_SHA: 6e64dc0f681dd609b50b8c90e94acc1f04548608' "$workflow"
           grep -Fq 'DEDE_ESTUARY_SHA: d1a1d48c3cb3722d39264ffdd8132f755ffecd27' "$workflow"
           grep -Fq 'git sparse-checkout set addons/skin.estuary' "$workflow"
           grep -Fq 'usr/share/kodi/addons/skin.dede-tv/addon.xml' "$workflow"
@@ -507,8 +509,25 @@ jobs:
           text = p.read_text()
           document = json.loads(Path("/tmp/dede-image-workflow.json").read_text())
           jobs = document["jobs"]
-          assert set(jobs) == {"image", "release", "report-failure"}, set(jobs)
-          # Only the release job may write, and only for a requested version.
+          assert set(jobs) == {"image", "qemu", "release", "report-failure"}, set(jobs)
+          qemu = jobs["qemu"]
+          assert qemu["needs"] == "image" and qemu["if"] == "inputs.release == ''"
+          assert qemu["strategy"]["fail-fast"] is False
+          assert qemu["strategy"]["matrix"]["mode"] == ["bios", "uefi", "disk", "stick"]
+          assert "permissions" not in qemu
+          assert set(jobs["report-failure"]["needs"]) == {"image", "qemu"}
+          assert jobs["release"]["needs"] == "image"
+          steps = qemu["steps"]
+          assert any(step.get("uses", "").startswith("actions/download-artifact@") and
+                     step["with"]["name"] == "dede-tv-debian13-prototype-iso" for step in steps)
+          assert any(step.get("uses", "").startswith("actions/upload-artifact@") and
+                     "matrix.mode" in step["with"]["name"] and step["if"] == "always()" for step in steps)
+          boot = next(step["run"] for step in steps if "qemu-system-x86_64" in step.get("run", ""))
+          assert boot.index("sha256sum --check --strict SHA256SUMS") < boot.index("qemu-system-x86_64")
+          assert boot.count("3600s") == 3
+          assert boot.count("tests/qemu_tv_e2e.py") >= 3
+          assert "admin-film/film-01.mkv" in boot
+          # Only a requested release may write repository contents.
           assert document["permissions"] == {"contents": "read"}
           assert jobs["release"]["if"] == "inputs.release != ''", jobs["release"]["if"]
           assert jobs["release"]["permissions"] == {"contents": "write"}
@@ -540,12 +559,15 @@ jobs:
           # Shell comments between QEMU line continuations caused a real
           # failure: -audiodev was executed as a separate command.
           # Anchor on the QEMU command itself, not on a tunable timeout value.
-          qemu = text.split("qemu-system-x86_64 -accel tcg", 1)[1]
-          qemu = qemu.split("qemu_pid=$!", 1)[0].splitlines()
-          for previous, current in zip(qemu, qemu[1:]):
-              assert not (previous.rstrip().endswith(chr(92)) and
-                          current.lstrip().startswith("#")), (
-                  "Shell-breaking comment inside continued QEMU command", current)
+          launches = boot.split("qemu-system-x86_64 ")[1:]
+          assert len(launches) == 3
+          for launch in launches:
+              command = launch.split("qemu_pid=$!", 1)[0].splitlines()
+              assert "accel=$accel" in command[0]
+              for previous, current in zip(command, command[1:]):
+                  assert not (previous.rstrip().endswith(chr(92)) and
+                              current.lstrip().startswith("#")), (
+                      "Shell-breaking comment inside continued QEMU command", current)
           PY
       - name: Report latest trusted-branch ISO results
         env:

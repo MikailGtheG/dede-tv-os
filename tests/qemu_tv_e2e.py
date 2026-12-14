@@ -55,7 +55,7 @@ import check_qemu_channel as channel_check  # noqa: E402
 from check_qemu_tv_visual import classify as stock_kodi_check, read_ppm  # noqa: E402
 
 FIRST_PICTURE_TIMEOUT = int(os.environ.get("DEDE_E2E_FIRST_PICTURE_TIMEOUT", "240"))
-TOTAL_STEPS = 90
+TOTAL_STEPS = 91
 HANG_TIMEOUT = int(os.environ.get("DEDE_E2E_HANG_TIMEOUT", "420"))
 PAUSE_FLAG = os.environ.get("DEDE_E2E_PAUSE_FLAG", "/tmp/dede-iptv-outage")
 SERIAL_LOG = os.environ.get("DEDE_E2E_SERIAL_LOG", "/dev/null")
@@ -97,7 +97,14 @@ class Guest:
         self.monitor = monitor
         self.out = Path(out_dir)
         self.label = label
+        self.steps = []
         self.shots = 0
+
+    def check(self, step, ok):
+        self.steps.append((step, ok))
+        result = "PASS" if ok else "FAIL"
+        print(f"DEDE_E2E_STEP: {self.label} {len(self.steps)} {step} {result}", flush=True)
+        return ok
 
     def hmp(self, command):
         with socket.socket(socket.AF_UNIX) as sock:
@@ -258,11 +265,7 @@ def wait_for(guest, step, expected, mode="fullscreen", timeout=None, interval=4)
 
 
 def run(guest):
-    steps = []
-
-    def check(step, ok):
-        steps.append((step, ok))
-        return ok
+    steps, check = guest.steps, guest.check
 
     # While the device starts, its start screen shows (not a black screen).
     check("boot-splash-shown", saw_splash(guest))
@@ -317,8 +320,7 @@ def run(guest):
         return steps
     # A dead channel (90 answers 404 while the source answers) is noted as
     # dead and left for the next channel at once (91, frozen). The remote
-    # works from there; 90 is skipped from then on, until it is released in
-    # the console.
+    # works from there. Explicit selection can always retry channel 90.
     time.sleep(6)
     chosen = serial_count("DEDE_KEYS: channel 90")
     guest.key("9", settle=0.3)
@@ -334,20 +336,19 @@ def run(guest):
     time.sleep(6)
     guest.key("9", settle=0.3)
     guest.key("0", settle=1)
-    check("dead-channel-number-skipped", serial_contains("DEDE_KEYS: no channel 90", timeout=20)
-          and wait_for(guest, "dead-skipped-01", "trt1", timeout=15)
-          and serial_count("DEDE_KEYS: channel 90") == chosen + 1)
+    check("dead-channel-number-retried",
+          wait_serial_count("DEDE_KEYS: channel 90", chosen + 2, timeout=20)
+          and wait_serial_count("DEDE_GUARD: switching to channel 91", 2, timeout=90))
     session = admin_session()
     check("dead-channel-released", session is not None and admin_release_dead(session, "Test Offline"))
     time.sleep(4)
     switched = serial_count("DEDE_GUARD: switching to channel 91")
     guest.key("9", settle=0.3)
     guest.key("0", settle=1)
-    released = wait_serial_count("DEDE_KEYS: channel 90", chosen + 2, timeout=20)
-    # Still dead: noted again and left again; then back to 01.
-    released = released and wait_serial_count("DEDE_GUARD: switching to channel 91", switched + 1,
-                                              timeout=90)
+    released = wait_serial_count("DEDE_KEYS: channel 90", chosen + 3, timeout=20)
+    released = released and serial_contains("DEDE_GUARD: channel 90 manually released", timeout=60)
     time.sleep(4)
+    released = released and serial_count("DEDE_GUARD: switching to channel 91") == switched
     guest.key("1", settle=1)
     check("released-channel-chosen-again", released and wait_for(guest, "released-then-01", "trt1"))
     # A channel whose server never answers (92) must not hold the remote:
@@ -372,7 +373,7 @@ def run(guest):
         check("outage-notice-shown",
               wait_serial_count("DEDE_CI_NOTICE: offline visible=True", notices + 1, timeout=30))
         # Only own channels while offline: Up stays on 05 (the only one),
-        # and a grey channel in the list cannot be chosen.
+        # but a grey channel can be retried explicitly.
         check("outage-own-channels-only",
               serial_contains("DEDE_OFFLINE: only own channels", timeout=20))
         after_film_change()
@@ -383,18 +384,18 @@ def run(guest):
         guest.key("ret", settle=2)
         guest.key("up", settle=1)
         guest.key("ret", settle=2)
-        check("outage-grey-not-chosen",
-              serial_contains("DEDE_OFFLINE: channel 4 not available", timeout=15)
-              and wait_for(guest, "outage-grey", "dedefilm", mode="overlay", timeout=15))
-        guest.key("esc", settle=2)
-        # The number of an internet channel does nothing during the outage.
+        check("outage-grey-retried",
+              serial_contains("DEDE_OFFLINE: channel 4 selected", timeout=15)
+              and wait_serial_count("DEDE_GUARD: playing own channel", fallen + 1, timeout=90)
+              and wait_for(guest, "outage-grey", "dedefilm", timeout=45))
         after_film_change()
         fallen = serial_count("DEDE_GUARD: playing own channel")
+        attempts = serial_count("DEDE_KEYS: channel 2")
         guest.key("2", settle=8)
-        check("outage-number-ignored",
-              serial_contains("DEDE_KEYS: no channel 2", timeout=15)
-              and wait_for(guest, "outage-number-own", "dedefilm", timeout=20)
-              and serial_count("DEDE_GUARD: playing own channel") == fallen
+        check("outage-number-retried",
+              wait_serial_count("DEDE_KEYS: channel 2", attempts + 1, timeout=15)
+              and wait_serial_count("DEDE_GUARD: playing own channel", fallen + 1, timeout=90)
+              and wait_for(guest, "outage-number-own", "dedefilm", timeout=45)
               and serial_count("DEDE_CI_NOTICE: offline visible=True") == notices + 1)
     finally:
         # Do not poison later tests when capture/monitor operations fail.
@@ -554,7 +555,7 @@ def run(guest):
     for _ in range(6):
         guest.remote_key("f1", settle=2)
     # The CI guest reports the volume every few seconds, later under load.
-    deadline = time.monotonic() + 20
+    deadline = time.monotonic() + 45
     while (seen := volumes_seen()[before:])[-1:] != [60] and time.monotonic() < deadline:
         time.sleep(2)
     print(f"DEDE_E2E: remote: volumes after the presses {seen}", flush=True)
@@ -585,9 +586,7 @@ def run(guest):
     check("film-upload-webm", session is not None
           and admin_upload(session, film=quiet_vp9_film(), name="Kurz Film.webm")
           and wait_restart(guest, "kanald"))
-    check("films-optimized", session is not None
-          and admin_page_contains(session, "/channels/7", "Kurz Film.mkv", timeout=1500)
-          and admin_page_contains(session, "/channels", 'role="status">2 / 2 ', timeout=600))
+    check("films-optimized", session is not None and wait_for_optimized_films(session))
     # Viewing statistics: the time each channel ran, and the log as CSV.
     session = admin_session()
     check("stats-records-viewing", session is not None
@@ -602,6 +601,11 @@ def run(guest):
                                                "cam_password_0": "kamera-geheim"})
           and admin_page_contains(session, "/cameras", 'class="warn"', timeout=300)
           and not admin_page_contains(session, "/cameras", "kamera-geheim"))
+    # Ezan: an uploaded MP3, played on the TV from the console's test; the
+    # channel stops for it and comes back afterwards.
+    session = admin_session()
+    check("ezan-plays-and-channel-returns", session is not None and admin_ezan(session)
+          and wait_for(guest, "ezan-channel-back", "kanald", timeout=120))
     # Channel list: ATV moved before TRT 1, Show TV blocked; the TV restarts
     # with the new numbers (1 ATV, 4 Dede Film) and kanald keeps its 3.
     session = admin_session()
@@ -632,11 +636,7 @@ def run_persistence(guest):
     """Started from the ISO as a CD: install onto the empty disk from the
     console, then settings, sign-in and channel survive restarts, and signed
     updates install and roll back."""
-    steps = []
-
-    def check(step, ok):
-        steps.append((step, ok))
-        return ok
+    steps, check = guest.steps, guest.check
 
     if not check("cd-autostart-01", wait_for(guest, "cd-autostart", "trt1",
                                              timeout=FIRST_PICTURE_TIMEOUT, interval=6)):
@@ -652,7 +652,7 @@ def run_persistence(guest):
     check("cd-large-upload-refused", session is not None and admin_create_channel(session)
           and admin_upload(session, LARGE_FILM, "Gross.mkv", expect="needs-install"))
     if not check("installed-to-disk", session is not None and request_install(session, "sda")
-                 and serial_contains("DEDE_INSTALL: installed to /dev/sda", timeout=1500)):
+                 and wait_for_install()):
         return steps
     # The owner removes the CD and restarts.
     guest.hmp("eject -f cdrom")
@@ -738,11 +738,7 @@ STICK_STEPS = 5
 def run_stick(guest):
     """Started from a writable USB stick: the first start adds dede-boot and
     dede-data to the stick itself; installing to the disk must still work."""
-    steps = []
-
-    def check(step, ok):
-        steps.append((step, ok))
-        return ok
+    steps, check = guest.steps, guest.check
 
     if not check("stick-first-start-keeps-data", wait_serial_count(IN_USE, 1, timeout=1200)):
         return steps
@@ -752,7 +748,7 @@ def run_stick(guest):
     check("stick-admin-setup", admin_setup())
     session = admin_session()
     if not check("stick-installed-to-disk", session is not None and request_install(session, "sda")
-                 and serial_contains("DEDE_INSTALL: installed to /dev/sda", timeout=1500)):
+                 and wait_for_install()):
         return steps
     in_use = serial_count(IN_USE)
     guest.hmp("device_del stick")
@@ -1356,12 +1352,39 @@ def admin_release_dead(session, name):
     cookies, _ = session
     status, _, page, _ = admin_request("GET", "/lineup", cookies=cookies)
     names, order, blocked = lineup_draft(page)
-    release = re.findall(r'name="release" value="([0-9]+)"', page)
-    listed = [names[int(order.split(",").index(i))] for i in release] if order else []
+    release = re.findall(r'name="release" value="([^"]+)" data-index="([0-9]+)"', page)
+    listed = [names[order.split(",").index(i)] for _, i in release] if order else []
     if status != 200 or listed != [name]:
         print(f"DEDE_E2E: lineup: dead channels {listed} instead of {[name]} ({status})", flush=True)
         return False
-    return admin_form(session, "/lineup", {"order": order, "blocked": blocked, "release": release[0]})
+    return admin_form(session, "/lineup", {"order": order, "blocked": blocked, "release": html.unescape(release[0][0])})
+
+
+def wait_for_optimized_films(session, timeout=900, stall=360):
+    """Watch both passes. A renamed MKV alone can still contain VP9."""
+    cookies, _ = session
+    start = last_change = time.monotonic()
+    previous = None
+    while True:
+        status, _, files, _ = admin_request("GET", "/channels/7", cookies=cookies)
+        summary, _, page, _ = admin_request("GET", "/channels", cookies=cookies)
+        if status != 200 or summary != 200:
+            print(f"DEDE_E2E: media: channel pages HTTP {status}, {summary}", flush=True)
+            return False
+        renamed = "Kurz Film.mkv" in files
+        ready = re.search(r'role="status">(\d+ / \d+) ', page)
+        percent = re.search(r'<progress max="100" value="(\d+)"', page)
+        state = (renamed, ready[1] if ready else "-", percent[1] if percent else "-")
+        now = time.monotonic()
+        if state != previous:
+            print(f"DEDE_E2E: media: mkv={renamed} ready={state[1]} progress={state[2]}%", flush=True)
+            previous, last_change = state, now
+        if renamed and state[1] == "2 / 2":
+            return True
+        if now - last_change >= stall or now - start >= timeout:
+            print(f"DEDE_E2E: media: waited {now-start:.0f}s, unchanged {now-last_change:.0f}s", flush=True)
+            return False
+        time.sleep(10)
 
 
 def admin_page_contains(session, path, text, timeout=0):
@@ -1563,6 +1586,47 @@ def admin_audio(session, output, device):
     return ok
 
 
+def admin_ezan(session):
+    """Upload a short MP3 as the Ezan and play it on the TV."""
+    cookies, csrf = session
+    with tempfile.TemporaryDirectory() as work:
+        path = Path(work) / "ezan.mp3"
+        made = subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=520:duration=4",
+                               "-c:a", "libmp3lame", "-b:a", "64k", str(path)],
+                              capture_output=True, text=True, timeout=120)
+        if made.returncode != 0:
+            print(f"DEDE_E2E: admin: Ezan MP3 not made: {made.stderr[-200:]}", flush=True)
+            return False
+        audio = path.read_bytes()
+    boundary = "----dedeE2E" + os.urandom(8).hex()
+    body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"csrf\"\r\n\r\n{csrf}\r\n"
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"ezan\"; filename=\"ezan.mp3\"\r\n"
+            f"Content-Type: audio/mpeg\r\n\r\n").encode() + audio + f"\r\n--{boundary}--\r\n".encode()
+    url = urllib.parse.urlsplit(ADMIN_URL)
+    connection = http.client.HTTPConnection(url.hostname, url.port, timeout=120)
+    try:
+        connection.request("POST", "/prayer/ezan", body=body, headers={
+            "Content-Type": f"multipart/form-data; boundary={boundary}", "Origin": ADMIN_URL,
+            "Cookie": "; ".join(f"{k}={v}" for k, v in cookies.items())})
+        reply = connection.getresponse()
+        reply.read()
+        saved = reply.status == 303 and (reply.getheader("Location") or "").endswith("n=ezan-saved")
+    except OSError as exc:
+        print(f"DEDE_E2E: admin: Ezan upload {type(exc).__name__}: {exc}", flush=True)
+        return False
+    finally:
+        connection.close()
+    started = serial_count("DEDE_PRAYER: Ezan for Ezan")
+    ended = serial_count("DEDE_PRAYER: Ezan over, channel back")
+    status, location, _, _ = admin_request("POST", "/prayer/test", {"csrf": csrf}, cookies)
+    ok = (saved and status == 303 and location.endswith("n=ezan-test")
+          and wait_serial_count("DEDE_PRAYER: Ezan for Ezan", started + 1, timeout=60)
+          and wait_serial_count("DEDE_PRAYER: Ezan over, channel back", ended + 1, timeout=120))
+    print(f"DEDE_E2E: admin: Ezan {'PASS' if ok else 'FAIL'} (upload {'ok' if saved else 'failed'}, {status} {location})",
+          flush=True)
+    return ok
+
+
 def admin_audio_test(session):
     cookies, csrf = session
     played = serial_count("DEDE_AUDIO: test tone")
@@ -1759,13 +1823,21 @@ def virtual_positions_ok(minimum, timeout=60):
         time.sleep(2)
 
 
-def serial_contains(*needles, timeout=30):
+def wait_for_install():
+    return serial_contains("DEDE_INSTALL: installed to /dev/sda", timeout=1500,
+                           fail_on="DEDE_INSTALL: failed:")
+
+
+def serial_contains(*needles, timeout=30, fail_on=None):
     """The guest's serial console (QEMU -serial) shows the guard's events."""
     deadline = time.monotonic() + timeout
     while True:
         try:
             text = Path(SERIAL_LOG).read_bytes().decode("utf-8", "replace")
             for line in text.splitlines():
+                if fail_on and fail_on in line:
+                    print(f"DEDE_E2E: serial: {line.strip()[:300]}", flush=True)
+                    return False
                 if all(needle in line for needle in needles):
                     print(f"DEDE_E2E: serial: {line.strip()[:200]}", flush=True)
                     return True
@@ -1835,9 +1907,10 @@ def main(argv):
         steps = scenario_run(guest)
     except (OSError, RuntimeError) as exc:
         print(f"DEDE_E2E: {guest.label}: ERROR {type(exc).__name__}: {exc}", flush=True)
-        return 1
+        steps = guest.steps
+        steps.append(("driver-error", False))
     passed = sum(ok for _, ok in steps)
-    print(f"DEDE_E2E_SUMMARY: {guest.label}: {passed}/{len(steps)} passed: "
+    print(f"DEDE_E2E_SUMMARY: {guest.label}: {passed}/{total} passed: "
           + ", ".join(f"{name}={'ok' if ok else 'FAIL'}" for name, ok in steps), flush=True)
     return 0 if len(steps) == total and all(ok for _, ok in steps) else 1
 

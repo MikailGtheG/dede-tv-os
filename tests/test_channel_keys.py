@@ -7,6 +7,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -49,13 +50,30 @@ class AllChannels(Kodi):
 class KeysTests(unittest.TestCase):
     def setUp(self):
         self.kodi, self.logs, self.home = AllChannels(), [], Home()
-        tmp = tempfile.mkdtemp()
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.object(keys, "REQUEST", Path(tmp) / "channel-request"))
         self.own = offline.Offline(self.kodi.rpc, self.kodi.builtins.append, self.home,
                                    f"{tmp}/keymaps/dede-offline.xml", self.logs.append)
         self.keys = keys.Keys(self.own, self.kodi.rpc, self.home, self.logs.append)
 
     def wait_digits(self):
         self.keys.tick(time.monotonic() + keys.DIGIT_WAIT_S)
+
+    def test_choice_is_visible_before_open(self):
+        rpc = self.keys.rpc
+
+        def observe(text):
+            if json.loads(text)["method"] == "Player.Open":
+                stamp, channel = keys.REQUEST.read_text().split()
+                self.assertEqual(int(channel), 10)
+                self.assertLessEqual(float(stamp), time.monotonic())
+            return rpc(text)
+
+        self.keys.rpc = observe
+        self.keys.handle("digit-0")
+        self.keys.handle("digit-1")
+        self.wait_digits()
+        self.assertEqual(self.kodi.opened, [10])
 
     def test_channel_keys_switch_at_once(self):
         self.keys.on_play(json.dumps({"item": {"id": 20, "type": "channel"}, "player": {"playerid": 1}}))
@@ -97,26 +115,25 @@ class KeysTests(unittest.TestCase):
         self.assertEqual(self.kodi.opened, [70], "no channel 9")
         self.assertIn("DEDE_KEYS: no channel 9", self.logs)
 
-    def test_offline_only_own_channels(self):
+    def test_offline_steps_own_but_explicit_selection_retries(self):
         self.own.update(True)
         self.keys.on_play(json.dumps({"item": {"id": 10, "type": "channel"}}))
         self.keys.handle("channel-next")       # 1 -> 5 (own only)
-        self.keys.handle("digit-2")            # internet channel: nothing
+        self.keys.handle("digit-2")            # explicit retry
         self.wait_digits()
         self.keys.handle("digit-7")
         self.wait_digits()
-        self.assertEqual(self.kodi.opened, [50, 70])
+        self.assertEqual(self.kodi.opened, [50, 20, 70])
         self.keys.handle("select", "2")
-        self.assertEqual(self.kodi.builtins, ["Action(reloadkeymaps)"])
+        self.assertEqual(self.kodi.builtins[-1], "Action(Select)")
 
     def test_dead_channels_are_skipped(self):
         self.own.update(False, [2, 5])
         self.keys.on_play(json.dumps({"item": {"id": 10, "type": "channel"}}))
         self.keys.handle("channel-next")       # 1 -> 7 (2 and 5 dead)
-        self.keys.handle("digit-2")            # dead: nothing
+        self.keys.handle("digit-2")            # retry despite grey
         self.wait_digits()
-        self.assertEqual(self.kodi.opened, [70])
-        self.assertIn("DEDE_KEYS: no channel 2", self.logs)
+        self.assertEqual(self.kodi.opened, [70, 20])
 
     def test_bad_messages_do_nothing(self):
         for message in ("digit-", "digit-12", "digit-x", "reboot", ""):

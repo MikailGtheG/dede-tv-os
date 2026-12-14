@@ -1,0 +1,137 @@
+#!/usr/bin/python3
+"""Dede TV prayer times: fetches the Diyanet times of the chosen place from
+ezanvakti.emushaf.net (32 days ahead) for the TV, and the lists of
+countries, states and places the console offers for choosing one.
+
+Configuration: /etc/dede-tv/prayer.json (dede-admin-apply), {"place_id"}.
+Times for the TV: /srv/dede-tv/prayer/times.json, kept when offline.
+Place lists: /srv/dede-tv/prayer/places/<list>.json, fetched when the
+console leaves places/want-<list> (ulkeler, sehirler-<id>, ilceler-<id>).
+"""
+import json
+import os
+import re
+import sys
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+
+API = os.environ.get("DEDE_PRAYER_API", "https://ezanvakti.emushaf.net")
+CONFIG = Path(os.environ.get("DEDE_PRAYER_CONFIG", "/etc/dede-tv/prayer.json"))
+ROOT = Path(os.environ.get("DEDE_PRAYER_ROOT", "/srv/dede-tv/prayer"))
+REFRESH_S = 6 * 3600
+RETRY_S = 15 * 60
+MAX_BYTES = 2 * 1024 * 1024
+TIMES = {"imsak": "Imsak", "gunes": "Gunes", "ogle": "Ogle", "ikindi": "Ikindi",
+         "aksam": "Aksam", "yatsi": "Yatsi"}
+LISTS = {"ulkeler": ("UlkeID", "UlkeAdi"), "sehirler": ("SehirID", "SehirAdi"),
+         "ilceler": ("IlceID", "IlceAdi")}
+WANT = re.compile(r"want-(ulkeler|sehirler-[0-9]{1,6}|ilceler-[0-9]{1,6})")
+
+
+def log(message):
+    print(f"DEDE_PRAYER: {message}", flush=True)
+
+
+def get(path):
+    request = urllib.request.Request(API + path, headers={"User-Agent": "DedeTV"})
+    with urllib.request.urlopen(request, timeout=20) as reply:
+        body = reply.read(MAX_BYTES + 1)
+    if len(body) > MAX_BYTES:
+        raise ValueError("answer too large")
+    return json.loads(body)
+
+
+def parse_days(entries):
+    """API days -> {"YYYY-MM-DD": {"imsak": "HH:MM", ...}, ...}; only
+    complete, well-formed days."""
+    days = {}
+    for entry in entries if isinstance(entries, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        date = re.fullmatch(r"([0-9]{2})\.([0-9]{2})\.([0-9]{4})", str(entry.get("MiladiTarihKisa", "")))
+        times = {key: str(entry.get(name, "")) for key, name in TIMES.items()}
+        if not date or not all(re.fullmatch(r"([01][0-9]|2[0-3]):[0-5][0-9]", t) for t in times.values()):
+            continue
+        day = {**times, "hicri": str(entry.get("HicriTarihUzun", ""))[:40]}
+        days[f"{date.group(3)}-{date.group(2)}-{date.group(1)}"] = day
+    return days
+
+
+def parse_list(kind, entries):
+    key, name = LISTS[kind]
+    out = []
+    for entry in entries if isinstance(entries, list) else []:
+        if isinstance(entry, dict) and re.fullmatch(r"[0-9]{1,6}", str(entry.get(key, ""))):
+            out.append({"id": str(entry[key]), "name": str(entry.get(name, ""))[:60]})
+    return sorted(out, key=lambda e: e["name"])
+
+
+def write(path, value):
+    path.parent.mkdir(exist_ok=True)
+    fd, temp = tempfile.mkstemp(dir=path.parent, prefix=".tmp.")
+    with os.fdopen(fd, "w") as out:
+        json.dump(value, out, ensure_ascii=False)
+    os.chmod(temp, 0o640)
+    os.replace(temp, path)
+
+
+def place_id(config=CONFIG):
+    try:
+        value = str(json.loads(config.read_text()).get("place_id", ""))
+    except (OSError, ValueError, AttributeError):
+        return ""
+    return value if re.fullmatch(r"[0-9]{1,6}", value) else ""
+
+
+def fetch_times(place, root=ROOT):
+    days = parse_days(get(f"/vakitler/{place}"))
+    if not days:
+        raise ValueError("no usable days")
+    write(root / "times.json", {"place_id": place, "fetched": int(time.time()), "days": days})
+    log(f"place {place}: times until {max(days)}")
+
+
+def answer_wanted(root=ROOT):
+    places = root / "places"
+    places.mkdir(exist_ok=True)
+    for want in sorted(places.glob("want-*")):
+        found = WANT.fullmatch(want.name)
+        want.unlink(missing_ok=True)
+        if not found:
+            continue
+        name = found.group(1)
+        kind, _, number = name.partition("-")
+        try:
+            write(places / f"{name}.json", parse_list(kind, get(f"/{kind}/{number}" if number else f"/{kind}")))
+        except (OSError, ValueError) as error:
+            log(f"{name}: {type(error).__name__}")
+            write(places / f"{name}.json", {"error": True})
+
+
+def due(place, root=ROOT, now=None):
+    try:
+        current = json.loads((root / "times.json").read_text())
+    except (OSError, ValueError):
+        return True
+    return current.get("place_id") != place or (now or time.time()) - current.get("fetched", 0) >= REFRESH_S
+
+
+def main():
+    next_try = 0.0
+    while True:
+        place = place_id()
+        if place and time.monotonic() >= next_try and due(place):
+            try:
+                fetch_times(place)
+                next_try = 0.0
+            except (OSError, ValueError) as error:
+                log(f"place {place}: {type(error).__name__}, keeping the stored times")
+                next_try = time.monotonic() + RETRY_S
+        answer_wanted()
+        time.sleep(1)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

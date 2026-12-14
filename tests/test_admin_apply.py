@@ -59,7 +59,8 @@ class ApplyTests(unittest.TestCase):
                "DEDE_LINEUP": str(self.tmp / "etc" / "lineup.json"),
                "DEDE_LINEUP_DIR": str(self.tmp / "lineup"),
                "DEDE_CAMERA_CONFIG": str(self.tmp / "etc" / "cameras.json"),
-               "DEDE_CAMERA_PUBLIC": str(self.tmp / "etc" / "cameras-public.json")}
+               "DEDE_CAMERA_PUBLIC": str(self.tmp / "etc" / "cameras-public.json"),
+               "DEDE_PRAYER_CONFIG": str(self.tmp / "etc" / "prayer.json")}
         old = {k: os.environ.get(k) for k in env}
         os.environ.update(env)
         self.addCleanup(lambda: [os.environ.pop(k) if v is None else os.environ.__setitem__(k, v)
@@ -219,7 +220,21 @@ class ApplyTests(unittest.TestCase):
         (self.tmp / "lineup").mkdir()
         dead = self.tmp / "lineup" / "dead.json"
         dead.write_text(json.dumps({"iptv:a": 1, "iptv:b": 2}))
-        self.assertTrue(self.send({"kind": "dead-release", "key": "iptv:a"})["ok"])
+        from test_tv_guard import guard_module
+        store = guard_module.DeadStore(dead)
+        stale = dict(store.get())
+        old = os.umask(0o077)
+        try:
+            self.assertTrue(self.send({"kind": "dead-release", "key": "iptv:a"})["ok"])
+        finally:
+            os.umask(old)
+        self.assertEqual(dead.stat().st_mode & 0o777, 0o644)
+        now = int(time.time())
+        self.assertTrue(store.protected("iptv:a", now + 890))
+        self.assertFalse(store.protected("iptv:a", now + 901))
+        store.save(stale)
+        store.get()
+        store.save(stale)  # late result must not undo the manual release
         self.assertEqual(json.loads(dead.read_text()), {"iptv:b": 2})
         self.assertTrue(self.send({"kind": "dead-release", "key": "iptv:zzz"})["ok"])
         self.assertEqual(self.send({"kind": "dead-release", "key": "../x"})["error"], "bad-request")
@@ -267,6 +282,24 @@ class ApplyTests(unittest.TestCase):
         for body in bad:
             self.assertEqual(self.send(body)["error"], "bad-request", body)
         self.assertFalse((self.tmp / "etc" / "cameras.json").exists())
+
+    def prayer(self, place="11007", name="DUISBURG", **ezan):
+        return {"kind": "prayer", "place_id": place, "place_name": name,
+                "ezan": {"imsak": False, "ogle": True, "ikindi": True, "aksam": True, "yatsi": True} | ezan}
+
+    def test_prayer_place_and_ezan_switches(self):
+        self.assertTrue(self.send(self.prayer(imsak=True))["ok"])
+        config = json.loads((self.tmp / "etc" / "prayer.json").read_text())
+        self.assertEqual((config["place_id"], config["place_name"], config["ezan"]["imsak"]),
+                         ("11007", "DUISBURG", True))
+        self.assertIn("restart dede-prayer.service", self.units.read_text())
+        bad = [self.prayer(place="11007/../1"), self.prayer(place="1234567"), self.prayer(name="<b>"),
+               self.prayer(fajr=True), {**self.prayer(), "extra": 1}]
+        broken = self.prayer()
+        broken["ezan"]["ogle"] = "ja"
+        bad.append(broken)
+        for body in bad:
+            self.assertEqual(self.send(body)["error"], "bad-request", body)
 
     def test_language_is_written_and_restarts_only_on_change(self):
         ui = self.tmp / "etc" / "ui.conf"

@@ -183,6 +183,15 @@ def _signed_in_post(self, state, body):
         if state["broken"] != "restore-ignored":
             state["on_apply"]()
         return self.reply(303, location="/apply/" + "f" * 32 + "?back=/system")
+    if self.path == "/prayer/ezan":
+        mp3 = 'name="ezan"; filename="ezan.mp3"'.encode() in body and (b"ID3" in body or b"\xff\xfb" in body)
+        state["ezan"] = mp3
+        return self.reply(303, location="/prayer?n=ezan-saved" if mp3 else "/prayer?n=ezan-bad")
+    if self.path == "/prayer/test":
+        if state.get("ezan") and state["broken"] != "ezan-stuck":
+            state["tv"].serial_line("DEDE_CI_KODI: log| info <general>: DEDE_PRAYER: Ezan for Ezan")
+            state["tv"].serial_line("DEDE_CI_KODI: log| info <general>: DEDE_PRAYER: Ezan over, channel back")
+        return self.reply(303, location="/prayer?n=ezan-test")
     # Built here, so the default upload (this very file) does not contain it.
     vp9 = 'name="film"; filename="{}.webm"'.format("Kurz Film").encode()
     if self.path == "/channels/7/upload" and vp9 in body:
@@ -248,7 +257,8 @@ def _signed_in_post(self, state, body):
         blocked = {listed[int(i)] for i in form.get("blocked", "").split(",") if i}
         if form.get("release"):
             if state["broken"] != "release-ignored":
-                tv.dead.discard(listed[int(form["release"])])
+                tv.dead.discard(form["release"])
+                tv.released = True
             return self.reply(303, location="/apply/" + "e" * 31 + "4" + "?back=/lineup")
         act, _, row = form.get("act", "").partition(":")
         if act == "save":
@@ -312,7 +322,7 @@ def lineup_page(tv, order, blocked):
     """The console's channel list: rows in draft order, positions as values."""
     listed = tv.lineup_keys()
     rows = "".join(f'<div class="row film"><span class="title">{NAMES[k]}<span class="size">x</span>'
-                   + (f'<button name="release" value="{listed.index(k)}">' if k in tv.dead else "")
+                   + (f'<button name="release" value="{k}" data-index="{listed.index(k)}">' if k in tv.dead else "")
                    + "</span></div>" for k in order)
     return (f'<input type="hidden" name="order" value="{",".join(str(listed.index(k)) for k in order)}">'
             f'<input type="hidden" name="blocked" value="{",".join(sorted(str(listed.index(k)) for k in blocked))}">'
@@ -357,6 +367,7 @@ class FakeTv:
         self.list_idle = 0
         self.opening = False
         self.dead = set()
+        self.released = False
         self.lineup = None
         self.numbers = {"1": 0, "2": 1, "3": 2, "4": 3, "5": 4, "6": 5}
 
@@ -459,7 +470,8 @@ class FakeTv:
                 self.highlight = max(self.highlight - 1, 0)
             elif name == "ret" and own_only and ORDER[self.highlight] != "dedefilm":
                 self.serial_line(f"DEDE_CI_KODI: log| DEDE_OFFLINE: channel {self.highlight + 1} "
-                                 "not available")
+                                 "selected")
+                self.index, self.list_open = self.highlight, False
             elif name == "ret":
                 self.index, self.list_open = self.highlight, False
             elif name == "esc":
@@ -480,7 +492,8 @@ class FakeTv:
         elif name == "esc" and self.broken == "back-leaves-tv":
             self.home = True
         elif name.isdigit() and own_only:
-            self.serial_line(f"DEDE_CI_KODI: log| DEDE_KEYS: no channel {name}")
+            self.serial_line(f"DEDE_CI_KODI: log| DEDE_KEYS: channel {name}")
+            self.index = int(name) - 1
         elif name.isdigit() and self.broken != "no-number-entry":
             self.entry += name
             if self.entry == "07":
@@ -494,13 +507,13 @@ class FakeTv:
                 self.entry, self.opening = "", True
             elif self.entry == "90":
                 self.entry = ""
-                if "offline" in self.dead:
-                    self.serial_line("DEDE_CI_KODI: log| DEDE_KEYS: no channel 90")
-                    return
                 self.serial_line("DEDE_CI_KODI: log| DEDE_KEYS: channel 90")
                 self.serial_line("DEDE_GUARD: channel id 7 not playing (external stream unavailable)")
                 if self.broken == "dead-not-skipped":
                     self.home = True
+                    return
+                if self.released:
+                    self.serial_line("DEDE_GUARD: channel 90 manually released, keeping selection")
                     return
                 self.dead.add("offline")
                 self.serial_line("DEDE_GUARD: channel 90 dead, skipped until it answers again")
@@ -684,6 +697,59 @@ def _fast_clock():
     while True:
         now += 30.0
         yield now
+
+
+class InstallWaitTest(unittest.TestCase):
+    def test_explicit_error_stops_wait_immediately(self):
+        with patch.object(Path, "read_bytes", return_value=b"DEDE_INSTALL: failed: blockdev exited 1"), \
+                patch.object(e2e.time, "sleep", side_effect=AssertionError("waited after failure")):
+            self.assertFalse(e2e.wait_for_install())
+
+    def test_busy_is_not_terminal_and_success_is_required(self):
+        with patch.object(Path, "read_bytes", side_effect=[b"DEDE_INSTALL: busy, retrying",
+                                                          b"DEDE_INSTALL: installed to /dev/sda"]), \
+                patch.object(e2e.time, "sleep") as sleep:
+            self.assertTrue(e2e.wait_for_install())
+        sleep.assert_called_once()
+
+
+class MediaWaitTest(unittest.TestCase):
+    def wait(self, pages, **limits):
+        def response(page):
+            return 200, "", page, {}
+
+        with patch.object(e2e.time, "sleep"), patch.object(e2e.time, "monotonic", side_effect=_fast_clock()), \
+                patch.object(e2e, "admin_request", side_effect=map(response, pages)):
+            return e2e.wait_for_optimized_films(({}, ""), **limits)
+
+    def test_requires_mkv_and_ready_count(self):
+        ready = '<p role="status">2 / 2 film hazır</p>'
+        self.assertFalse(self.wait(["Kurz Film.webm", ready], timeout=30))
+        self.assertFalse(self.wait(["Kurz Film.mkv", ""], timeout=30))
+        self.assertTrue(self.wait(["Kurz Film.mkv", ready]))
+
+    def test_progress_extends_stall_window_but_not_deadline(self):
+        pages = []
+        for percent in (0, 30, 60):
+            pages.extend(["Kurz Film.mkv", f'<progress max="100" value="{percent}"></progress>'])
+        pages.extend(["Kurz Film.mkv", '<p role="status">2 / 2 film hazır</p>'])
+        self.assertTrue(self.wait(pages, stall=45))
+        self.assertFalse(self.wait(pages, stall=45, timeout=90))
+
+    def test_stalled_optimizer_finishes_early(self):
+        self.assertFalse(self.wait(["Kurz Film.mkv", ""] * 3, stall=60, timeout=900))
+
+    def test_interrupted_driver_reports_completed_steps(self):
+        def interrupted(guest):
+            guest.check("first", True)
+            raise ConnectionRefusedError()
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(e2e, "run", interrupted), \
+                patch("builtins.print") as output:
+            self.assertEqual(e2e.main(["monitor", tmp, "bios"]), 1)
+        lines = [call.args[0] for call in output.call_args_list]
+        self.assertIn("DEDE_E2E_STEP: bios 1 first PASS", lines)
+        self.assertIn(f"1/{e2e.TOTAL_STEPS} passed: first=ok, driver-error=FAIL", lines[-1])
 
 
 class E2ESelfTest(unittest.TestCase):
@@ -891,7 +957,7 @@ class E2ESelfTest(unittest.TestCase):
 
     def test_release_that_does_nothing_is_caught(self):
         steps = dict(self.run_against(FakeTv(broken="release-ignored")))
-        self.assertTrue(steps["dead-channel-number-skipped"])
+        self.assertTrue(steps["dead-channel-number-retried"])
         self.assertFalse(steps["released-channel-chosen-again"])
 
     def test_films_left_as_uploaded_are_caught(self):
@@ -902,6 +968,11 @@ class E2ESelfTest(unittest.TestCase):
     def test_missing_statistics_are_caught(self):
         steps = dict(self.run_against(FakeTv(broken="no-stats")))
         self.assertFalse(steps["stats-records-viewing"])
+        self.assertTrue(steps["lineup-saved"])
+
+    def test_ezan_that_never_ends_is_caught(self):
+        steps = dict(self.run_against(FakeTv(broken="ezan-stuck")))
+        self.assertFalse(steps["ezan-plays-and-channel-returns"])
         self.assertTrue(steps["lineup-saved"])
 
     def test_silent_or_leaking_camera_module_is_caught(self):
@@ -928,7 +999,7 @@ class E2ESelfTest(unittest.TestCase):
         steps = dict(self.run_against(FakeTv(broken="offline-keys-ignored")))
         self.assertTrue(steps["outage-plays-own-channel"])
         self.assertFalse(steps["outage-up-stays-own"])
-        self.assertFalse(steps["outage-grey-not-chosen"])
+        self.assertFalse(steps["outage-grey-retried"])
 
     def test_missing_outage_recovery_is_caught(self):
         steps = dict(self.run_against(FakeTv(broken="no-recovery")))
