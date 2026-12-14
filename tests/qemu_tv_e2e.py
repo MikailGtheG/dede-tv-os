@@ -97,7 +97,14 @@ class Guest:
         self.monitor = monitor
         self.out = Path(out_dir)
         self.label = label
+        self.steps = []
         self.shots = 0
+
+    def check(self, step, ok):
+        self.steps.append((step, ok))
+        result = "PASS" if ok else "FAIL"
+        print(f"DEDE_E2E_STEP: {self.label} {len(self.steps)} {step} {result}", flush=True)
+        return ok
 
     def hmp(self, command):
         with socket.socket(socket.AF_UNIX) as sock:
@@ -258,11 +265,7 @@ def wait_for(guest, step, expected, mode="fullscreen", timeout=None, interval=4)
 
 
 def run(guest):
-    steps = []
-
-    def check(step, ok):
-        steps.append((step, ok))
-        return ok
+    steps, check = guest.steps, guest.check
 
     # While the device starts, its start screen shows (not a black screen).
     check("boot-splash-shown", saw_splash(guest))
@@ -585,9 +588,7 @@ def run(guest):
     check("film-upload-webm", session is not None
           and admin_upload(session, film=quiet_vp9_film(), name="Kurz Film.webm")
           and wait_restart(guest, "kanald"))
-    check("films-optimized", session is not None
-          and admin_page_contains(session, "/channels/7", "Kurz Film.mkv", timeout=1500)
-          and admin_page_contains(session, "/channels", 'role="status">2 / 2 ', timeout=600))
+    check("films-optimized", session is not None and wait_for_optimized_films(session))
     # Viewing statistics: the time each channel ran, and the log as CSV.
     session = admin_session()
     check("stats-records-viewing", session is not None
@@ -637,11 +638,7 @@ def run_persistence(guest):
     """Started from the ISO as a CD: install onto the empty disk from the
     console, then settings, sign-in and channel survive restarts, and signed
     updates install and roll back."""
-    steps = []
-
-    def check(step, ok):
-        steps.append((step, ok))
-        return ok
+    steps, check = guest.steps, guest.check
 
     if not check("cd-autostart-01", wait_for(guest, "cd-autostart", "trt1",
                                              timeout=FIRST_PICTURE_TIMEOUT, interval=6)):
@@ -657,7 +654,7 @@ def run_persistence(guest):
     check("cd-large-upload-refused", session is not None and admin_create_channel(session)
           and admin_upload(session, LARGE_FILM, "Gross.mkv", expect="needs-install"))
     if not check("installed-to-disk", session is not None and request_install(session, "sda")
-                 and serial_contains("DEDE_INSTALL: installed to /dev/sda", timeout=1500)):
+                 and wait_for_install()):
         return steps
     # The owner removes the CD and restarts.
     guest.hmp("eject -f cdrom")
@@ -743,11 +740,7 @@ STICK_STEPS = 5
 def run_stick(guest):
     """Started from a writable USB stick: the first start adds dede-boot and
     dede-data to the stick itself; installing to the disk must still work."""
-    steps = []
-
-    def check(step, ok):
-        steps.append((step, ok))
-        return ok
+    steps, check = guest.steps, guest.check
 
     if not check("stick-first-start-keeps-data", wait_serial_count(IN_USE, 1, timeout=1200)):
         return steps
@@ -757,7 +750,7 @@ def run_stick(guest):
     check("stick-admin-setup", admin_setup())
     session = admin_session()
     if not check("stick-installed-to-disk", session is not None and request_install(session, "sda")
-                 and serial_contains("DEDE_INSTALL: installed to /dev/sda", timeout=1500)):
+                 and wait_for_install()):
         return steps
     in_use = serial_count(IN_USE)
     guest.hmp("device_del stick")
@@ -1369,6 +1362,33 @@ def admin_release_dead(session, name):
     return admin_form(session, "/lineup", {"order": order, "blocked": blocked, "release": release[0]})
 
 
+def wait_for_optimized_films(session, timeout=900, stall=360):
+    """Watch both passes. A renamed MKV alone can still contain VP9."""
+    cookies, _ = session
+    start = last_change = time.monotonic()
+    previous = None
+    while True:
+        status, _, files, _ = admin_request("GET", "/channels/7", cookies=cookies)
+        summary, _, page, _ = admin_request("GET", "/channels", cookies=cookies)
+        if status != 200 or summary != 200:
+            print(f"DEDE_E2E: media: channel pages HTTP {status}, {summary}", flush=True)
+            return False
+        renamed = "Kurz Film.mkv" in files
+        ready = re.search(r'role="status">(\d+ / \d+) ', page)
+        percent = re.search(r'<progress max="100" value="(\d+)"', page)
+        state = (renamed, ready[1] if ready else "-", percent[1] if percent else "-")
+        now = time.monotonic()
+        if state != previous:
+            print(f"DEDE_E2E: media: mkv={renamed} ready={state[1]} progress={state[2]}%", flush=True)
+            previous, last_change = state, now
+        if renamed and state[1] == "2 / 2":
+            return True
+        if now - last_change >= stall or now - start >= timeout:
+            print(f"DEDE_E2E: media: waited {now-start:.0f}s, unchanged {now-last_change:.0f}s", flush=True)
+            return False
+        time.sleep(10)
+
+
 def admin_page_contains(session, path, text, timeout=0):
     cookies, _ = session
     deadline = time.monotonic() + timeout
@@ -1805,13 +1825,21 @@ def virtual_positions_ok(minimum, timeout=60):
         time.sleep(2)
 
 
-def serial_contains(*needles, timeout=30):
+def wait_for_install():
+    return serial_contains("DEDE_INSTALL: installed to /dev/sda", timeout=1500,
+                           fail_on="DEDE_INSTALL: failed:")
+
+
+def serial_contains(*needles, timeout=30, fail_on=None):
     """The guest's serial console (QEMU -serial) shows the guard's events."""
     deadline = time.monotonic() + timeout
     while True:
         try:
             text = Path(SERIAL_LOG).read_bytes().decode("utf-8", "replace")
             for line in text.splitlines():
+                if fail_on and fail_on in line:
+                    print(f"DEDE_E2E: serial: {line.strip()[:300]}", flush=True)
+                    return False
                 if all(needle in line for needle in needles):
                     print(f"DEDE_E2E: serial: {line.strip()[:200]}", flush=True)
                     return True
@@ -1881,9 +1909,10 @@ def main(argv):
         steps = scenario_run(guest)
     except (OSError, RuntimeError) as exc:
         print(f"DEDE_E2E: {guest.label}: ERROR {type(exc).__name__}: {exc}", flush=True)
-        return 1
+        steps = guest.steps
+        steps.append(("driver-error", False))
     passed = sum(ok for _, ok in steps)
-    print(f"DEDE_E2E_SUMMARY: {guest.label}: {passed}/{len(steps)} passed: "
+    print(f"DEDE_E2E_SUMMARY: {guest.label}: {passed}/{total} passed: "
           + ", ".join(f"{name}={'ok' if ok else 'FAIL'}" for name, ok in steps), flush=True)
     return 0 if len(steps) == total and all(ok for _, ok in steps) else 1
 

@@ -7,6 +7,7 @@ time, so a capture also reveals which film and position plays.
 """
 import argparse
 import json
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -42,6 +43,18 @@ def render(channel, output, font, size):
             print(f"rendered {target.name}")
 
 
+def prepare_admin_film(path):
+    """Run the real audio pass once on the host. The short WebM stays raw."""
+    optimizer = HERE.parents[1] / "build/config/includes.chroot/usr/local/libexec/dede-media-optimize"
+    media = runpy.run_path(str(optimizer))
+    target, args = media["plan"](media["capabilities"](""))
+    result = media["optimise"](path, target, args, lambda *_: None)
+    info = media["probe"](path)
+    if result != "sound" or not info or media["needs"](info, target) != (False, False):
+        raise RuntimeError(f"Channel 07 fixture still requires conversion: {result}, {info}")
+    print(f"Prepared {path.name}: {info}")
+
+
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
@@ -53,6 +66,8 @@ def main(argv):
     config = json.loads((HERE / "channels.json").read_text(encoding="utf-8"))
     for channel in config.get(args.set, []):
         render(channel, args.output, args.font, args.size)
+        if args.set == "admin_channels":
+            prepare_admin_film(args.output / "film-01.mkv")
     return 0
 
 

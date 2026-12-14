@@ -7,6 +7,9 @@ only between the own channels. Typed digits show in the banner
 (dede.number)."""
 import json
 import time
+from pathlib import Path
+
+REQUEST = Path("/run/dede-tv/channel-request")
 
 DIGIT_WAIT_S = 1.5
 # A channel without picture and sound yet is stopped first: Kodi ends a new
@@ -100,5 +103,13 @@ class Keys:
             deadline = time.monotonic() + STOP_WAIT_S
             while self.call("Player.GetActivePlayers", {}) and time.monotonic() < deadline:
                 time.sleep(0.1)
+        # OnPlay can lag behind Open. Tell the guard about this choice
+        # first, so an EOF in that gap cannot restart the old channel.
+        try:
+            temp = REQUEST.with_suffix(".tmp")
+            temp.write_text(f"{time.monotonic()} {channel}", encoding="ascii")
+            temp.replace(REQUEST)
+        except OSError as error:
+            self.log(f"DEDE_KEYS: cannot notify guard ({type(error).__name__})")
         self.started = False
         self.call("Player.Open", {"item": {"channelid": channel}})

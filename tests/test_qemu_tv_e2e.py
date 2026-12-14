@@ -695,6 +695,59 @@ def _fast_clock():
         yield now
 
 
+class InstallWaitTest(unittest.TestCase):
+    def test_explicit_error_stops_wait_immediately(self):
+        with patch.object(Path, "read_bytes", return_value=b"DEDE_INSTALL: failed: blockdev exited 1"), \
+                patch.object(e2e.time, "sleep", side_effect=AssertionError("waited after failure")):
+            self.assertFalse(e2e.wait_for_install())
+
+    def test_busy_is_not_terminal_and_success_is_required(self):
+        with patch.object(Path, "read_bytes", side_effect=[b"DEDE_INSTALL: busy, retrying",
+                                                          b"DEDE_INSTALL: installed to /dev/sda"]), \
+                patch.object(e2e.time, "sleep") as sleep:
+            self.assertTrue(e2e.wait_for_install())
+        sleep.assert_called_once()
+
+
+class MediaWaitTest(unittest.TestCase):
+    def wait(self, pages, **limits):
+        def response(page):
+            return 200, "", page, {}
+
+        with patch.object(e2e.time, "sleep"), patch.object(e2e.time, "monotonic", side_effect=_fast_clock()), \
+                patch.object(e2e, "admin_request", side_effect=map(response, pages)):
+            return e2e.wait_for_optimized_films(({}, ""), **limits)
+
+    def test_requires_mkv_and_ready_count(self):
+        ready = '<p role="status">2 / 2 film hazır</p>'
+        self.assertFalse(self.wait(["Kurz Film.webm", ready], timeout=30))
+        self.assertFalse(self.wait(["Kurz Film.mkv", ""], timeout=30))
+        self.assertTrue(self.wait(["Kurz Film.mkv", ready]))
+
+    def test_progress_extends_stall_window_but_not_deadline(self):
+        pages = []
+        for percent in (0, 30, 60):
+            pages.extend(["Kurz Film.mkv", f'<progress max="100" value="{percent}"></progress>'])
+        pages.extend(["Kurz Film.mkv", '<p role="status">2 / 2 film hazır</p>'])
+        self.assertTrue(self.wait(pages, stall=45))
+        self.assertFalse(self.wait(pages, stall=45, timeout=90))
+
+    def test_stalled_optimizer_finishes_early(self):
+        self.assertFalse(self.wait(["Kurz Film.mkv", ""] * 3, stall=60, timeout=900))
+
+    def test_interrupted_driver_reports_completed_steps(self):
+        def interrupted(guest):
+            guest.check("first", True)
+            raise ConnectionRefusedError()
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(e2e, "run", interrupted), \
+                patch("builtins.print") as output:
+            self.assertEqual(e2e.main(["monitor", tmp, "bios"]), 1)
+        lines = [call.args[0] for call in output.call_args_list]
+        self.assertIn("DEDE_E2E_STEP: bios 1 first PASS", lines)
+        self.assertIn(f"1/{e2e.TOTAL_STEPS} passed: first=ok, driver-error=FAIL", lines[-1])
+
+
 class E2ESelfTest(unittest.TestCase):
     def run_against(self, tv):
         with tempfile.TemporaryDirectory() as tmp:
