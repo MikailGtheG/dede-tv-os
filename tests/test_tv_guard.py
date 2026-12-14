@@ -180,13 +180,13 @@ class GuardTests(unittest.TestCase):
         self.assertIsNone(self.guard.healthy_since)
         self.assertEqual(self.guard.failing_since, since)
 
-    def test_frozen_position_restarts_channel(self):
+    def test_constant_live_clock_does_not_restart_channel(self):
         self.guard.on_notification(on_play({"type": "channel", "id": 2}))
         self.kodi.playing = True
         self.run_for(28, step=2)
         self.assertEqual(self.kodi.opened(), [])
         self.run_for(10, step=2)
-        self.assertEqual(self.kodi.opened(), [2])
+        self.assertEqual(self.kodi.opened(), [])
 
     def test_endless_buffering_restarts_even_if_programme_clock_advances(self):
         self.guard.on_notification(on_play({"type": "channel", "id": 2}))
@@ -551,20 +551,19 @@ class DeadChannelTests(unittest.TestCase):
             self.guard.tick()
             self.clock.now += step
 
-    def test_frozen_picture_is_skipped_although_the_address_answers(self):
+    def test_buffering_with_answering_address_is_not_greyed(self):
         # Opa's TV: channel 9 kept "loading" with 391 retries in 6.5 hours.
         self.guard.on_notification(on_play({"type": "channel", "id": 12}))
         self.kodi.playing, self.kodi.caching = True, True
         self.run_for(guard_module.STALL_S + guard_module.GIVE_UP_S + 10)
-        self.assertEqual(self.dead.dead, {"iptv:c2": 1_765_000_000})
-        self.assertEqual(self.kodi.opened()[-1], 13)
-        self.assertTrue(any(line.startswith("channel 2 without picture for") for line in self.logs))
+        self.assertEqual(self.dead.saved, [])
+        self.assertEqual(set(self.kodi.opened()), {12})
 
     def test_channel_that_never_opens_is_skipped_although_the_address_answers(self):
         self.fail_to_open(12)
         self.run_for(guard_module.GIVE_UP_S + 4)
-        self.assertIn("iptv:c2", self.dead.dead)
-        self.assertEqual(self.kodi.opened()[-1], 13)
+        self.assertEqual(self.dead.saved, [])
+        self.assertEqual(set(self.kodi.opened()), {12})
 
     def test_no_picture_during_an_outage_is_no_dead_channel(self):
         self.source = False
@@ -590,6 +589,14 @@ class DeadChannelTests(unittest.TestCase):
         self.source = False
         self.fail_to_open(12)
         self.assertEqual(self.dead.saved, [])
+
+    def test_local_channel_number_collision_never_greyed(self):
+        self.kodi.own = [{"channelid": 12, "channelnumber": 2}]
+        self.answers["http://tv.example/2.m3u8"] = False
+        self.fail_to_open(12)
+        self.run_for(180)
+        self.assertEqual(self.dead.saved, [])
+        self.assertEqual(set(self.kodi.opened()), {12})
 
     def test_own_channel_is_never_noted_dead(self):
         self.fail_to_open(50)
@@ -642,7 +649,7 @@ class DeadChannelTests(unittest.TestCase):
         self.guard.on_notification(on_play({"type": "channel", "id": 13}))
         later.set_result(self.guard.gone(*later.args))
         self.guard.tick()
-        self.assertEqual(self.dead.dead, {"iptv:c2": 1_765_000_000})
+        self.assertEqual(self.dead.saved, [])
         self.assertEqual(self.kodi.opened(), [])
 
     def test_no_revival_checks_before_their_time(self):
