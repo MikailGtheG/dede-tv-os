@@ -48,17 +48,16 @@ class PlanTests(unittest.TestCase):
         with mock.patch.object(media, "run", return_value=mock.Mock(stdout=KABY_LAKE)):
             self.assertEqual(media.plan(media.capabilities())[0], "hevc")
 
-    def test_old_intel_gets_slow_h264(self):
+    def test_old_intel_prefers_gpu_h264(self):
         caps = media.capabilities(IVY_BRIDGE)
         self.assertEqual(caps, {"decode": {"h264"}, "encode": {"h264"}})
         target, args = media.plan(caps)
         self.assertEqual(target, "h264")
-        self.assertIn("libx264", args)
-        self.assertIn("slow", args)
+        self.assertIn("h264_vaapi", args)
 
     def test_newer_intel_gets_h265(self):
         target, args = media.plan(media.capabilities(KABY_LAKE))
-        self.assertEqual((target, args[args.index("-c:v") + 1]), ("hevc", "libx265"))
+        self.assertEqual((target, args[args.index("-c:v") + 1]), ("hevc", "hevc_vaapi"))
 
     def test_without_an_encoder_the_cpu_converts(self):
         self.assertEqual(media.plan(media.capabilities(HEVC_DECODE_ONLY))[1][1], "libx265")
@@ -146,7 +145,7 @@ class ConvertTests(unittest.TestCase):
                         "testsrc2=size=480x270:rate=25:d=5", "-c:v", "libvpx-vp9",
                         "-b:v", "500k", str(path)], check=True)
         original = path.stat().st_size
-        target, args = media.plan(media.capabilities(KABY_LAKE))
+        target, args = media.plan(media.capabilities(HEVC_DECODE_ONLY))
         self.assertEqual(media.optimise(path, target, args, lambda *_: None), "picture")
         self.assertEqual(media.probe(path)["video"], "hevc")
         self.assertTrue(media.in_budget(original, path.stat().st_size))
@@ -179,6 +178,59 @@ class ConvertTests(unittest.TestCase):
                         "-preset", "ultrafast", "-crf", "8", "-pix_fmt", "yuv420p", "-c:a", "aac",
                         "-metadata", "comment=dede-tv:a1+v-h264", str(path)], check=True)
         return path
+
+    def test_gpu_budget_correction_and_fallback(self):
+        path = self.folder / "gpu.mkv"
+        path.write_bytes(b"x" * 1000000)
+        info = dict(video="vp9", pix_fmt="yuv420p", audio=None, done="", duration=5)
+        target, args = media.plan(media.capabilities(IVY_BRIDGE))
+
+        for fail in (False, True):
+            calls = []
+
+            def run(cmd, *_):
+                calls.append(cmd)
+                if "h264_vaapi" in cmd:
+                    self.assertLess(cmd.index("-vaapi_device"), cmd.index("-i"))
+                    self.assertIn("VBR", cmd)
+                    self.assertNotIn("-pass", cmd)
+                    if fail:
+                        return False
+                if cmd[-1] != "-":
+                    Path(cmd[-1]).write_bytes(b"x" * (1200000 if len(calls) == 1 else 1000000))
+                return True
+
+            with mock.patch.object(media, "probe", return_value=info), \
+                    mock.patch.object(media, "verified", return_value=True), \
+                    mock.patch.object(media, "convert", side_effect=run):
+                self.assertEqual(media.optimise(path, target, args, lambda *_: None), "picture")
+            self.assertIn("h264_vaapi", calls[0])
+            if fail:
+                self.assertEqual([cmd[cmd.index("-pass") + 1] for cmd in calls[1:]], ["1", "2"])
+                self.assertIn("libx264", calls[-1])
+            else:
+                self.assertEqual(len(calls), 2)
+                self.assertIn("h264_vaapi", calls[1])
+                rates = [int(cmd[cmd.index("-b:v") + 1]) for cmd in calls]
+                self.assertLess(rates[1], rates[0])
+
+    def test_legacy_gpu_keeps_original_if_too_large(self):
+        path = self.legacy_film()
+        source = path.stat()
+        target, args = media.plan(media.capabilities(KABY_LAKE))
+
+        def run(cmd, *_):
+            self.assertIn("hevc_vaapi", cmd)
+            self.assertIn("CQP", cmd)
+            self.assertNotIn("-crf", cmd)
+            self.assertEqual(cmd[cmd.index("-c:a") + 1], "copy")
+            Path(cmd[-1]).write_bytes(path.read_bytes())
+            return True
+
+        with mock.patch.object(media, "convert", side_effect=run) as convert:
+            self.assertEqual(media.shrink(path, source, target, args, lambda *_: None), "kept")
+            convert.assert_called_once()
+        self.assertTrue(media.same_file(path, source))
 
     def test_legacy_job_runs_once_and_copies_sound(self):
         path = self.legacy_film()
