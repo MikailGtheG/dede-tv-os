@@ -15,6 +15,9 @@ tried again a day later.
 It runs with the lowest CPU and disk priority (systemd: SCHED_IDLE, idle
 I/O), so the TV always comes first; it also pauses the converter while the
 rest of the system keeps the CPU busy, and resumes once it is quiet again.
+On an explicit console request only, try one quality-based re-encode
+of locally recorded pre-budget films. Require at least 20% savings and
+a whole-film SSIM score of 0.96 before replacing the old copy.
 Progress for the console: /run/dede-media/status.json.
 """
 import json
@@ -32,6 +35,8 @@ from pathlib import Path
 MEDIA = Path(os.environ.get("DEDE_MEDIA_ROOT", "/srv/dede-tv/media"))
 STATUS = Path(os.environ.get("DEDE_MEDIA_STATUS", "/run/dede-media/status.json"))
 STATE = MEDIA / ".dede-media-state.json"
+REQUEST = MEDIA / ".dede-recompress"
+MIN_SSIM = 0.96
 FFMPEG = os.environ.get("DEDE_FFMPEG", "ffmpeg")
 FFPROBE = os.environ.get("DEDE_FFPROBE", "ffprobe")
 VAINFO = os.environ.get("DEDE_VAINFO", "vainfo")
@@ -118,7 +123,8 @@ def probe(path):
     except ValueError:
         duration = 0.0
     comment = str(tags.get("comment", ""))
-    return {"video": video and video.get("codec_name"), "pix_fmt": video and video.get("pix_fmt"),
+    return {"dimensions": video and (video.get("width"), video.get("height")),
+            "video": video and video.get("codec_name"), "pix_fmt": video and video.get("pix_fmt"),
             "audio": audio and audio.get("codec_name"), "duration": duration,
             # What this service already did, e.g. "a1+v-h264".
             "done": comment[len(TAG) + 1:] if comment.startswith(f"{TAG}:") else ""}
@@ -222,9 +228,9 @@ class Throttle:
         return self.paused
 
 
-def convert(args, duration, report, throttle=None):
+def convert(args, duration, report, throttle=None, diagnostics=subprocess.DEVNULL):
     """Runs ffmpeg, reporting progress (0..1) and pausing it as needed."""
-    process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=diagnostics, text=True)
     throttle = throttle or Throttle()
     os.set_blocking(process.stdout.fileno(), False)
     paused, buffer, next_sample = False, "", 0.0
@@ -374,6 +380,7 @@ def optimise(path, target, video_args, report, throttle=None):
         done.append("a1")
     if picture:
         done.append(f"v-{target}")
+    done.append(f"original-{source.st_size}")
     work = path.with_name(f".dede-work-{path.stem}{final.suffix}.part")
     try:
         ok = encode(path, work, container, info, target, video_args if picture else None,
@@ -381,11 +388,9 @@ def optimise(path, target, video_args, report, throttle=None):
             and verified(info, work, target if picture else None, sound)
         if not ok:
             return "failed"
-        before = path.stat()
-        if not os.path.samestat(before, source) or before.st_mtime_ns != source.st_mtime_ns \
-                or before.st_size != source.st_size or (final != path and final.exists()):
+        if not same_file(path, source) or (final != path and final.exists()):
             return "failed"  # changed or replaced meanwhile (console)
-        os.chmod(work, before.st_mode & 0o777)
+        os.chmod(work, source.st_mode & 0o777)
         os.replace(work, final)
         if final != path:
             path.unlink(missing_ok=True)
@@ -416,6 +421,123 @@ def save(path, value, mode=0o640):
     os.replace(temp, path)
 
 
+def same_file(path, source):
+    now = path.lstat()
+    return os.path.samestat(now, source) and now.st_size == source.st_size and now.st_mtime_ns == source.st_mtime_ns
+
+
+def similar(path, work, duration, report):
+    """Compare decoded frames across the whole film, sharing playback throttling."""
+    args = [FFMPEG, "-hide_banner", "-nostdin", "-nostats", "-progress", "pipe:1",
+            "-i", str(path), "-i", str(work), "-filter_complex",
+            "[0:v:0]setpts=PTS-STARTPTS[a];[1:v:0]setpts=PTS-STARTPTS[b];[a][b]ssim[out]",
+            "-map", "[out]", "-an", "-f", "null", "-"]
+    with tempfile.TemporaryFile() as messages:
+        if not convert(args, duration, report, diagnostics=messages):
+            return False
+        messages.seek(max(0, messages.tell() - 8192))
+        scores = re.findall(rb"SSIM .*?All:([0-9.]+)", messages.read())
+        return bool(scores) and float(scores[-1]) >= MIN_SSIM
+
+
+def shrink(path, source, target, video, report):
+    """Only legacy video conversions carry these exact pre-budget tags."""
+    info = probe(path)
+    if not info or info["video"] not in ("h264", "hevc"):
+        return "skip"
+    tag = "v-" + info["video"]
+    if info["done"] not in (tag, "a1+" + tag) or (info["audio"] and info["audio"] != "aac"):
+        return "skip"
+    if not math.isfinite(info["duration"]) or info["duration"] <= 0:
+        return "failed"
+    disk = shutil.disk_usage(path.parent)
+    if disk.free < source.st_size + min(MIN_FREE, disk.total // 10):
+        return "failed"
+    container = KEEP_CONTAINER.get(path.suffix.lower())
+    if not container:
+        return "skip"
+    work = path.with_name(f".dede-work-{path.name}.part")
+    options = video + ["-crf", "23" if target == "hevc" else "21"]
+    if target == "hevc":
+        options += ["-x265-params", "pools=2:frame-threads=2"]
+    done = ("a1+" if info["audio"] else "") + f"v-{target}+compact1"
+    args = command(path, work, container, options, None, done)
+    # Bound temporary disk usage too. A truncated encode exceeds the 80% gate.
+    args[-1:-1] = ["-fs", str(source.st_size * 81 // 100)]
+
+    def stage(offset, weight):
+        def progress(value, paused):
+            report(None if value is None else offset + weight * value, paused)
+        return progress
+
+    try:
+        if not convert(args, info["duration"], stage(0, 0.8)):
+            return "failed"
+        if work.stat().st_size * 100 > source.st_size * 80:
+            return "kept"
+        if not verified(info, work, target, False):
+            return "failed"
+        result = probe(work)
+        if not result or result["dimensions"] != info["dimensions"] or result["done"] != done \
+                or abs(result["duration"] - info["duration"]) > 0.25:
+            return "failed"
+        if not similar(path, work, info["duration"], stage(0.8, 0.2)):
+            return "kept"
+        if not same_file(path, source):
+            return "failed"
+        os.chmod(work, source.st_mode & 0o777)
+        os.replace(work, path)
+        return "saved"
+    finally:
+        work.unlink(missing_ok=True)
+
+
+def legacy_candidate(entry, stat):
+    # A tag on an upload alone is not proof of an earlier local conversion.
+    return (entry.get("result") in ("fine", "again") and "original_size" not in entry
+            and "compact" not in entry and entry.get("size") == stat.st_size
+            and entry.get("mtime") == stat.st_mtime)
+
+
+def saved_bytes(state):
+    return sum(e.get("saved_bytes", 0) for e in state.values() if isinstance(e, dict))
+
+
+def compact_existing(state, target, video, publish):
+    for path in films():
+        key = str(path.relative_to(MEDIA))
+        entry = state.get(key) or {}
+        try:
+            source = path.stat()
+            if not legacy_candidate(entry, source):
+                continue
+            current = {"name": key, "progress": 0.0}
+
+            def update(value, paused, current=current):
+                if value is not None:
+                    current["progress"] = round(value, 3)
+                publish(current=current, paused=paused)
+
+            update(0, False)
+            outcome = shrink(path, source, target, video, update)
+            log(f"{key}: legacy compression {outcome}")
+            if outcome == "failed":
+                continue
+            if outcome == "saved":
+                stat = path.stat()
+                entry.update(size=stat.st_size, mtime=stat.st_mtime, target=target,
+                             saved_bytes=source.st_size - stat.st_size, result="fine")
+            elif not same_file(path, source):
+                continue
+            entry["compact"] = outcome
+            save(STATE, state)
+            if outcome == "saved":
+                publish(legacy_saved_bytes=saved_bytes(state))
+        except (OSError, subprocess.SubprocessError) as error:
+            log(f"{key}: legacy compression {type(error).__name__}")
+    REQUEST.unlink(missing_ok=True)
+
+
 def main():
     caps = capabilities()
     target, video_args = plan(caps)
@@ -432,6 +554,9 @@ def main():
 
     while True:
         state = load_state()
+        status["legacy_saved_bytes"] = saved_bytes(state)
+        if REQUEST.is_file() and not REQUEST.is_symlink():
+            compact_existing(state, target, video_args, publish)
         now = time.time()
         queue, ready, total = [], 0, 0
         for path in films():
@@ -460,6 +585,7 @@ def main():
                 publish(paused=paused)
 
             try:
+                before = path.stat()
                 result = optimise(path, target, video_args, report)
             except (OSError, subprocess.SubprocessError) as error:
                 log(f"{key}: {type(error).__name__}")
@@ -470,16 +596,29 @@ def main():
             if final.exists():
                 stat = final.stat()
                 state = load_state()
-                state.pop(key, None)
-                state[str(final.relative_to(MEDIA))] = {
+                previous = state.pop(key, {}) or {}
+                unchanged = previous.get("size") == stat.st_size and previous.get("mtime") == stat.st_mtime
+                record = previous if unchanged else {}
+                if result in ("sound", "picture"):
+                    record["original_size"] = before.st_size
+                elif not unchanged:
+                    # No trustworthy pre-conversion size for imported or restored files.
+                    record["original_size"] = None
+                record.update({
                     "size": stat.st_size, "mtime": stat.st_mtime, "at": time.time(), "target": target,
-                    "result": "fine" if result == "fine" else "failed" if result == "failed" else "again"}
+                    "result": "fine" if result == "fine" else "failed" if result == "failed" else "again"})
+                state[str(final.relative_to(MEDIA))] = record
                 save(STATE, state)
             if result in ("sound", "picture"):
                 break  # rescan after a possible container rename
         else:
             publish(current=None, paused=False)
-            time.sleep(SCAN_EVERY_S)
+            deadline = time.monotonic() + SCAN_EVERY_S
+            while not REQUEST.is_file() or REQUEST.is_symlink():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(5, remaining))
 
 
 if __name__ == "__main__":

@@ -128,7 +128,7 @@ class ConvertTests(unittest.TestCase):
         self.assertTrue(media.in_budget(original, mkv.stat().st_size))
         self.assertEqual((self.folder / ".dede-order").read_text(), "Erster.mp4\nDers Üçgen.mkv\n")
         info = media.probe(mkv)
-        self.assertEqual((info["video"], info["audio"], info["done"]), ("h264", "aac", "a1+v-h264"))
+        self.assertEqual((info["video"], info["audio"], info["done"]), ("h264", "aac", f"a1+v-h264+original-{original}"))
         self.assertAlmostEqual(info["duration"], 4.0, delta=0.2)
         self.assertEqual(media.optimise(mkv, target, args, report), "fine")
         self.assertEqual(sorted(p.name for p in self.folder.iterdir()), [".dede-order", "Ders Üçgen.mkv"])
@@ -171,6 +171,79 @@ class ConvertTests(unittest.TestCase):
         self.assertGreater(rates[0], rates[1])
         self.assertEqual(film.read_bytes(), b"x" * 100000)
         self.assertEqual(list(self.folder.iterdir()), [film])
+
+    def legacy_film(self):
+        path = self.folder / "Alt.mkv"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=480x270:rate=25:d=5",
+                        "-f", "lavfi", "-i", "sine=frequency=530:duration=5", "-c:v", "libx264",
+                        "-preset", "ultrafast", "-crf", "8", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                        "-metadata", "comment=dede-tv:a1+v-h264", str(path)], check=True)
+        return path
+
+    def test_legacy_job_runs_once_and_copies_sound(self):
+        path = self.legacy_film()
+        root = self.folder.parent
+        request = root / ".dede-recompress"
+        state_file = root / ".dede-media-state.json"
+        size = path.stat().st_size
+        entry = {"size": size, "mtime": path.stat().st_mtime, "result": "fine", "target": "h264"}
+        state = {"film/Alt.mkv": entry}
+        self.assertFalse(media.legacy_candidate(dict(entry, original_size=size), path.stat()))
+        self.assertFalse(media.legacy_candidate(dict(entry, size=size + 1), path.stat()))
+        self.assertFalse(media.legacy_candidate({}, path.stat()))
+
+        def audio_hash():
+            return subprocess.check_output(["ffmpeg", "-v", "error", "-i", str(path), "-map",
+                                            "0:a:0", "-c:a", "copy", "-f", "hash", "-"])
+
+        before = audio_hash()
+        target, args = media.plan(media.capabilities(KABY_LAKE))
+        with mock.patch.multiple(media, MEDIA=root, REQUEST=request, STATE=state_file), \
+                mock.patch.object(media, "films", return_value=[path]):
+            request.touch()
+            media.compact_existing(state, target, args, lambda **kw: None)
+            self.assertFalse(request.exists())
+            self.assertEqual(entry["compact"], "saved")
+            self.assertLessEqual(path.stat().st_size, size * 0.8)
+            self.assertEqual(media.saved_bytes(media.load_state()), size - path.stat().st_size)
+            self.assertEqual(media.probe(path)["done"], "a1+v-hevc+compact1")
+            self.assertEqual(audio_hash(), before)
+            request.touch()
+            with mock.patch.object(media, "shrink") as shrink:
+                media.compact_existing(media.load_state(), target, args, lambda **kw: None)
+                shrink.assert_not_called()
+
+    def test_legacy_quality_gate_and_rejection_keep_original(self):
+        path = self.legacy_film()
+        source = path.stat()
+        original = path.read_bytes()
+        black = self.folder / "black.mkv"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                        "color=black:size=480x270:rate=25:d=5", "-c:v", "libx264", str(black)], check=True)
+        self.assertFalse(media.similar(path, black, 5, lambda *_: None))
+        target, args = media.plan(media.capabilities(""))
+        with mock.patch.object(media, "similar", return_value=False) as compare:
+            self.assertEqual(media.shrink(path, source, target, args, lambda *_: None), "kept")
+            compare.assert_called_once()
+        self.assertEqual(path.read_bytes(), original)
+        self.assertFalse(list(self.folder.glob("*.part")))
+
+    def test_legacy_rejects_small_savings_and_new_tags(self):
+        path = self.legacy_film()
+        source = path.stat()
+        target, args = media.plan(media.capabilities(""))
+        info = media.probe(path)
+        for tag in ("a1", "a1+v-h264+original-1000", "a1+v-h264+compact1"):
+            with mock.patch.object(media, "probe", return_value=dict(info, done=tag)):
+                self.assertEqual(media.shrink(path, source, target, args, lambda *_: None), "skip")
+
+        def too_large(args, *_):
+            Path(args[-1]).write_bytes(b"x" * (source.st_size * 80 // 100 + 1))
+            return True
+
+        with mock.patch.object(media, "convert", side_effect=too_large):
+            self.assertEqual(media.shrink(path, source, target, args, lambda *_: None), "kept")
+        self.assertTrue(media.same_file(path, source))
 
     def test_mp4_keeps_its_name(self):
         film = self.make("Film.mp4", "libx264", "aac", volume="0.5")
