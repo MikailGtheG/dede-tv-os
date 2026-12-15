@@ -48,16 +48,17 @@ class PlanTests(unittest.TestCase):
         with mock.patch.object(media, "run", return_value=mock.Mock(stdout=KABY_LAKE)):
             self.assertEqual(media.plan(media.capabilities())[0], "hevc")
 
-    def test_old_intel_prefers_gpu_h264(self):
+    def test_old_intel_uses_slow_cpu_h264(self):
         caps = media.capabilities(IVY_BRIDGE)
         self.assertEqual(caps, {"decode": {"h264"}, "encode": {"h264"}})
         target, args = media.plan(caps)
         self.assertEqual(target, "h264")
-        self.assertIn("h264_vaapi", args)
+        self.assertIn("libx264", args)
+        self.assertIn("slow", args)
 
     def test_newer_intel_gets_h265(self):
         target, args = media.plan(media.capabilities(KABY_LAKE))
-        self.assertEqual((target, args[args.index("-c:v") + 1]), ("hevc", "hevc_vaapi"))
+        self.assertEqual((target, args[args.index("-c:v") + 1]), ("hevc", "libx265"))
 
     def test_without_an_encoder_the_cpu_converts(self):
         self.assertEqual(media.plan(media.capabilities(HEVC_DECODE_ONLY))[1][1], "libx265")
@@ -179,58 +180,69 @@ class ConvertTests(unittest.TestCase):
                         "-metadata", "comment=dede-tv:a1+v-h264", str(path)], check=True)
         return path
 
-    def test_gpu_budget_correction_and_fallback(self):
-        path = self.folder / "gpu.mkv"
+    def test_two_pass_budget_correction_rebuilds_statistics(self):
+        path = self.folder / "old.mkv"
         path.write_bytes(b"x" * 1000000)
         info = dict(video="vp9", pix_fmt="yuv420p", audio=None, done="", duration=5)
         target, args = media.plan(media.capabilities(IVY_BRIDGE))
+        calls = []
 
-        for fail in (False, True):
-            calls = []
+        def run(cmd, *_):
+            calls.append(cmd)
+            self.assertIn("libx264", cmd)
+            self.assertIn("slow", cmd)
+            if cmd[-1] != "-":
+                Path(cmd[-1]).write_bytes(b"x" * (1200000 if len(calls) == 2 else 1000000))
+            return True
 
-            def run(cmd, *_):
-                calls.append(cmd)
-                if "h264_vaapi" in cmd:
-                    self.assertLess(cmd.index("-vaapi_device"), cmd.index("-i"))
-                    self.assertIn("VBR", cmd)
-                    self.assertNotIn("-pass", cmd)
-                    if fail:
-                        return False
-                if cmd[-1] != "-":
-                    Path(cmd[-1]).write_bytes(b"x" * (1200000 if len(calls) == 1 else 1000000))
-                return True
+        with mock.patch.object(media, "probe", return_value=info), \
+                mock.patch.object(media, "verified", return_value=True), \
+                mock.patch.object(media, "convert", side_effect=run):
+            self.assertEqual(media.optimise(path, target, args, lambda *_: None), "picture")
+        self.assertEqual([cmd[cmd.index("-pass") + 1] for cmd in calls], ["1", "2", "1", "2"])
+        rates = [int(cmd[cmd.index("-b:v") + 1]) for cmd in calls]
+        self.assertEqual(rates[0], rates[1])
+        self.assertEqual(rates[2], rates[3])
+        self.assertLess(rates[2], rates[0])
 
-            with mock.patch.object(media, "probe", return_value=info), \
-                    mock.patch.object(media, "verified", return_value=True), \
-                    mock.patch.object(media, "convert", side_effect=run):
-                self.assertEqual(media.optimise(path, target, args, lambda *_: None), "picture")
-            self.assertIn("h264_vaapi", calls[0])
-            if fail:
-                self.assertEqual([cmd[cmd.index("-pass") + 1] for cmd in calls[1:]], ["1", "2"])
-                self.assertIn("libx264", calls[-1])
-            else:
-                self.assertEqual(len(calls), 2)
-                self.assertIn("h264_vaapi", calls[1])
-                rates = [int(cmd[cmd.index("-b:v") + 1]) for cmd in calls]
-                self.assertLess(rates[1], rates[0])
-
-    def test_legacy_gpu_keeps_original_if_too_large(self):
+    def test_legacy_increases_budget_until_quality_passes(self):
         path = self.legacy_film()
         source = path.stat()
         target, args = media.plan(media.capabilities(KABY_LAKE))
+        info = media.probe(path)
+        sizes = []
 
-        def run(cmd, *_):
-            self.assertIn("hevc_vaapi", cmd)
-            self.assertIn("CQP", cmd)
-            self.assertNotIn("-crf", cmd)
-            self.assertEqual(cmd[cmd.index("-c:a") + 1], "copy")
-            Path(cmd[-1]).write_bytes(path.read_bytes())
+        def fake_encode(path, work, container, info, target, video, audio_filter, done, size, *_):
+            self.assertIn("libx265", video)
+            self.assertIsNone(audio_filter)
+            sizes.append(size)
+            work.write_bytes(b"x" * size)
             return True
 
-        with mock.patch.object(media, "convert", side_effect=run) as convert:
-            self.assertEqual(media.shrink(path, source, target, args, lambda *_: None), "kept")
-            convert.assert_called_once()
-        self.assertTrue(media.same_file(path, source))
+        done = "a1+v-hevc+compact1"
+        with mock.patch.object(media, "encode", side_effect=fake_encode), \
+                mock.patch.object(media, "verified", return_value=True), \
+                mock.patch.object(media, "probe", side_effect=[info, dict(info, done=done), dict(info, done=done)]), \
+                mock.patch.object(media, "similar", side_effect=[False, True]):
+            self.assertEqual(media.shrink(path, source, target, args, lambda *_: None), "saved")
+        self.assertEqual(sizes, [source.st_size * p // 100 for p in (35, 50)])
+        self.assertEqual(path.stat().st_size, sizes[-1])
+
+    def test_old_quality_encoding_inflation_can_be_reversed(self):
+        upload = self.folder / "upload.mkv"
+        old = self.folder / "old.mkv"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                        "testsrc2=size=1280x720:rate=25:d=8", "-c:v", "libvpx-vp9",
+                        "-threads", "4", "-speed", "5", "-b:v", "1200k", str(upload)], check=True)
+        subprocess.run(["ffmpeg", "-v", "error", "-i", str(upload), "-c:v", "libx264",
+                        "-preset", "medium", "-crf", "20", "-metadata", "comment=dede-tv:v-h264",
+                        str(old)], check=True)
+        inflated = old.stat().st_size
+        self.assertGreater(inflated, upload.stat().st_size * 2)
+        target, args = media.plan(media.capabilities(IVY_BRIDGE))
+        self.assertEqual(media.shrink(old, old.stat(), target, args, lambda *_: None), "saved")
+        self.assertLessEqual(old.stat().st_size, inflated * 0.6)
+        self.assertEqual(media.probe(old)["done"], "v-h264+compact1")
 
     def test_legacy_job_runs_once_and_copies_sound(self):
         path = self.legacy_film()
@@ -243,6 +255,10 @@ class ConvertTests(unittest.TestCase):
         self.assertFalse(media.legacy_candidate(dict(entry, original_size=size), path.stat()))
         self.assertFalse(media.legacy_candidate(dict(entry, size=size + 1), path.stat()))
         self.assertFalse(media.legacy_candidate({}, path.stat()))
+        self.assertTrue(media.legacy_candidate(dict(entry, compact="kept"), path.stat()))
+        self.assertFalse(media.legacy_candidate(dict(entry, compact="kept", compact_version=2), path.stat()))
+        self.assertFalse(media.legacy_candidate(dict(entry, compact="saved"), path.stat()))
+        entry["compact"] = "kept"  # retry a rejected v1.6.4 conversion
 
         def audio_hash():
             return subprocess.check_output(["ffmpeg", "-v", "error", "-i", str(path), "-map",
@@ -276,7 +292,7 @@ class ConvertTests(unittest.TestCase):
         target, args = media.plan(media.capabilities(""))
         with mock.patch.object(media, "similar", return_value=False) as compare:
             self.assertEqual(media.shrink(path, source, target, args, lambda *_: None), "kept")
-            compare.assert_called_once()
+            self.assertGreaterEqual(compare.call_count, 1)
         self.assertEqual(path.read_bytes(), original)
         self.assertFalse(list(self.folder.glob("*.part")))
 
@@ -289,11 +305,11 @@ class ConvertTests(unittest.TestCase):
             with mock.patch.object(media, "probe", return_value=dict(info, done=tag)):
                 self.assertEqual(media.shrink(path, source, target, args, lambda *_: None), "skip")
 
-        def too_large(args, *_):
-            Path(args[-1]).write_bytes(b"x" * (source.st_size * 80 // 100 + 1))
+        def too_large(path, work, *args):
+            work.write_bytes(b"x" * (source.st_size * 80 // 100 + 1))
             return True
 
-        with mock.patch.object(media, "convert", side_effect=too_large):
+        with mock.patch.object(media, "encode", side_effect=too_large):
             self.assertEqual(media.shrink(path, source, target, args, lambda *_: None), "kept")
         self.assertTrue(media.same_file(path, source))
 

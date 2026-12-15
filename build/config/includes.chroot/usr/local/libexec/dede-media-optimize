@@ -4,7 +4,7 @@ loudness and playable by the graphics card, in the background.
 
 Uploaded films play at once as they are. This service then, film by film:
   1. measures loudness for EBU R128 normalisation to AAC;
-  2. copies playable pictures or prefers VAAPI with CPU fallback for the
+  2. copies playable pictures or uses slow CPU two-pass encoding for the
      graphics decoder (H.265 if available, else H.264). Only the final
      file may replace the upload, within 85 to 115 percent of its size.
 The result is checked (length, both streams, the last seconds decode) and
@@ -15,7 +15,7 @@ tried again a day later.
 It runs with the lowest CPU and disk priority (systemd: SCHED_IDLE, idle
 I/O), so the TV always comes first; it also pauses the converter while the
 rest of the system keeps the CPU busy, and resumes once it is quiet again.
-On an explicit console request only, try one quality-based re-encode
+On an explicit console request only, try progressively larger bitrate budgets
 of locally recorded pre-budget films. Require at least 20% savings and
 a whole-film SSIM score of 0.96 before replacing the old copy.
 Progress for the console: /run/dede-media/status.json.
@@ -37,6 +37,8 @@ STATUS = Path(os.environ.get("DEDE_MEDIA_STATUS", "/run/dede-media/status.json")
 STATE = MEDIA / ".dede-media-state.json"
 REQUEST = MEDIA / ".dede-recompress"
 MIN_SSIM = 0.96
+COMPACT_VERSION = 2
+COMPACT_BUDGETS = (35, 50, 65, 75)
 FFMPEG = os.environ.get("DEDE_FFMPEG", "ffmpeg")
 FFPROBE = os.environ.get("DEDE_FFPROBE", "ffprobe")
 VAINFO = os.environ.get("DEDE_VAINFO", "vainfo")
@@ -96,13 +98,7 @@ def capabilities(vainfo_output=None):
 def plan(caps):
     """(target codec, ffmpeg video encoder options)."""
     target = "hevc" if "hevc" in caps["decode"] else "h264"
-    if target in caps["encode"]:
-        return target, ["-c:v", f"{target}_vaapi", "-vf", "format=nv12,hwupload"]
     return target, software(target)
-
-
-def hardware(video):
-    return bool(video and video[1].endswith("_vaapi"))
 
 
 def software(target):
@@ -185,8 +181,6 @@ def loudness(path):
 def command(source, target_file, container, video_args, audio_filter, done, audio_rate=AUDIO_RATE):
     """ffmpeg call for one pass; video_args None copies the picture."""
     args = [FFMPEG, "-hide_banner", "-nostdin", "-y", "-progress", "pipe:1", "-nostats"]
-    if hardware(video_args):
-        args += ["-vaapi_device", RENDER]
     args += ["-i", str(source), "-map", "0:v:0", "-map", "0:a:0?", "-map_metadata", "0"]
     args += video_args if video_args else ["-c:v", "copy"]
     if audio_filter:
@@ -316,7 +310,7 @@ def pass_options(target, number, stats, rate):
     return options + ["-pass", str(number), "-passlogfile", str(stats)]
 
 
-def encode(path, work, container, info, target, video, audio_filter, done, size, report, throttle):
+def encode(path, work, container, info, target, video, audio_filter, done, size, report, throttle, maximum_size=None):
     duration = info["duration"]
     if not math.isfinite(duration) or duration <= 0:
         return False
@@ -328,7 +322,7 @@ def encode(path, work, container, info, target, video, audio_filter, done, size,
     if video:
         rate = max(rate, total // 2, 1000)
 
-    two_pass = bool(video) and not hardware(video)
+    two_pass = bool(video)
 
     def progress(value, paused):
         if value is not None and two_pass:
@@ -338,24 +332,27 @@ def encode(path, work, container, info, target, video, audio_filter, done, size,
     stage = 0
     with tempfile.TemporaryDirectory(prefix="dede-pass-") as folder:
         stats = Path(folder) / "stats"
-        if two_pass:
-            first = [FFMPEG, "-hide_banner", "-nostdin", "-y", "-progress", "pipe:1", "-nostats",
-                     "-i", str(path), "-map", "0:v:0", "-an", *video,
-                     *pass_options(target, 1, stats, rate), "-f", "null", "-"]
-            if not convert(first, duration, progress, throttle):
-                return False
-            stage = 1
         for attempt in range(3):
+            if two_pass:
+                stage = 0
+                first = [FFMPEG, "-hide_banner", "-nostdin", "-y", "-progress", "pipe:1", "-nostats",
+                         "-i", str(path), "-map", "0:v:0", "-an", *video,
+                         *pass_options(target, 1, stats, rate), "-f", "null", "-"]
+                if not convert(first, duration, progress, throttle):
+                    return False
+                stage = 1
             options = None
-            if hardware(video):
-                options = video + ["-rc_mode", "VBR", "-b:v", str(rate), "-maxrate", str(rate * 2)]
-            elif two_pass:
+            if two_pass:
                 options = video + pass_options(target, 2, stats, rate)
             args = command(path, work, container, options, audio_filter, done, audio_rate)
             if not convert(args, duration, progress, throttle):
                 return False
             actual = work.stat().st_size
-            if in_budget(size, actual):
+            # For legacy compression a smaller result is welcome if its
+            # independent quality check passes. New uploads retain ±15%.
+            accepted = (in_budget(size, actual) if maximum_size is None
+                        else 0 < actual <= min(size * 115 // 100, maximum_size))
+            if accepted:
                 return True
             log(f"{path.name}: size {actual} outside budget for {size}, attempt {attempt + 1}")
             correction = int((size - actual) * 8 / duration)
@@ -370,13 +367,6 @@ def encode(path, work, container, info, target, video, audio_filter, done, size,
             else:
                 break
     return False
-
-
-def encoders(target, video, path, source):
-    yield video
-    if hardware(video) and same_file(path, source):
-        log(f"{path.name}: VAAPI failed or missed the budget, retrying on CPU")
-        yield software(target)
 
 
 def optimise(path, target, video_args, report, throttle=None):
@@ -408,12 +398,9 @@ def optimise(path, target, video_args, report, throttle=None):
     done.append(f"original-{source.st_size}")
     work = path.with_name(f".dede-work-{path.stem}{final.suffix}.part")
     try:
-        for video in encoders(target, video_args if picture else None, path, source):
-            if encode(path, work, container, info, target, video, audio_filter,
-                      "+".join(dict.fromkeys(done)), source.st_size, report, throttle) \
-                    and verified(info, work, target if picture else None, sound):
-                break
-        else:
+        if not (encode(path, work, container, info, target, video_args if picture else None,
+                       audio_filter, "+".join(dict.fromkeys(done)), source.st_size, report, throttle)
+                and verified(info, work, target if picture else None, sound)):
             return "failed"
         if not same_file(path, source) or (final != path and final.exists()):
             return "failed"  # changed or replaced meanwhile (console)
@@ -464,7 +451,9 @@ def similar(path, work, duration, report):
             return False
         messages.seek(max(0, messages.tell() - 8192))
         scores = re.findall(rb"SSIM .*?All:([0-9.]+)", messages.read())
-        return bool(scores) and float(scores[-1]) >= MIN_SSIM
+        score = float(scores[-1]) if scores else 0.0
+        log(f"{path.name}: legacy compression SSIM {score:.6f}")
+        return score >= MIN_SSIM
 
 
 def shrink(path, source, target, video, report):
@@ -492,34 +481,40 @@ def shrink(path, source, target, video, report):
         return progress
 
     try:
-        for encoder in encoders(target, video, path, source):
-            if hardware(encoder):
-                options = encoder + ["-rc_mode", "CQP", "-qp", "23"]
-            else:
-                options = encoder + ["-crf", "23" if target == "hevc" else "21"]
-                if target == "hevc":
-                    options += ["-x265-params", "pools=2:frame-threads=2"]
-            args = command(path, work, container, options, None, done)
-            args[-1:-1] = ["-fs", str(source.st_size * 81 // 100)]
-            if not convert(args, info["duration"], stage(0, 0.8)):
+        # Original upload sizes are unavailable. Aim for roughly one third of
+        # the inflated file, increasing the budget only if quality requires it.
+        for percent in COMPACT_BUDGETS:
+            if not same_file(path, source):
+                return "failed"
+            budget = source.st_size * percent // 100
+            log(f"{path.name}: legacy compression target {percent}% ({budget} bytes)")
+            work.unlink(missing_ok=True)
+            if not encode(path, work, container, info, target, video, None, done,
+                          budget, stage(0, 0.8), None, source.st_size * 80 // 100):
+                log(f"{path.name}: target {percent}% could not be encoded within budget")
                 continue
-            if work.stat().st_size * 100 > source.st_size * 80:
-                return "kept"
-            if verified(info, work, target, False):
-                break
-        else:
-            return "failed"
-        result = probe(work)
-        if not result or result["dimensions"] != info["dimensions"] or result["done"] != done \
-                or abs(result["duration"] - info["duration"]) > 0.25:
-            return "failed"
-        if not similar(path, work, info["duration"], stage(0.8, 0.2)):
-            return "kept"
-        if not same_file(path, source):
-            return "failed"
-        os.chmod(work, source.st_mode & 0o777)
-        os.replace(work, path)
-        return "saved"
+            actual = work.stat().st_size
+            if actual * 100 > source.st_size * 80:
+                log(f"{path.name}: target {percent}% saved less than 20%")
+                continue
+            if not verified(info, work, target, False):
+                log(f"{path.name}: target {percent}% failed stream verification")
+                continue
+            result = probe(work)
+            if not result or result["dimensions"] != info["dimensions"] or result["done"] != done \
+                    or abs(result["duration"] - info["duration"]) > 0.25:
+                log(f"{path.name}: target {percent}% failed format verification")
+                continue
+            if not similar(path, work, info["duration"], stage(0.8, 0.2)):
+                log(f"{path.name}: target {percent}% failed SSIM >= {MIN_SSIM}")
+                continue
+            if not same_file(path, source):
+                return "failed"
+            os.chmod(work, source.st_mode & 0o777)
+            os.replace(work, path)
+            log(f"{path.name}: saved {source.st_size - actual} bytes ({100 * (1 - actual / source.st_size):.1f}%)")
+            return "saved"
+        return "kept"
     finally:
         work.unlink(missing_ok=True)
 
@@ -527,7 +522,9 @@ def shrink(path, source, target, video, report):
 def legacy_candidate(entry, stat):
     # A tag on an upload alone is not proof of an earlier local conversion.
     return (entry.get("result") in ("fine", "again") and "original_size" not in entry
-            and "compact" not in entry and entry.get("size") == stat.st_size
+            and ("compact" not in entry or (entry.get("compact") == "kept"
+                 and entry.get("compact_version", 1) < COMPACT_VERSION))
+            and entry.get("size") == stat.st_size
             and entry.get("mtime") == stat.st_mtime)
 
 
@@ -562,6 +559,7 @@ def compact_existing(state, target, video, publish):
             elif not same_file(path, source):
                 continue
             entry["compact"] = outcome
+            entry["compact_version"] = COMPACT_VERSION
             save(STATE, state)
             if outcome == "saved":
                 publish(legacy_saved_bytes=saved_bytes(state))
@@ -573,7 +571,7 @@ def compact_existing(state, target, video, publish):
 def main():
     caps = capabilities()
     target, video_args = plan(caps)
-    encoder = "vaapi" if hardware(video_args) else "cpu"
+    encoder = "cpu"
     log(f"target {target}, encoder {encoder}, graphics decode {sorted(caps['decode']) or 'none'}")
     status = {"target": target, "encoder": encoder, "decode": sorted(caps["decode"])}
 
