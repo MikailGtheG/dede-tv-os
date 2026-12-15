@@ -3,11 +3,10 @@
 loudness and playable by the graphics card, in the background.
 
 Uploaded films play at once as they are. This service then, film by film:
-  1. evens out the sound (EBU R128 loudness, two passes, AAC); the picture
-     is copied, so this takes minutes;
-  2. converts the picture to what this machine's graphics decode
-     (H.265 if it can, else H.264), with its encoder (VAAPI) where it has
-     one, else on the CPU. H.264 already in a decodable form stays.
+  1. measures loudness for EBU R128 normalisation to AAC;
+  2. copies playable pictures or uses slow CPU two-pass encoding for the
+     graphics decoder (H.265 if available, else H.264). Only the final
+     file may replace the upload, within 85 to 115 percent of its size.
 The result is checked (length, both streams, the last seconds decode) and
 then replaces the film under the same name (.mkv for containers that cannot
 hold H.264/AAC); the original is not kept. A film whose conversion fails is
@@ -19,6 +18,7 @@ rest of the system keeps the CPU busy, and resumes once it is quiet again.
 Progress for the console: /run/dede-media/status.json.
 """
 import json
+import math
 import os
 import re
 import shutil
@@ -44,7 +44,7 @@ TAG = "dede-tv"
 # Target loudness: louder than EBU broadcast (-23 LUFS), as the internet
 # channels usually are.
 LOUDNESS = "I=-16:TP=-1.5:LRA=11"
-AUDIO_RATE = "192k"
+AUDIO_RATE = 192000
 SETTLE_S = int(os.environ.get("DEDE_MEDIA_SETTLE_S", "120"))  # unchanged this long before it is touched
 SCAN_EVERY_S = int(os.environ.get("DEDE_MEDIA_SCAN_S", "120"))
 RETRY_AFTER_S = 24 * 3600
@@ -91,13 +91,10 @@ def capabilities(vainfo_output=None):
 def plan(caps):
     """(target codec, ffmpeg video encoder options)."""
     target = "hevc" if "hevc" in caps["decode"] else "h264"
-    if target in caps["encode"]:
-        return target, ["-vaapi_device", RENDER, "-vf", "format=nv12,hwupload",
-                        "-c:v", f"{target}_vaapi", "-rc_mode", "CQP", "-qp", "22"]
-    if target == "hevc":
-        return target, ["-c:v", "libx265", "-preset", "medium", "-crf", "23", "-pix_fmt", "yuv420p"]
-    return target, ["-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p",
-                    "-profile:v", "high"]
+    # Software multipass allocates bits across the whole film. Bound worker
+    # counts on the appliance, which has a 1 GiB service memory limit.
+    codec = "libx265" if target == "hevc" else "libx264"
+    return target, ["-c:v", codec, "-preset", "slow", "-threads", "2", "-pix_fmt", "yuv420p"]
 
 
 # -- films -------------------------------------------------------------------
@@ -169,17 +166,13 @@ def loudness(path):
             f":offset={values['target_offset']}:linear=true")
 
 
-def command(source, target_file, container, video_args, audio_filter, done):
+def command(source, target_file, container, video_args, audio_filter, done, audio_rate=AUDIO_RATE):
     """ffmpeg call for one pass; video_args None copies the picture."""
     args = [FFMPEG, "-hide_banner", "-nostdin", "-y", "-progress", "pipe:1", "-nostats"]
-    if video_args and "-vaapi_device" in video_args:
-        index = video_args.index("-vaapi_device")
-        args += video_args[index:index + 2]
-        video_args = video_args[:index] + video_args[index + 2:]
     args += ["-i", str(source), "-map", "0:v:0", "-map", "0:a:0?", "-map_metadata", "0"]
     args += video_args if video_args else ["-c:v", "copy"]
     if audio_filter:
-        args += ["-af", audio_filter, "-c:a", "aac", "-b:a", AUDIO_RATE, "-ar", "48000"]
+        args += ["-af", audio_filter, "-c:a", "aac", "-b:a", str(audio_rate), "-ar", "48000"]
     else:
         args += ["-c:a", "copy"]
     if container == "mp4":
@@ -259,6 +252,7 @@ def convert(args, duration, report, throttle=None):
             process.send_signal(signal.SIGCONT)
             process.kill()
             process.wait()
+        process.stdout.close()
     return process.returncode == 0
 
 
@@ -293,9 +287,70 @@ def rename_in_order(folder, old, new):
     os.replace(temp, path)
 
 
+def in_budget(original, output):
+    return 0 < 85 * original <= 100 * output <= 115 * original
+
+
+def pass_options(target, number, stats, rate):
+    options = ["-b:v", str(rate)]
+    if target == "hevc":
+        return options + ["-x265-params", f"pools=2:frame-threads=2:pass={number}:stats={stats}"]
+    return options + ["-pass", str(number), "-passlogfile", str(stats)]
+
+
+def encode(path, work, container, info, target, video, audio_filter, done, size, report, throttle):
+    duration = info["duration"]
+    if not math.isfinite(duration) or duration <= 0:
+        return False
+    total = int(size * 8 / duration)
+    audio_rate = AUDIO_RATE
+    # Reserve muxing overhead and the first audio track. Copied audio and
+    # variable AAC can deviate, so correct against measured bytes below.
+    rate = int(total * 0.99) - (audio_rate if info["audio"] else 0)
+    if video:
+        rate = max(rate, total // 2, 1000)
+
+    def progress(value, paused):
+        if value is not None and video:
+            value = (stage + value) / 2
+        report(value, paused)
+
+    stage = 0
+    with tempfile.TemporaryDirectory(prefix="dede-pass-") as folder:
+        stats = Path(folder) / "stats"
+        if video:
+            first = [FFMPEG, "-hide_banner", "-nostdin", "-y", "-progress", "pipe:1", "-nostats",
+                     "-i", str(path), "-map", "0:v:0", "-an", *video,
+                     *pass_options(target, 1, stats, rate), "-f", "null", "-"]
+            if not convert(first, duration, progress, throttle):
+                return False
+            stage = 1
+        for attempt in range(3):
+            options = video + pass_options(target, 2, stats, rate) if video else None
+            args = command(path, work, container, options, audio_filter, done, audio_rate)
+            if not convert(args, duration, progress, throttle):
+                return False
+            actual = work.stat().st_size
+            if in_budget(size, actual):
+                return True
+            log(f"{path.name}: size {actual} outside budget for {size}, attempt {attempt + 1}")
+            correction = int((size - actual) * 8 / duration)
+            if video:
+                adjusted = max(1000, rate + correction)
+                if adjusted == rate:
+                    break
+                rate = adjusted
+            elif correction < 0 and audio_rate > 64000:
+                # Keep compatible video bit-identical even on low-rate uploads.
+                audio_rate = max(64000, audio_rate + correction)
+            else:
+                break
+    return False
+
+
 def optimise(path, target, video_args, report, throttle=None):
-    """One pass on one film (sound first, then the picture). Returns
-    "sound", "picture", "fine" or "failed"."""
+    """Measure and convert from one original, committing only once."""
+    source = path.stat()
     info = probe(path)
     if info is None:
         return "failed"
@@ -317,27 +372,26 @@ def optimise(path, target, video_args, report, throttle=None):
         if audio_filter is None:
             return "failed"
         done.append("a1")
-    elif picture:
+    if picture:
         done.append(f"v-{target}")
-    source = path.stat()
     work = path.with_name(f".dede-work-{path.stem}{final.suffix}.part")
-    args = command(path, work, container, video_args if not sound else None, audio_filter,
-                   "+".join(dict.fromkeys(done)))
     try:
-        ok = convert(args, info["duration"], report, throttle) \
-            and verified(info, work, None if sound else target, sound)
+        ok = encode(path, work, container, info, target, video_args if picture else None,
+                    audio_filter, "+".join(dict.fromkeys(done)), source.st_size, report, throttle) \
+            and verified(info, work, target if picture else None, sound)
         if not ok:
             return "failed"
         before = path.stat()
-        if (before.st_size, before.st_mtime) != (source.st_size, source.st_mtime):
+        if not os.path.samestat(before, source) or before.st_mtime_ns != source.st_mtime_ns \
+                or before.st_size != source.st_size or (final != path and final.exists()):
             return "failed"  # changed or replaced meanwhile (console)
         os.chmod(work, before.st_mode & 0o777)
         os.replace(work, final)
         if final != path:
             path.unlink(missing_ok=True)
             rename_in_order(path.parent, path.name, final.name)
-        log(f"{final.parent.name}/{final.name}: {'sound evened out' if sound else 'picture now ' + target}")
-        return "sound" if sound else "picture"
+        log(f"{final.parent.name}/{final.name}: {'picture now ' + target if picture else 'sound evened out'}")
+        return "picture" if picture else "sound"
     except FileNotFoundError:
         return "failed"  # deleted meanwhile (console)
     finally:
@@ -365,7 +419,7 @@ def save(path, value, mode=0o640):
 def main():
     caps = capabilities()
     target, video_args = plan(caps)
-    hardware = "vaapi" if "-vaapi_device" in video_args else "cpu"
+    hardware = "cpu"
     log(f"target {target}, encoder {hardware}, graphics decode {sorted(caps['decode']) or 'none'}")
     status = {"target": target, "encoder": hardware, "decode": sorted(caps["decode"])}
 
@@ -396,7 +450,6 @@ def main():
                 queue.append(path)
         failed = sorted(k for k, v in state.items() if isinstance(v, dict) and v.get("result") == "failed")
         publish(films=total, ready=ready, waiting=len(queue), failed=failed, current=None, paused=False)
-        # Sound of every film first (quick), then the pictures.
         for path in queue:
             key = str(path.relative_to(MEDIA))
             publish(current={"name": key, "progress": 0.0})
@@ -423,7 +476,7 @@ def main():
                     "result": "fine" if result == "fine" else "failed" if result == "failed" else "again"}
                 save(STATE, state)
             if result in ("sound", "picture"):
-                break  # look again: the picture of this film may be next
+                break  # rescan after a possible container rename
         else:
             publish(current=None, paused=False)
             time.sleep(SCAN_EVERY_S)
