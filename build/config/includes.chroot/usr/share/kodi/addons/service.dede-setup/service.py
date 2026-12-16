@@ -2,7 +2,8 @@
 the guard's short notice when the internet goes away or comes back. Also
 keeps the chosen sound output (audio.py), handles the channel keys (keys.py,
 own channels only while offline: offline.py) and closes an untouched
-channel list. The clock line and the Ezan come from prayer.py."""
+channel list. The clock line and the Ezan come from prayer.py, ad breaks on
+own channels from adbreak.py."""
 import os
 import queue
 import re
@@ -12,6 +13,7 @@ import xbmc
 import xbmcgui
 import xbmcvfs
 
+import adbreak
 import audio
 import keys
 import offline
@@ -95,6 +97,10 @@ def run():
     prayers = prayer.Prayer(lambda method, params: channel_keys.call(method, params), home,
                             lambda text: xbmc.log(text, xbmc.LOGINFO),
                             lambda: xbmc.getLanguage(xbmc.ISO_639_1))
+    player = xbmc.Player()
+    breaks = adbreak.Breaks(xbmc.executeJSONRPC, home,
+                            lambda: player.getPlayingFile() if player.isPlayingVideo() else "",
+                            lambda text: xbmc.log(text, xbmc.LOGINFO))
     monitor = Monitor()
     shown = None
     tone = os.path.join(xbmcvfs.translatePath("special://temp/"), "dede-test-tone.wav")
@@ -103,6 +109,10 @@ def run():
         # Keys every quarter second, everything else once a second.
         handle_events(monitor, channel_keys)
         channel_keys.tick(time.monotonic())
+        try:
+            breaks.tick()
+        except (RuntimeError, ValueError, TypeError, AttributeError) as error:
+            xbmc.log(f"DEDE_ADS: {type(error).__name__}", xbmc.LOGWARNING)
         beat += 1
         if beat % 4:
             if monitor.waitForAbort(0.25):
@@ -147,6 +157,7 @@ def run():
     home.clearProperty("dede.setup.url")
     home.clearProperty("dede.notice")
     home.clearProperty("dede.number")
+    breaks.clear()
     prayers.stop()
     own.update(False)
 

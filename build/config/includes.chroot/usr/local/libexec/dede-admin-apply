@@ -59,6 +59,9 @@ Request kinds:
   timezone          {zone}: IANA zone (e.g. "Europe/Berlin") -> /etc/dede-tv/timezone;
                     dede-timezone sets /etc/localtime, and the TV, console and
                     prayer times restart to follow it.
+  ads               {interval_min, channels, priorities}: ad breaks on own channels
+                    (spots in the media folder "werbung", priority 1-10 by file
+                    name without extension) -> /etc/dede-tv/ads.json; the TV restarts.
   cameras           {enabled, nextcloud {url, user, password, folder}, cameras
                     [{name, host, password}]}: the camera module. Secrets go to
                     /etc/dede-tv/cameras.json (root:dede-cam 0640, empty password =
@@ -149,6 +152,7 @@ CAMERA_PUBLIC = Path(os.environ.get("DEDE_CAMERA_PUBLIC", "/etc/dede-tv/cameras-
 CAMERA_UNIT = "dede-camera.service"
 PRAYER_CONFIG = Path(os.environ.get("DEDE_PRAYER_CONFIG", "/etc/dede-tv/prayer.json"))
 PRAYER_UNIT = "dede-prayer.service"
+ADS_CONFIG = Path(os.environ.get("DEDE_ADS_CONFIG", "/etc/dede-tv/ads.json"))
 ZONEINFO = Path(os.environ.get("DEDE_ZONEINFO", "/usr/share/zoneinfo"))
 TIMEZONE_CONFIG = Path(os.environ.get("DEDE_TIMEZONE_CONFIG", "/etc/dede-tv/timezone"))
 ZONE = re.compile(r"(UTC|[A-Z][A-Za-z_-]+(/[A-Z][A-Za-z0-9_+-]+){1,2})")
@@ -1091,6 +1095,25 @@ def apply_prayer(request):
         f"Ezan at {', '.join(k for k, v in config['ezan'].items() if v) or 'none'}")
 
 
+def apply_ads(request):
+    interval, channels, priorities = (request.get(k) for k in ("interval_min", "channels", "priorities"))
+    if set(request) != {"id", "kind", "interval_min", "channels", "priorities"} \
+            or type(interval) is not int or not 1 <= interval <= 360 \
+            or not isinstance(channels, list) or len(channels) > 100 \
+            or not all(isinstance(c, str) and 0 < len(c) <= 92
+                       and not any(ord(x) < 0x20 or ord(x) == 0x7F for x in c) for c in channels) \
+            or not isinstance(priorities, dict) or len(priorities) > 200 \
+            or not all(isinstance(k, str) and 0 < len(k) <= 200 and "/" not in k
+                       and not any(ord(x) < 0x20 or ord(x) == 0x7F for x in k)
+                       and type(v) is int and 1 <= v <= 10 for k, v in priorities.items()):
+        raise Refused("bad-request")
+    config = {"interval_min": interval, "channels": sorted(set(channels)),
+              "priorities": dict(sorted(priorities.items()))}
+    write_root_file(ADS_CONFIG, json.dumps(config, ensure_ascii=False, indent=1) + "\n")
+    log(f"ad breaks every {interval} min on {len(config['channels'])} channels, restarting the TV")
+    subprocess.run(RESTART.split(), check=False, timeout=30)
+
+
 def apply_timezone(request):
     zone = request.get("zone")
     if set(request) != {"id", "kind", "zone"} or not isinstance(zone, str) or not ZONE.fullmatch(zone):
@@ -1144,6 +1167,8 @@ def apply(request, sync):
         return apply_prayer(request)
     if request.get("kind") == "timezone":
         return apply_timezone(request)
+    if request.get("kind") == "ads":
+        return apply_ads(request)
     if request.get("kind") == "lineup":
         return apply_lineup(request)
     if request.get("kind") == "dead-release":

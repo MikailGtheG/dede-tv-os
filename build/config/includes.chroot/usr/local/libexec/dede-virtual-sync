@@ -17,7 +17,11 @@ For every channel the helper
   * writes a local M3U (plugin:// stream per channel) and a second
     IPTV Simple instance, so the channels appear in Kodi's channel list
     with their own numbers next to the IPTV channels,
-  * writes an XMLTV guide for the next EPG_HOURS from the core schedule.
+  * writes an XMLTV guide for the next EPG_HOURS from the core schedule,
+  * hands the core the ad breaks of the channels switched on in
+    /etc/dede-tv/ads.json: one spot from the folder "werbung" after every
+    interval_min minutes of a film, picked by its priority (1-10, by file
+    name without extension; others count 5).
 
 `--epg` only rewrites the guide (hourly timer).
 
@@ -64,6 +68,12 @@ EXTENSIONS = {".mp4", ".mkv", ".mov", ".m4v", ".webm", ".avi", ".ts"}
 # the next start, so a large new library never blocks the TV picture.
 PROBE_BUDGET_S = float(os.environ.get("DEDE_VIRTUAL_PROBE_BUDGET_S", "60"))
 MAX_CONFIG = 16 * 1024
+ADS_CONFIG = Path(os.environ.get("DEDE_ADS_CONFIG", "/etc/dede-tv/ads.json"))
+ADS_ROOT_OWNER = True
+SPOTS_FOLDER = "werbung"
+MAX_SPOTS = 200
+MAX_SPOT_MS = 10 * 60 * 1000
+DEFAULT_PRIORITY = 5
 MAX_CHANNELS = 50
 MAX_FILES = 10_000
 ORDER_FILE = ".dede-order"
@@ -135,6 +145,66 @@ def read_config(path=CONFIG, require_root_owner=True):
             raise ConfigError(f"{name}: folder must be a relative path below the media root")
         channels.append({"name": name, "number": number, "folder": folder})
     return channels
+
+
+def read_ads(path=None, require_root_owner=None):
+    """{interval_min, channels, priorities} or None (no ads)."""
+    path = ADS_CONFIG if path is None else path
+    if require_root_owner is None:
+        require_root_owner = ADS_ROOT_OWNER
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    with os.fdopen(fd, "rb") as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode) or (require_root_owner and info.st_uid != 0) \
+                or info.st_mode & 0o002:
+            log("ads: configuration ignored (owner or mode)", error=True)
+            return None
+        data = source.read(MAX_CONFIG + 1)
+    try:
+        ads = json.loads(data.decode("utf-8")) if len(data) <= MAX_CONFIG else None
+    except (UnicodeDecodeError, ValueError):
+        ads = None
+    if not isinstance(ads, dict) or type(ads.get("interval_min")) is not int \
+            or not 1 <= ads["interval_min"] <= 360 \
+            or not isinstance(ads.get("channels"), list) \
+            or not all(isinstance(c, str) for c in ads["channels"]) \
+            or not isinstance(ads.get("priorities", {}), dict) \
+            or not all(type(v) is int and 1 <= v <= 10 for v in ads.get("priorities", {}).values()):
+        log("ads: configuration ignored (invalid)", error=True)
+        return None
+    return ads
+
+
+def ad_plan(ads, cache, deadline=None, root=None):
+    """JSON for "dede-tv-core ads", or None without playable spots."""
+    try:
+        folder = media_folder(SPOTS_FOLDER, MEDIA_ROOT if root is None else root)
+        spots, _ = durations_for(discover(folder)[:MAX_SPOTS], cache, deadline)
+    except (ConfigError, OSError):
+        return None
+    priorities = ads.get("priorities", {})
+    plan = [{"path": path, "duration_ms": ms,
+             "weight": priorities.get(Path(path).stem, DEFAULT_PRIORITY)}
+            for path, ms in spots if ms <= MAX_SPOT_MS]
+    if not plan:
+        return None
+    return json.dumps({"interval_ms": ads["interval_min"] * 60_000, "spots": plan},
+                      ensure_ascii=False, separators=(",", ":"))
+
+
+def apply_ads(channels, cache, deadline=None):
+    ads = read_ads()
+    plan = ad_plan(ads, cache, deadline) if ads else None
+    wanted = set(ads["channels"]) if plan else set()
+    for channel in channels:
+        on = channel["name"] in wanted
+        if core("ads", channel["name"], plan if on else "none").returncode != 0:
+            log(f"{channel['name']}: core rejected the ad breaks", error=True)
+        elif on:
+            log(f"{channel['name']}: ad breaks every {ads['interval_min']} min")
 
 
 def media_folder(folder, root=MEDIA_ROOT):
@@ -392,6 +462,7 @@ def sync(channels):
             if name and name not in wanted:
                 core("remove", name)
                 log(f"{name}: removed")
+    apply_ads(applied, cache, deadline)
     write_atomic(DURATIONS, json.dumps(cache, sort_keys=True))
     write_atomic(STATE, json.dumps(new_state, sort_keys=True))
     if applied:
