@@ -129,6 +129,9 @@ class FakeAdmin(BaseHTTPRequestHandler):
                     state["films"] = [f.replace("Kurz Film.webm", "Kurz Film.mkv") for f in state["films"]]
                     state["optimized"] = True
                 return self.reply(200, page)
+            if self.path == "/ads":
+                spot = '<input type="hidden" name="spot_0" value="Spot.mp4">' if state.get("spot") else ""
+                return self.reply(200, f'<input id="interval" name="interval" value="15">{spot}')
             if self.path == "/controls":
                 return self.reply(200, '<input type="radio" name="output" value="auto" checked>'
                                        '<input type="radio" name="output" value="internal">')
@@ -199,6 +202,13 @@ def _signed_in_post(self, state, body):
         state["optimizing"] = state["broken"] != "not-optimized"
         state["on_apply"]()
         return self.reply(303, location="/apply/" + "9" * 31 + "8" + "?back=/channels/7")
+    if self.path == "/channels/7/upload" and 'filename="{}.mp4"'.format("Lang").encode() in body:
+        state["films"].append("Lang.mp4")
+        state["on_apply"]()
+        return self.reply(303, location="/apply/" + "6" * 32 + "?back=/channels/7")
+    if self.path == "/ads/upload":
+        state["spot"] = f'name="csrf"\r\n\r\n{"c" * 64}'.encode() in body and 'filename="{}.mp4"'.format("Spot").encode() in body
+        return self.reply(303, location="/ads?n=uploaded" if state["spot"] else "/ads?n=failed")
     if self.path == "/channels/7/upload":
         ok = f'name="csrf"\r\n\r\n{"c" * 64}'.encode() in body and 'filename="Ders Üçgen.mkv"'.encode() in body
         if not ok or state["broken"] == "admin-upload-fails":
@@ -209,6 +219,10 @@ def _signed_in_post(self, state, body):
     form = dict(urllib.parse.parse_qsl(body.decode()))
     if form.get("csrf") != "c" * 64:
         return self.reply(403)
+    if self.path == "/ads" and form.get("interval") == "1" and form.get("channel") == "Dede Neu":
+        state["tv"].ads = state["broken"] != "ad-break-missing"
+        state["on_apply"]()
+        return self.reply(303, location="/apply/" + "4" * 32 + "?back=/ads")
     if self.path == "/channels/new" and form.get("number") == "7":
         state["channels"].append(form["name"])
         return self.reply(303, location="/apply/" + "1" * 32 + "?back=/channels/7")
@@ -359,6 +373,7 @@ class FakeTv:
         self.admin_announced = False
         self.custom_ready = False
         self.custom = False
+        self.ads = False
         self.apply_restart_at = None
         self.pending_language = None
         self.volume, self.volume_max = 40, 80
@@ -498,6 +513,10 @@ class FakeTv:
             self.entry += name
             if self.entry == "07":
                 self.entry, self.custom = "", self.custom_ready
+                if self.ads:
+                    for line in ("DEDE_ADS: break", "DEDE_VIRTUAL: Dede Neu -> Spot.mp4 (ad) @ 0.3s",
+                                 "DEDE_VIRTUAL: Dede Neu -> Lang.mp4 @ 60.4s"):
+                        self.serial_line(f"DEDE_CI_KODI: log| info <general>: {line}")
                 return
             numbers = self.numbers
             if self.entry.lstrip("0") in numbers:
