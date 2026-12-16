@@ -56,6 +56,9 @@ Request kinds:
                     order and the blocked ones -> /etc/dede-tv/lineup.json; the
                     TV restarts.
   dead-release      {key}: a channel the guard noted as dead may be chosen again.
+  timezone          {zone}: IANA zone (e.g. "Europe/Berlin") -> /etc/dede-tv/timezone;
+                    dede-timezone sets /etc/localtime, and the TV, console and
+                    prayer times restart to follow it.
   cameras           {enabled, nextcloud {url, user, password, folder}, cameras
                     [{name, host, password}]}: the camera module. Secrets go to
                     /etc/dede-tv/cameras.json (root:dede-cam 0640, empty password =
@@ -146,6 +149,12 @@ CAMERA_PUBLIC = Path(os.environ.get("DEDE_CAMERA_PUBLIC", "/etc/dede-tv/cameras-
 CAMERA_UNIT = "dede-camera.service"
 PRAYER_CONFIG = Path(os.environ.get("DEDE_PRAYER_CONFIG", "/etc/dede-tv/prayer.json"))
 PRAYER_UNIT = "dede-prayer.service"
+ZONEINFO = Path(os.environ.get("DEDE_ZONEINFO", "/usr/share/zoneinfo"))
+TIMEZONE_CONFIG = Path(os.environ.get("DEDE_TIMEZONE_CONFIG", "/etc/dede-tv/timezone"))
+ZONE = re.compile(r"(UTC|[A-Z][A-Za-z_-]+(/[A-Z][A-Za-z0-9_+-]+){1,2})")
+# Services that read the local time only once when they start.
+ZONE_UNIT = "dede-timezone.service"
+ZONE_UNITS = ("dede-prayer.service", "dede-camera.service", "dede-tv-admin.service")
 PRAYERS = ("imsak", "ogle", "ikindi", "aksam", "yatsi")
 CAMERA_NAME = re.compile(r"[A-Za-z0-9ÄÖÜäöüßÇçĞğİıŞşÖö _-]{1,40}")
 CAMERA_HOST = re.compile(r"[A-Za-z0-9.-]{1,253}|\[[0-9A-Fa-f:]{2,39}\]")
@@ -1082,6 +1091,30 @@ def apply_prayer(request):
         f"Ezan at {', '.join(k for k, v in config['ezan'].items() if v) or 'none'}")
 
 
+def apply_timezone(request):
+    zone = request.get("zone")
+    if set(request) != {"id", "kind", "zone"} or not isinstance(zone, str) or not ZONE.fullmatch(zone):
+        raise Refused("bad-request")
+    try:
+        with open(ZONEINFO / zone, "rb") as handle:
+            if handle.read(4) != b"TZif":
+                raise Refused("bad-request")
+    except OSError:
+        raise Refused("bad-request") from None
+    try:
+        unchanged = TIMEZONE_CONFIG.read_text(encoding="ascii").strip() == zone
+    except (OSError, UnicodeDecodeError):
+        unchanged = False
+    if unchanged:
+        return None
+    write_root_file(TIMEZONE_CONFIG, zone + "\n")
+    subprocess.run([SYSTEMCTL, "restart", ZONE_UNIT], check=False, timeout=30)
+    log(f"time zone {zone}, restarting the TV")
+    subprocess.run(RESTART.split(), check=False, timeout=30)
+    subprocess.run([SYSTEMCTL, "try-restart", "--no-block", *ZONE_UNITS], check=False, timeout=30)
+    return None
+
+
 def write_camera_secrets(text):
     """Only root and the camera service (group dede-cam) may read it."""
     path = CAMERA_CONFIG
@@ -1109,6 +1142,8 @@ def apply(request, sync):
         return apply_cameras(request)
     if request.get("kind") == "prayer":
         return apply_prayer(request)
+    if request.get("kind") == "timezone":
+        return apply_timezone(request)
     if request.get("kind") == "lineup":
         return apply_lineup(request)
     if request.get("kind") == "dead-release":

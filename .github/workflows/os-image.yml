@@ -1201,6 +1201,10 @@ jobs:
             usr/share/kodi/addons/service.dede-setup/prayer.py \
             etc/systemd/system/dede-media.service \
             etc/systemd/system/multi-user.target.wants/dede-media.service \
+            usr/lib/systemd/system-generators/dede-media-memory \
+            usr/local/libexec/dede-timezone \
+            etc/systemd/system/dede-timezone.service \
+            etc/systemd/system/sysinit.target.wants/dede-timezone.service \
             usr/bin/vainfo \
             etc/tmpfiles.d/dede-lineup.conf \
             etc/systemd/system/dede-tv-guard.service \

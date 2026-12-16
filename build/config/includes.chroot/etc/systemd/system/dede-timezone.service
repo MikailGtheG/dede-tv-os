@@ -1,0 +1,14 @@
+[Unit]
+Description=Dede TV: local time zone from the console's setting
+DefaultDependencies=no
+After=local-fs.target
+Before=sysinit.target time-set.target dede-kodi.service dede-prayer.service dede-tv-admin.service dede-camera.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/libexec/dede-timezone
+StandardOutput=journal+console
+
+[Install]
+WantedBy=sysinit.target

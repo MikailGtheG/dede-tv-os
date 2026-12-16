@@ -1,0 +1,25 @@
+#!/bin/sh
+# Local time zone of the TV (set in the console, /etc/dede-tv/timezone):
+# points /etc/localtime at it before the TV and its services start.
+# Without a valid setting the TV is in Germany: Europe/Berlin.
+set -eu
+config="${DEDE_TIMEZONE_CONFIG:-/etc/dede-tv/timezone}"
+zoneinfo="${DEDE_ZONEINFO:-/usr/share/zoneinfo}"
+etc="${DEDE_ETC:-/etc}"
+default=Europe/Berlin
+zone=$(head -c 64 "$config" 2>/dev/null | head -n 1 | tr -d '\r' || true)
+case "$zone" in
+  UTC|[A-Z]*/[A-Z]*) ;;
+  *) zone=$default ;;
+esac
+case "$zone" in
+  *..*|*[!A-Za-z0-9_+/-]*) zone=$default ;;
+esac
+if [ "$(head -c 4 "$zoneinfo/$zone" 2>/dev/null || true)" != "TZif" ]; then
+  zone=$default
+fi
+ln -sfn "$zoneinfo/$zone" "$etc/.localtime.dede"
+mv -Tf "$etc/.localtime.dede" "$etc/localtime"
+printf '%s\n' "$zone" > "$etc/.timezone.dede"
+mv -f "$etc/.timezone.dede" "$etc/timezone"
+echo "DEDE_TIMEZONE: $zone"
