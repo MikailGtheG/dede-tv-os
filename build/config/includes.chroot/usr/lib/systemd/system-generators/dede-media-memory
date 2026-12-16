@@ -1,0 +1,14 @@
+#!/bin/sh
+# Memory limit for the film optimiser by the machine's RAM: half of it,
+# 1 GiB at least, 6 GiB at most; the kernel reclaims from 80 % of that.
+# Slow software encoding of large films needs more than a fixed 1 GiB.
+set -eu
+dir="${1:-/run/systemd/generator}"
+total_kb=$(awk '/^MemTotal:/ { print $2; exit }' "${DEDE_MEMINFO:-/proc/meminfo}" 2>/dev/null || true)
+case "$total_kb" in ''|*[!0-9]*) exit 0 ;; esac
+max_mb=$((total_kb / 2048))
+[ "$max_mb" -ge 1024 ] || max_mb=1024
+[ "$max_mb" -le 6144 ] || max_mb=6144
+mkdir -p "$dir/dede-media.service.d"
+printf '[Service]\nMemoryHigh=%sM\nMemoryMax=%sM\n' "$((max_mb * 4 / 5))" "$max_mb" \
+    > "$dir/dede-media.service.d/50-memory.conf"

@@ -18,6 +18,7 @@ CPUSchedulingPolicy=idle
 IOSchedulingClass=idle
 CPUWeight=1
 IOWeight=1
+# Raised by the machine's RAM: usr/lib/systemd/system-generators/dede-media-memory
 MemoryMax=1G
 RuntimeDirectory=dede-media
 RuntimeDirectoryMode=0755
