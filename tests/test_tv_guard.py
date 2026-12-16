@@ -188,6 +188,18 @@ class GuardTests(unittest.TestCase):
         self.run_for(10, step=2)
         self.assertEqual(self.kodi.opened(), [])
 
+    def test_clock_that_stops_after_running_restarts_channel(self):
+        self.guard.on_notification(on_play({"type": "channel", "id": 2}))
+        self.kodi.playing = True
+        self.clock.now += guard_module.OPEN_GRACE_S
+        for _ in range(10):
+            self.kodi.position += 2000
+            self.guard.tick()
+            self.clock.now += 2
+        self.assertEqual(self.kodi.opened(), [])
+        self.run_for(guard_module.FROZEN_S + 4)
+        self.assertEqual(self.kodi.opened(), [2])
+
     def test_endless_buffering_restarts_even_if_programme_clock_advances(self):
         self.guard.on_notification(on_play({"type": "channel", "id": 2}))
         self.kodi.playing = True
@@ -557,8 +569,8 @@ class DeadChannelTests(unittest.TestCase):
 
     def test_three_definitive_failures_required(self):
         from unittest.mock import Mock
-        for replies, expected in (([False, True], False), ([None], False),
-                                  ([False, False, True], False), ([False] * 3, True)):
+        for replies, expected in (([False, True], None), ([None], None),
+                                  ([False, False, True], None), ([False] * 3, "gone")):
             self.guard.alive = Mock(side_effect=replies)
             self.assertEqual(self.guard.gone("example"), expected)
             self.assertEqual(self.guard.alive.call_count, len(replies))
@@ -608,7 +620,7 @@ class DeadChannelTests(unittest.TestCase):
             self.guard.tick()
             self.clock.now += step
 
-    def test_buffering_with_answering_address_is_not_greyed(self):
+    def test_buffering_with_answering_address_is_not_greyed_early(self):
         # Opa's TV: channel 9 kept "loading" with 391 retries in 6.5 hours.
         self.guard.on_notification(on_play({"type": "channel", "id": 12}))
         self.kodi.playing, self.kodi.caching = True, True
@@ -616,11 +628,41 @@ class DeadChannelTests(unittest.TestCase):
         self.assertEqual(self.dead.saved, [])
         self.assertEqual(set(self.kodi.opened()), {12})
 
-    def test_channel_that_never_opens_is_skipped_although_the_address_answers(self):
+    def test_channel_that_never_opens_is_not_greyed_early(self):
         self.fail_to_open(12)
         self.run_for(guard_module.GIVE_UP_S + 4)
         self.assertEqual(self.dead.saved, [])
         self.assertEqual(set(self.kodi.opened()), {12})
+
+    def test_long_buffering_with_answering_address_is_skipped_once(self):
+        self.guard.on_notification(on_play({"type": "channel", "id": 12}))
+        self.kodi.playing, self.kodi.caching = True, True
+        self.run_for(guard_module.STUCK_AFTER_S + 120)
+        self.assertEqual(list(self.dead.dead), ["iptv:c2"])
+        self.assertIn(13, self.kodi.opened())
+        # Channel 3 fails the same way: a general fault, so it stays.
+        self.run_for(guard_module.STUCK_AFTER_S + 120)
+        self.assertEqual(list(self.dead.dead), ["iptv:c2"])
+        self.assertEqual(self.kodi.opened()[-1], 13)
+
+    def test_channel_that_never_opens_is_skipped_after_minutes(self):
+        self.fail_to_open(12)
+        self.run_for(guard_module.STUCK_AFTER_S + 120)
+        self.assertEqual(list(self.dead.dead), ["iptv:c2"])
+        self.assertEqual(self.kodi.opened()[-1], 13)
+
+    def test_stuck_channel_is_not_revived_before_its_hold(self):
+        from unittest.mock import Mock
+        self.guard.alive = Mock(return_value=True)
+        self.dead.dead = {"iptv:c2": 1000}
+        self.guard.stuck = {"iptv:c2": 1000}
+        self.guard.wall = self.clock
+        self.clock.now = 1000 + guard_module.STUCK_HOLD_S - 10
+        self.guard.revive(self.clock.now)
+        self.assertEqual(self.guard.alive.call_count, 0)
+        self.clock.now = 1000 + guard_module.STUCK_HOLD_S
+        self.guard.revive(self.clock.now)
+        self.assertGreater(self.guard.alive.call_count, 0)
 
     def test_no_picture_during_an_outage_is_no_dead_channel(self):
         self.source = False

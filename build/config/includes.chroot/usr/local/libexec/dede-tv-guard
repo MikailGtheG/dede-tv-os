@@ -20,7 +20,8 @@ Keeps live TV running without ever showing Kodi's technical error UI:
     the console's statistics: one line per channel and at most 5 minutes,
     one file per month, kept for 13 months;
   * notes an internet channel as dead when it does not play while the source
-    answers and its own address does not, and switches to the next channel;
+    answers and its own address does not (or, rarely, when it has not played
+    for minutes although it answers), and switches to the next channel;
     dead channels are grey and skipped (dede_lineup), and come back by
     themselves once their address answers again (or by the console).
 
@@ -74,6 +75,17 @@ USER_AGENT = "Kodi/21.2 (X11; Linux x86_64) DedeTV"
 # An internet channel without a picture this long (stalled or not opening)
 # while the source answers is skipped like a dead one and rechecked with them.
 GIVE_UP_S = 45
+# A channel that keeps failing this long, although its address answers and
+# the source is fine, is skipped too (Opa's TV: "connecting" for hours).
+# At most one such verdict per cooldown, so a general fault cannot grey
+# the lineup one channel after the other; it stays grey for STUCK_HOLD_S.
+STUCK_AFTER_S = 120
+STUCK_MIN_ATTEMPTS = 3
+STUCK_COOLDOWN_S = 10 * 60
+STUCK_HOLD_S = 30 * 60
+# A picture whose time advanced and then stands still this long is frozen.
+# Channels whose clock never advances are left alone.
+FROZEN_S = 45
 RECOVERY_STABLE_S = 45
 REVIVE_GAP_S = 5
 
@@ -298,6 +310,10 @@ class Guard:
         self.open_failed = False
         self.next_revive = clock() + REVIVE_EVERY_S
         self.recheck = {}
+        self.stuck = {}
+        self.last_stuck = None
+        self.progressed = False
+        self.frozen = False
         self.next_stream_check = 0
         self.playing_since = None
         self.failing_since = None
@@ -356,6 +372,7 @@ class Guard:
             self.healthy_since = None
             self.attempts = 0
             self.last_time = None
+            self.progressed = False
             self.last_progress = self.clock()
             self.caching_since = None
             self.next_stream_check = 0
@@ -414,16 +431,20 @@ class Guard:
         else:
             self.caching_since = None
         if position is not None and position != self.last_time:
+            if self.last_time is not None:
+                self.progressed = True
             self.last_time = position
             self.last_progress = now
             return self.caching_since is not None and now - self.caching_since >= STALL_S
-        return self.caching_since is not None and now - self.caching_since >= STALL_S
+        frozen = self.progressed and position is not None and now - self.last_progress >= FROZEN_S
+        return frozen or (self.caching_since is not None and now - self.caching_since >= STALL_S)
 
     def retry(self, now, reason):
         self.attempts += 1
         delay = BACKOFF_S[min(self.attempts, len(BACKOFF_S) - 1)]
         self.next_retry = now + delay
         self.last_time = None
+        self.progressed = False
         self.last_progress = now
         self.caching_since = None
         log(f"{reason}: retry {self.attempts} of channel id {self.target}, next in {delay}s")
@@ -480,6 +501,7 @@ class Guard:
         self.healthy_since = None
         self.attempts = 0
         self.last_time = None
+        self.progressed = False
         self.opening_until = now + OPEN_GRACE_S
         self.call("Player.Open", {"item": {"channelid": choice}}, timeout=15)
         return True
@@ -530,16 +552,21 @@ class Guard:
             self.next_stream_check = now + 20
             return False
         self.next_stream_check = now + 20
-        self.checking = (self.target, number, key, self.worker.submit(self.gone, url), url)
+        stuck = (self.failing_since is not None and now - self.failing_since >= STUCK_AFTER_S
+                 and self.attempts >= STUCK_MIN_ATTEMPTS
+                 and (self.last_stuck is None or now - self.last_stuck >= STUCK_COOLDOWN_S))
+        self.checking = (self.target, number, key, self.worker.submit(self.gone, url, stuck), url)
         return self.collect_dead(now)
 
-    def gone(self, url):
+    def gone(self, url, stuck=False):
+        """"gone" (address missing), "stuck" (answers, but the channel has
+        not played for long) or None; both need the source to answer."""
         for attempt in range(3):
             if attempt:
                 self.sleep(2)
             if self.alive(url) is not False:
-                return False
-        return self.probe() is True
+                return "stuck" if stuck and self.probe() is True else None
+        return "gone" if self.probe() is True else None
 
     def collect_dead(self, now):
         """Notes a checked channel as dead and, if the viewer is still on it,
@@ -549,14 +576,17 @@ class Guard:
         target, number, key, future, url = self.checking
         self.checking = None
         try:
-            if not future.result():
+            verdict = future.result()
+            if not verdict:
                 return False
         except Exception as error:  # noqa: BLE001 - a failed check decides nothing
             log(f"channel check failed ({type(error).__name__})")
             return False
         if target != self.target or not self.failing or self.healthy_since is not None:
             return False
-        if (self.offline or self.video_player() is not None or self.pending_choice() is not None
+        # A player is only acceptable while its picture is frozen.
+        if (self.offline or (self.video_player() is not None and not self.frozen)
+                or self.pending_choice() is not None
                 or self.window() == WINDOW_CHANNEL_LIST or target in self.own_channels()
                 or self.number_of(target) != number or self.channels.get().get(number) != (key, url)
                 or self.dead.protected(key, self.wall())):
@@ -567,14 +597,20 @@ class Guard:
             self.dead.save(dead)
             if key not in self.dead.get():
                 return False
-        log(f"channel {number} dead, skipped until it answers again")
+        if verdict == "stuck":
+            self.stuck[key] = int(self.wall())
+            self.last_stuck = now
+            log(f"channel {number} without picture for {int(now - self.failing_since)}s "
+                "although its address answers, skipped for now")
+        else:
+            log(f"channel {number} dead, skipped until it answers again")
         if target != self.target:
             return False  # the viewer chose another channel meanwhile
         self.next_channel(now, number)
         return True
 
     def give_up(self, now):
-        """Recheck a prolonged failure. A timeout alone cannot mark a channel."""
+        """Recheck a prolonged failure (see STUCK_AFTER_S for a timeout)."""
         if self.offline or self.failing_since is None or now - self.failing_since < GIVE_UP_S:
             return False
         if self.healthy_since is not None or now < self.opening_until:
@@ -598,6 +634,7 @@ class Guard:
         self.healthy_since = None
         self.attempts = 0
         self.last_time = None
+        self.progressed = False
         self.open_failed = False
         self.opening_until = now + OPEN_GRACE_S
         self.call("Player.Open", {"item": {"channelid": channelid}}, timeout=15)
@@ -614,7 +651,8 @@ class Guard:
                 return
             # Blocked or not loaded now: decided later.
             candidates = {key: (number, url) for number, (key, url) in self.channels.get().items()
-                          if key in dead and self.wall() >= self.recheck.get(key, dead[key] + 120)}
+                          if key in dead and self.wall() >= self.recheck.get(key, dead[key] + 120)
+                          and (key not in self.stuck or self.wall() >= self.stuck[key] + STUCK_HOLD_S)}
             for key in candidates:
                 since = dead[key]
                 self.recheck[key] = next((since + delay for delay in (300, 900)
@@ -634,6 +672,7 @@ class Guard:
         for key, number in sorted(back.items(), key=lambda item: item[1]):
             if dead.pop(key, None) is not None:
                 self.recheck.pop(key, None)
+                self.stuck.pop(key, None)
                 log(f"channel {number} answers again")
         if dead != self.dead.get():
             self.dead.save(dead)
@@ -691,7 +730,8 @@ class Guard:
                 self.call("GUI.SetFullscreen", {"fullscreen": True})
             if self.last_time is None:
                 self.last_progress = now
-            if not self.stalled(now, self.position_ms(playerid)):
+            self.frozen = self.stalled(now, self.position_ms(playerid))
+            if not self.frozen:
                 self.checking = None
                 self.watch(now, self.target)
                 # Kodi creates a player before it has decoded a frame.
@@ -713,6 +753,7 @@ class Guard:
                         del dead[key]
                         self.dead.save(dead)
                         self.recheck.pop(key, None)
+                        self.stuck.pop(key, None)
                 # An own channel that plays again (after a film change) is
                 # a fallback candidate again.
                 self.tried.discard(self.target)
@@ -740,9 +781,11 @@ class Guard:
                 if now >= self.next_retry:
                     self.retry(now, "stalled")
             return
+        self.frozen = False
         self.healthy_since = None
         self.playing_since = None
         self.last_time = None
+        self.progressed = False
         self.caching_since = None
         self.watch(now, None)
         if self.target is None or window == WINDOW_CHANNEL_LIST:
