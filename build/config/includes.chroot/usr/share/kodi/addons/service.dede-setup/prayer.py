@@ -1,6 +1,5 @@
 """Clock line and Ezan for the skin: the time, weekday and date, the current
-prayer time (vakit) with the next one, and at a prayer the console switched
-on, the Ezan file: the channel stops, the Ezan plays under a full-screen
+prayer time (vakit), and at a prayer the console switched on, the Ezan file: the channel stops, the Ezan plays under a full-screen
 notice, then the same channel comes back. Without stored times only a
 general part of the day is shown and no Ezan is played."""
 import datetime as dt
@@ -71,20 +70,23 @@ def moments(days, date):
     return out
 
 
+def current(now, days):
+    """(time, key) of the prayer time now is in, or None without times."""
+    today = moments(days, now.date())
+    times = moments(days, now.date() - dt.timedelta(days=1))[-1:] + today
+    if len(today) != len(ORDER) or len(times) != len(ORDER) + 1:
+        return None
+    return max((t for t in times if t[0] <= now), default=times[0])
+
+
 def clock_line(now, days, lang):
     """(time, weekday and date, vakit line) for the skin."""
     lang = lang if lang in DAYS else "en"
     date = (f"{DAYS[lang][now.weekday()]}, {now.day}. {MONTHS[lang][now.month - 1]}" if lang == "de"
             else f"{DAYS[lang][now.weekday()]}, {now.day} {MONTHS[lang][now.month - 1]}")
-    today = moments(days, now.date())
-    times = moments(days, now.date() - dt.timedelta(days=1))[-1:] + today \
-        + moments(days, now.date() + dt.timedelta(days=1))[:1]
-    if len(today) == len(ORDER) and len(times) == len(ORDER) + 2:
-        current = max((t for t in times if t[0] <= now), default=times[0])
-        following = min((t for t in times if t[0] > now), default=None)
-        line = VAKIT[lang].format(NAMES[current[1]])
-        if following:
-            line += f" · {NAMES[following[1]]} {following[0]:%H:%M}"
+    vakit = current(now, days)
+    if vakit:
+        line = VAKIT[lang].format(NAMES[vakit[1]])
     else:
         line = [name for hour, name in PARTS[lang] if now.hour >= hour][-1]
     return f"{now:%H:%M}", date, line
@@ -127,7 +129,9 @@ class Ezan:
         return {p.get("type"): p.get("playerid") for p in result if isinstance(p, dict)} \
             if isinstance(result, list) else {}
 
-    def start(self, label, path=EZAN_FILE):
+    def start(self, label, key="", at="", path=EZAN_FILE):
+        """label: the prayer's name; key and at ("HH:MM"): its sun-position
+        picture and time on the Ezan screen."""
         if self.active() or not os.path.isfile(path) or os.path.getsize(path) == 0:
             return False
         self.resume = None
@@ -139,6 +143,8 @@ class Ezan:
             elif item.get("file"):
                 self.resume = {"file": item["file"]}
             self.rpc("Player.Stop", {"playerid": video})
+        self.home.setProperty("dede.ezan.key", key)
+        self.home.setProperty("dede.ezan.time", at)
         self.home.setProperty("dede.ezan", label)
         self.rpc("Player.Open", {"item": {"file": path}})
         self.playing_since = self.clock()
@@ -161,6 +167,8 @@ class Ezan:
         if audio is not None:
             self.rpc("Player.Stop", {"playerid": audio})
         self.home.clearProperty("dede.ezan")
+        self.home.clearProperty("dede.ezan.key")
+        self.home.clearProperty("dede.ezan.time")
         self.playing_since = None
         if resume and self.resume:
             self.rpc("Player.Open", {"item": self.resume})
@@ -192,11 +200,14 @@ class Prayer:
         key = due(now, self.days, self.switched_on, self.done)
         if key:
             self.done.add((now.date(), key))
-            self.ezan.start(NAMES[key])
+            moment = dict((k, t) for t, k in moments(self.days, now.date()))[key]
+            self.ezan.start(NAMES[key], key, f"{moment:%H:%M}")
         requested = test_requested(self.tested)
         if requested is not None:
             self.tested = requested
-            self.ezan.start("Ezan")
+            vakit = current(now, self.days)
+            self.ezan.start(NAMES[vakit[1]] if vakit else "Ezan", vakit[1] if vakit else "",
+                            f"{vakit[0]:%H:%M}" if vakit else f"{now:%H:%M}")
 
     def stop(self):
         if self.ezan.active():

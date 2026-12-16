@@ -1616,11 +1616,11 @@ def admin_ezan(session):
         return False
     finally:
         connection.close()
-    started = serial_count("DEDE_PRAYER: Ezan for Ezan")
+    started = serial_count("DEDE_PRAYER: Ezan for ")
     ended = serial_count("DEDE_PRAYER: Ezan over, channel back")
     status, location, _, _ = admin_request("POST", "/prayer/test", {"csrf": csrf}, cookies)
     ok = (saved and status == 303 and location.endswith("n=ezan-test")
-          and wait_serial_count("DEDE_PRAYER: Ezan for Ezan", started + 1, timeout=60)
+          and wait_serial_count("DEDE_PRAYER: Ezan for ", started + 1, timeout=60)
           and wait_serial_count("DEDE_PRAYER: Ezan over, channel back", ended + 1, timeout=120))
     print(f"DEDE_E2E: admin: Ezan {'PASS' if ok else 'FAIL'} (upload {'ok' if saved else 'failed'}, {status} {location})",
           flush=True)
