@@ -487,7 +487,7 @@ jobs:
         run: |
           set -euo pipefail
           workflow=.github/workflows/os-image.yml
-          grep -Fq 'DEDE_SKIN_SHA: a35da282176d8776537674f9c7e9fe4d79efd8e5' "$workflow"
+          grep -Fq 'DEDE_SKIN_SHA: 22ef4555ac482cac711b4f8ca6c57096e7fbcbac' "$workflow"
           grep -Fq 'DEDE_ESTUARY_SHA: d1a1d48c3cb3722d39264ffdd8132f755ffecd27' "$workflow"
           grep -Fq 'git sparse-checkout set addons/skin.estuary' "$workflow"
           grep -Fq 'usr/share/kodi/addons/skin.dede-tv/addon.xml' "$workflow"

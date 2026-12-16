@@ -41,7 +41,7 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends python3
-          python3 tests/test_tv_guard.py GuardTests.test_constant_live_clock_does_not_restart_channel DeadChannelTests.test_local_channel_number_collision_never_greyed DeadChannelTests.test_buffering_with_answering_address_is_not_greyed DeadChannelTests.test_dead_channel_noted_and_next_one_opened_at_once DeadChannelTests.test_no_picture_during_an_outage_is_no_dead_channel
+          python3 tests/test_tv_guard.py GuardTests.test_constant_live_clock_does_not_restart_channel DeadChannelTests.test_local_channel_number_collision_never_greyed DeadChannelTests.test_buffering_with_answering_address_is_not_greyed_early DeadChannelTests.test_long_buffering_with_answering_address_is_skipped_once GuardTests.test_clock_that_stops_after_running_restarts_channel DeadChannelTests.test_dead_channel_noted_and_next_one_opened_at_once DeadChannelTests.test_no_picture_during_an_outage_is_no_dead_channel
           python3 tests/test_tv_guard.py DeadChannelTests.test_late_failure_cannot_interrupt_a_working_player DeadChannelTests.test_three_definitive_failures_required DeadChannelTests.test_reordered_duplicate_ids_keep_original_keys DeadChannelTests.test_explicit_retry_restores_playing_channel
           python3 tests/test_admin_apply.py ApplyTests.test_dead_channel_released
           python3 tests/test_offline_channels.py
@@ -123,7 +123,7 @@ jobs:
       - name: Build pinned administration console
         shell: bash
         env:
-          DEDE_WEB_SHA: 317513ea8fc102ba6b1fd0a5c00769cb90b98fed
+          DEDE_WEB_SHA: 532baf8ec5907d886a98bf019c8bc2b431415bd1
         run: |
           set -euo pipefail
           mkdir -p /tmp/dede-web-source
@@ -161,7 +161,7 @@ jobs:
       - name: Package pinned experimental Dede TV skin
         shell: bash
         env:
-          DEDE_SKIN_SHA: a35da282176d8776537674f9c7e9fe4d79efd8e5
+          DEDE_SKIN_SHA: 22ef4555ac482cac711b4f8ca6c57096e7fbcbac
           DEDE_ESTUARY_SHA: d1a1d48c3cb3722d39264ffdd8132f755ffecd27
         run: |
           set -euo pipefail
