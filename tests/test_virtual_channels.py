@@ -480,6 +480,20 @@ class ResolverTests(Fixture):
                                                sleep=waits.append), spot)
         self.assertAlmostEqual(waits[0], 4.3, delta=0.2)
 
+    def test_missing_file_reads_the_folders_again_once(self):
+        path = str(self.media.resolve()) + "/film/a.mkv"
+        answers, runs = iter([ValueError("gone"), self.resolver.Part(path, 12.0)]), []
+
+        def current(name):
+            answer = next(answers)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+        part = self.resolver.resolve("Dede Film", current=current, sleep=lambda s: None,
+                                     run=lambda args, **k: runs.append(args))
+        self.assertEqual(part, (path, 12.0))
+        self.assertEqual(runs, [["/usr/bin/python3", self.resolver.SYNC]])
+
     def test_unknown_or_invalid_channel_fails_cleanly(self):
         for name in ("Unbekannt", "", "x\nPlayer.Quit", "a" * 200):
             with self.subTest(name=name[:20]):

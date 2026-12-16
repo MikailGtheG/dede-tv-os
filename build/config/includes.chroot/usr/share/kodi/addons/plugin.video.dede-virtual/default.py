@@ -23,6 +23,7 @@ MEDIA_ROOT = "/srv/dede-tv/media"
 HOME = os.environ.get("HOME", "/home/dede")
 DB = os.path.join(HOME, ".local", "share", "dede-tv", "channels.db")
 DURATIONS = os.path.join(HOME, ".local", "share", "dede-tv", "virtual-durations.json")
+SYNC = "/usr/local/libexec/dede-virtual-sync"
 
 
 # Opening a film in its last seconds ends in Kodi's "Playback failed" (it
@@ -89,12 +90,22 @@ def duration_seconds(path, position):
     return length if length is not None else position + 1.0
 
 
-def resolve(name, current=current_playback, sleep=time.sleep):
+def resynced(name, current, run=subprocess.run):
+    """The core's part; once more after re-reading the folders when its file
+    is gone (the film optimiser renamed it, or a spot was deleted)."""
+    try:
+        return current(name)
+    except ValueError:
+        run(["/usr/bin/python3", SYNC], capture_output=True, timeout=45, check=False)
+        return current(name)
+
+
+def resolve(name, current=current_playback, sleep=time.sleep, run=subprocess.run):
     """(file, position); a film about to end is skipped to its successor.
 
     Wait for the transition instead and ask the core again.
     """
-    part = current(name)
+    part = resynced(name, current, run)
     path, position = part
     length = cached_duration(path)
     if getattr(part, "interrupt", False) and part.until_ms is not None:
