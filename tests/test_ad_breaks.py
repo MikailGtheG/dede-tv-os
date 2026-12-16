@@ -28,13 +28,16 @@ class BreakTests(unittest.TestCase):
     def setUp(self):
         self.home, self.calls, self.now, self.file = Home(), [], [1000], "/m/film/a.mkv"
         self.item = {"type": "channel", "id": 9}
+        self.players = [[{"playerid": 1}], []]
 
         def rpc(text):
             request = json.loads(text)
             self.calls.append((request["method"], request["params"]))
+            if request["method"] == "Player.GetActivePlayers":
+                return json.dumps({"result": self.players.pop(0) if self.players else []})
             return json.dumps({"result": {"item": self.item} if request["method"] == "Player.GetItem" else "OK"})
         self.breaks = adbreak.Breaks(rpc, self.home, lambda: self.file, lambda text: None,
-                                     now_ms=lambda: self.now[0])
+                                     now_ms=lambda: self.now[0], sleep=lambda s: None)
         self.home.setProperty("dede.virtual.file", "/m/film/a.mkv")
         self.home.setProperty("dede.virtual.cut", "5000")
 
@@ -47,6 +50,10 @@ class BreakTests(unittest.TestCase):
         self.now[0] = 5000
         self.breaks.tick()
         self.assertEqual(self.opened(), [{"item": {"channelid": 9}}])
+        # Kodi ignores opening the channel that plays: stopped first.
+        methods = [m for m, _ in self.calls]
+        self.assertLess(methods.index("Player.Stop"), methods.index("Player.Open"))
+        self.assertEqual(methods.count("Player.GetActivePlayers"), 2)
         self.assertEqual(self.home.props, {})
         self.breaks.tick()
         self.assertEqual(len(self.opened()), 1)
