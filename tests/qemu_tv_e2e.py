@@ -1686,13 +1686,13 @@ def admin_ads(guest, session):
     time.sleep(6)
     guest.key("0", settle=0.3)
     guest.key("7", settle=1)
-    # One cycle is about 4 minutes of film, the short film and the spot.
+    # One cycle is about 4.5 minutes: the long film, the short one and the spot.
     # Tuned in during a break, the spot plays at once (no cut needed).
-    deadline = time.monotonic() + 330
+    deadline = time.monotonic() + 450
     while serial_count("DEDE_ADS: break") <= breaks and not any(
             "DEDE_VIRTUAL: Dede Neu -> Spot.mp4 (ad)" in line for line in serial_lines()[seen:]):
         if time.monotonic() >= deadline:
-            print("DEDE_E2E: admin: no ad break within 330 s", flush=True)
+            print("DEDE_E2E: admin: no ad break within 450 s", flush=True)
             return False
         time.sleep(5)
     deadline, spot_seen, resumed = time.monotonic() + 90, False, None
