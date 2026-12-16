@@ -123,7 +123,7 @@ jobs:
       - name: Build pinned administration console
         shell: bash
         env:
-          DEDE_WEB_SHA: 6d702cc1ad6ecfed45535015c70c180f55e36c2b
+          DEDE_WEB_SHA: 317513ea8fc102ba6b1fd0a5c00769cb90b98fed
         run: |
           set -euo pipefail
           mkdir -p /tmp/dede-web-source
@@ -161,7 +161,7 @@ jobs:
       - name: Package pinned experimental Dede TV skin
         shell: bash
         env:
-          DEDE_SKIN_SHA: 6e64dc0f681dd609b50b8c90e94acc1f04548608
+          DEDE_SKIN_SHA: a35da282176d8776537674f9c7e9fe4d79efd8e5
           DEDE_ESTUARY_SHA: d1a1d48c3cb3722d39264ffdd8132f755ffecd27
         run: |
           set -euo pipefail
