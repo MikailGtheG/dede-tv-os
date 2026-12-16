@@ -1691,9 +1691,11 @@ def admin_ads(guest, session):
         return False
     deadline, spot_seen, resumed = time.monotonic() + 90, False, None
     while time.monotonic() < deadline and resumed is None:
+        spot_seen = False
         for line in serial_lines()[seen:]:
             if "DEDE_VIRTUAL: Dede Neu -> Spot.mp4 (ad)" in line:
                 spot_seen = True
+                continue
             found = re.search(r"DEDE_VIRTUAL: Dede Neu -> Lang\.mp4 @ ([0-9.]+)s", line)
             if spot_seen and found:
                 resumed = float(found.group(1))
