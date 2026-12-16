@@ -1668,18 +1668,22 @@ def admin_ads(guest, session):
             "Cookie": "; ".join(f"{k}={v}" for k, v in cookies.items())})
         reply = connection.getresponse()
         reply.read()
-        uploaded = reply.status == 303 and (reply.getheader("Location") or "").endswith("n=uploaded")
+        # The upload sends the ad settings to the TV at once (it restarts).
+        uploaded = reply.status == 303 and (reply.getheader("Location") or "").endswith("?back=/ads")
     except OSError as exc:
         print(f"DEDE_E2E: admin: spot upload {type(exc).__name__}: {exc}", flush=True)
         return False
     finally:
         connection.close()
+    if not (uploaded and wait_restart(guest, "kanald")):
+        print(f"DEDE_E2E: admin: ads not set up (upload {'ok' if uploaded else 'failed'})", flush=True)
+        return False
     _, _, page, _ = admin_request("GET", "/ads", cookies=cookies)
-    if not (uploaded and 'name="spot_0" value="Spot.mp4"' in page
+    if not ('name="spot_0" value="Spot.mp4"' in page
             and admin_form(session, "/ads", {"interval": "1", "channel": "Dede Neu",
                                              "spot_0": "Spot.mp4", "prio_0": "5"})
             and wait_restart(guest, "kanald")):
-        print(f"DEDE_E2E: admin: ads not set up (upload {'ok' if uploaded else 'failed'})", flush=True)
+        print("DEDE_E2E: admin: ads not set up (settings)", flush=True)
         return False
     breaks = serial_count("DEDE_ADS: break")
     seen = len(serial_lines())

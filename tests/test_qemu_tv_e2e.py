@@ -208,7 +208,10 @@ def _signed_in_post(self, state, body):
         return self.reply(303, location="/apply/" + "6" * 32 + "?back=/channels/7")
     if self.path == "/ads/upload":
         state["spot"] = f'name="csrf"\r\n\r\n{"c" * 64}'.encode() in body and 'filename="{}.mp4"'.format("Spot").encode() in body
-        return self.reply(303, location="/ads?n=uploaded" if state["spot"] else "/ads?n=failed")
+        if not state["spot"]:
+            return self.reply(303, location="/ads?n=failed")
+        state["on_apply"]()
+        return self.reply(303, location="/apply/" + "3" * 32 + "?back=/ads")
     if self.path == "/channels/7/upload":
         ok = f'name="csrf"\r\n\r\n{"c" * 64}'.encode() in body and 'filename="Ders Üçgen.mkv"'.encode() in body
         if not ok or state["broken"] == "admin-upload-fails":
