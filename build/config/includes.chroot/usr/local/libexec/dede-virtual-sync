@@ -29,6 +29,7 @@ Runs as the TV user at every kiosk start. Exit 0 = applied/unchanged,
 1 = configuration rejected (TV still starts).
 """
 import configparser
+import fcntl
 import hashlib
 import json
 import os
@@ -179,25 +180,31 @@ def read_ads(path=None, require_root_owner=None):
 
 
 def ad_plan(ads, cache, deadline=None, root=None):
-    """JSON for "dede-tv-core ads", or None without playable spots."""
+    """(JSON for "dede-tv-core ads" or None without playable spots, complete).
+
+    complete is False when the probe budget ran out before every spot was
+    measured: a partial plan would shift the whole schedule."""
     try:
         folder = media_folder(SPOTS_FOLDER, MEDIA_ROOT if root is None else root)
-        spots, _ = durations_for(discover(folder)[:MAX_SPOTS], cache, deadline)
+        spots, complete = durations_for(discover(folder)[:MAX_SPOTS], cache, deadline)
     except (ConfigError, OSError):
-        return None
+        return None, True
     priorities = ads.get("priorities", {})
     plan = [{"path": path, "duration_ms": ms,
              "weight": priorities.get(Path(path).stem, DEFAULT_PRIORITY)}
             for path, ms in spots if ms <= MAX_SPOT_MS]
     if not plan:
-        return None
+        return None, complete
     return json.dumps({"interval_ms": ads["interval_min"] * 60_000, "spots": plan},
-                      ensure_ascii=False, separators=(",", ":"))
+                      ensure_ascii=False, separators=(",", ":")), complete
 
 
 def apply_ads(channels, cache, deadline=None):
     ads = read_ads()
-    plan = ad_plan(ads, cache, deadline) if ads else None
+    plan, complete = ad_plan(ads, cache, deadline) if ads else (None, True)
+    if not complete:
+        log("ads: spots still being measured, breaks kept")
+        return
     wanted = set(ads["channels"]) if plan else set()
     for channel in channels:
         on = channel["name"] in wanted
@@ -418,6 +425,21 @@ def remove_instance():
         log("no local channels configured; removed the local channel source")
 
 
+def sync_lock(wait=True):
+    """Only one full sync at a time (TV start, the resolver's retry).
+    Returns the held descriptor, or None when busy and not waiting."""
+    if DATA.is_symlink():
+        raise ConfigError("refusing redirected data directory")
+    DATA.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(DATA / ".sync.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    return fd
+
+
 def sync(channels):
     if DATA.is_symlink():
         raise ConfigError("refusing redirected data directory")
@@ -492,6 +514,9 @@ def main():
         remove_instance()
         return 0
     try:
+        if sync_lock(wait=os.environ.get("DEDE_VIRTUAL_SYNC_NOWAIT") != "1") is None:
+            log("another sync is running")
+            return 0
         applied = sync(channels)
     except (ConfigError, OSError, subprocess.SubprocessError) as error:
         log(f"local channels not applied: {error}", error=True)

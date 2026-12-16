@@ -476,7 +476,7 @@ jobs:
         run: |
           set -euo pipefail
           workflow=.github/workflows/os-image.yml
-          grep -Fq 'DEDE_CORE_SHA: e23ca21c54df5c97a52d2b28161d37eac5119dcc' "$workflow"
+          grep -Fq 'DEDE_CORE_SHA: af517da9e0888663686d63bd7641e597c0f604b4' "$workflow"
           grep -Fq 'git fetch --depth 1 origin "$DEDE_CORE_SHA"' "$workflow"
           grep -Fq 'test "$(git rev-parse HEAD)" = "$DEDE_CORE_SHA"' "$workflow"
           grep -Fq 'cargo build --release --locked --bin dede-tv-core' "$workflow"

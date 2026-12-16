@@ -295,7 +295,34 @@ class AdTests(Fixture):
             self.ads(bad)
             self.assertIsNone(self.sync.read_ads())
         self.ads({"interval_min": 10, "channels": ["Dede Film"]})
-        self.assertIsNone(self.sync.ad_plan(self.sync.read_ads(), {}))  # no spots folder
+        self.assertEqual(self.sync.ad_plan(self.sync.read_ads(), {}), (None, True))  # no spots folder
+
+    @unittest.skipIf(REAL_CORE, "inspects the fake core's state")
+    def test_unmeasured_spots_keep_the_running_breaks(self):
+        self.film("a.mp4", 3600)
+        self.spot("Bäcker.mp4", 20)
+        self.ads({"interval_min": 15, "channels": ["Dede Film"]})
+        self.run_sync()
+        before = self.core_state()["Dede Film"]["ads"]
+        # A new spot, but the probe budget is gone: no partial plan.
+        self.spot("Auto.mp4", 30)
+        self.sync.PROBE_BUDGET_S = -1
+        self.run_sync()
+        self.assertEqual(self.core_state()["Dede Film"]["ads"], before)
+        self.sync.PROBE_BUDGET_S = 60
+        self.run_sync()
+        self.assertEqual(len(self.core_state()["Dede Film"]["ads"]["spots"]), 2)
+
+
+class LockTests(Fixture):
+    def test_second_sync_does_not_wait_when_asked(self):
+        held = self.sync.sync_lock()
+        self.assertIsNotNone(held)
+        try:
+            self.assertIsNone(self.sync.sync_lock(wait=False))
+        finally:
+            os.close(held)
+        self.assertIsNotNone(self.sync.sync_lock(wait=False))
 
 
 class EpgTests(Fixture):
@@ -493,6 +520,26 @@ class ResolverTests(Fixture):
                                      run=lambda args, **k: runs.append(args))
         self.assertEqual(part, (path, 12.0))
         self.assertEqual(runs, [["/usr/bin/python3", self.resolver.SYNC]])
+
+    def test_folders_are_read_again_at_most_every_ten_minutes(self):
+        self.resolver.RESYNC_STAMP = str(Path(self.tmp.name) / "resync-stamp")
+        runs, envs = [], []
+
+        def run(args, **kwargs):
+            runs.append(args)
+            envs.append(kwargs["env"])
+
+        def broken(name):
+            raise ValueError("gone")
+        for now in (1_000_000.0, 1_000_300.0):
+            with self.assertRaises(ValueError):
+                self.resolver.resynced("Dede Film", broken, run=run, now=lambda: now)
+        self.assertEqual(len(runs), 1)
+        self.assertEqual((envs[0]["DEDE_VIRTUAL_PROBE_BUDGET_S"],
+                          envs[0]["DEDE_VIRTUAL_SYNC_NOWAIT"]), ("10", "1"))
+        with self.assertRaises(ValueError):
+            self.resolver.resynced("Dede Film", broken, run=run, now=lambda: 1_000_601.0)
+        self.assertEqual(len(runs), 2)
 
     def test_unknown_or_invalid_channel_fails_cleanly(self):
         for name in ("Unbekannt", "", "x\nPlayer.Quit", "a" * 200):

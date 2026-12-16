@@ -24,6 +24,10 @@ HOME = os.environ.get("HOME", "/home/dede")
 DB = os.path.join(HOME, ".local", "share", "dede-tv", "channels.db")
 DURATIONS = os.path.join(HOME, ".local", "share", "dede-tv", "virtual-durations.json")
 SYNC = "/usr/local/libexec/dede-virtual-sync"
+# Re-reading the folders on a failed resolve: at most this often, with a
+# small probe budget, and never while another sync runs.
+RESYNC_STAMP = os.path.join(os.path.dirname(DB), "resync-stamp")
+RESYNC_EVERY_S = 600
 
 
 # Opening a film in its last seconds ends in Kodi's "Playback failed" (it
@@ -90,13 +94,32 @@ def duration_seconds(path, position):
     return length if length is not None else position + 1.0
 
 
-def resynced(name, current, run=subprocess.run):
+def resync_due(now):
+    """True at most once per RESYNC_EVERY_S (marks the time)."""
+    try:
+        last = os.stat(RESYNC_STAMP).st_mtime
+    except OSError:
+        last = 0.0
+    if 0 <= now - last < RESYNC_EVERY_S:
+        return False
+    try:
+        os.close(os.open(RESYNC_STAMP, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600))
+        os.utime(RESYNC_STAMP, (now, now))
+    except OSError:
+        pass
+    return True
+
+
+def resynced(name, current, run=subprocess.run, now=time.time):
     """The core's part; once more after re-reading the folders when its file
     is gone (the film optimiser renamed it, or a spot was deleted)."""
     try:
         return current(name)
     except ValueError:
-        run(["/usr/bin/python3", SYNC], capture_output=True, timeout=45, check=False)
+        if not resync_due(now()):
+            raise
+        env = dict(os.environ, DEDE_VIRTUAL_PROBE_BUDGET_S="10", DEDE_VIRTUAL_SYNC_NOWAIT="1")
+        run(["/usr/bin/python3", SYNC], capture_output=True, timeout=45, check=False, env=env)
         return current(name)
 
 
