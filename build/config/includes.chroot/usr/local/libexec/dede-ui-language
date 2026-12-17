@@ -5,8 +5,12 @@ The administration console is the only place to change the language
 (LANGUAGE=de|tr|en, written by dede-admin-apply). Kodi then picks the
 matching skin texts. German is the default. Kodi's interface sounds are
 always the Dede TV ones (resource.uisounds.dede), also while the TV plays.
+
+Kodi also keeps its own time zone (locale.timezone) and sets TZ from it at
+start, over /etc/localtime. It is set here to the zone dede-timezone chose.
 """
 import os
+import re
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -18,6 +22,9 @@ LANGUAGES = {"de": "resource.language.de_de", "tr": "resource.language.tr_tr",
              "en": "resource.language.en_gb"}
 DEFAULT = "de"
 SOUNDS = "resource.uisounds.dede"
+TIMEZONE = Path(os.environ.get("DEDE_TIMEZONE_FILE", "/etc/timezone"))
+ZONEINFO = Path(os.environ.get("DEDE_ZONEINFO", "/usr/share/zoneinfo"))
+ZONE = re.compile(r"UTC|[A-Z][A-Za-z0-9_+-]*(/[A-Za-z0-9_+-]+){1,2}")
 
 
 def configured(path=CONFIG):
@@ -33,16 +40,56 @@ def configured(path=CONFIG):
     return value
 
 
-def apply(language, settings=SETTINGS):
-    """Write locale.language and the sound pack into guisettings.xml; True if changed."""
+def local_zone(path=TIMEZONE, zoneinfo=ZONEINFO):
+    """The zone dede-timezone wrote, or None if it is not a usable one."""
+    try:
+        zone = path.read_text(encoding="ascii")[:64].strip()
+        if not ZONE.fullmatch(zone) or ".." in zone:
+            return None
+        with open(zoneinfo / zone, "rb") as handle:
+            return zone if handle.read(4) == b"TZif" else None
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def country_of(zone, zoneinfo=ZONEINFO):
+    """Kodi's name for the zone's country (zone.tab + iso3166.tab), or None."""
+    try:
+        code = next((cols[0] for cols in (line.split("\t") for line in
+                     (zoneinfo / "zone.tab").read_text(encoding="utf-8").splitlines())
+                     if len(cols) >= 3 and not cols[0].startswith("#") and cols[2] == zone), None)
+        if code is None:
+            return None
+        for line in (zoneinfo / "iso3166.tab").read_text(encoding="utf-8").splitlines():
+            cols = line.split("\t")
+            if len(cols) >= 2 and cols[0] == code:
+                return cols[1].strip()
+    except (OSError, UnicodeDecodeError):
+        pass
+    return None
+
+
+def apply(language, settings=SETTINGS, zone=None, country=None):
+    """Write locale.language, the sound pack and (with zone) Kodi's time zone
+    into guisettings.xml; True if changed."""
     if settings.is_symlink() or not settings.is_file():
         return False
     tree = ET.parse(settings)
     root = tree.getroot()
     changed = False
-    for key, wanted in (("locale.language", LANGUAGES[language]),
-                        ("lookandfeel.soundskin", SOUNDS),
-                        ("audiooutput.guisoundmode", "2")):  # 2 = always, not only when idle
+    wanted_settings = [("locale.language", LANGUAGES[language]),
+                       ("lookandfeel.soundskin", SOUNDS),
+                       ("audiooutput.guisoundmode", "2")]  # 2 = always, not only when idle
+    if zone:
+        wanted_settings.append(("locale.timezone", zone))
+        if country:
+            wanted_settings.append(("locale.timezonecountry", country))
+        else:
+            # No country (UTC): Kodi's own default instead of a stale one.
+            for node in [s for s in root.iter("setting") if s.get("id") == "locale.timezonecountry"]:
+                root.remove(node)
+                changed = True
+    for key, wanted in wanted_settings:
         node = next((s for s in root.iter("setting") if s.get("id") == key), None)
         if node is not None and node.text == wanted and node.get("default") is None:
             continue
@@ -61,12 +108,14 @@ def apply(language, settings=SETTINGS):
 
 def main():
     language = configured()
+    zone = local_zone()
     try:
-        changed = apply(language)
+        changed = apply(language, zone=zone, country=country_of(zone) if zone else None)
     except (ET.ParseError, OSError) as error:
         print(f"DEDE_LANGUAGE: not applied ({type(error).__name__})", file=sys.stderr)
         return 1
-    print(f"DEDE_LANGUAGE: {language}{' (changed)' if changed else ''}")
+    print(f"DEDE_LANGUAGE: {language}, time zone {zone or 'unchanged'}"
+          f"{' (changed)' if changed else ''}")
     return 0
 
 

@@ -60,6 +60,39 @@ class UiLanguageTests(unittest.TestCase):
         self.assertEqual(self.value(), ("resource.language.tr_tr", None))
         self.assertIn("skin.dede-tv", self.settings.read_text())
 
+    def test_kodi_time_zone_follows_the_console(self):
+        # An old profile kept UTC as its own value: Kodi would set TZ=UTC.
+        self.settings.write_text('<settings version="2">\n'
+                                 '  <setting id="locale.timezonecountry">Ghana</setting>\n'
+                                 '  <setting id="locale.timezone">UTC</setting>\n</settings>\n')
+        info = self.dir / "zoneinfo"
+        (info / "Europe").mkdir(parents=True)
+        (info / "Europe/Berlin").write_bytes(b"TZif2...")
+        (info / "UTC").write_bytes(b"TZif2...")
+        (info / "zone.tab").write_text("# c\tcoords\tTZ\nDE\t+5230+01322\tEurope/Berlin\n"
+                                       "GH\t+0533-00013\tAfrica/Accra\n")
+        (info / "iso3166.tab").write_text("# code\tname\nDE\tGermany\nGH\tGhana\n")
+        zone_file = self.dir / "timezone"
+        zone_file.write_text("Europe/Berlin\n")
+        zone = language.local_zone(zone_file, info)
+        self.assertEqual((zone, language.country_of(zone, info)), ("Europe/Berlin", "Germany"))
+        self.assertTrue(language.apply("de", self.settings, zone, "Germany"))
+        root = ET.parse(self.settings).getroot()
+        got = {s.get("id"): (s.text, s.get("default")) for s in root.iter("setting")}
+        self.assertEqual(got["locale.timezone"], ("Europe/Berlin", None))
+        self.assertEqual(got["locale.timezonecountry"], ("Germany", None))
+        self.assertFalse(language.apply("de", self.settings, zone, "Germany"))
+        # Back to UTC: no country for it, the stale one goes.
+        self.assertTrue(language.apply("de", self.settings, "UTC", None))
+        got = {s.get("id"): s.text for s in ET.parse(self.settings).getroot().iter("setting")}
+        self.assertEqual(got["locale.timezone"], "UTC")
+        self.assertNotIn("locale.timezonecountry", got)
+        # Bad or unknown zones change nothing.
+        for text in ("../etc/passwd", "Europe/Nowhere", "", "europe/berlin"):
+            zone_file.write_text(text)
+            self.assertIsNone(language.local_zone(zone_file, info), text)
+        self.assertIsNone(language.local_zone(self.dir / "missing", info))
+
     def test_symlinked_or_missing_settings_are_left_alone(self):
         target = self.dir / "elsewhere.xml"
         target.write_text(self.settings.read_text())
