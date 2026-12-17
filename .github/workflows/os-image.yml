@@ -1322,6 +1322,20 @@ jobs:
           missing = [name for name in required if name not in packages]
           if missing:
               raise SystemExit("Missing installed TV packages: " + ", ".join(missing))
+          # Server-only firmware stays out (auto/config: --firmware-chroot false);
+          # the firmware for TV computers, laptops and USB adapters stays in.
+          server = [p for p in packages if p in (
+              "firmware-netronome", "firmware-marvell-prestera", "firmware-qlogic", "firmware-cavium",
+              "firmware-myricom", "firmware-netxen", "firmware-bnx2", "firmware-bnx2x", "firmware-ast")
+              or p.startswith("firmware-nvidia-tesla")]
+          if server:
+              raise SystemExit("Server-only firmware installed: " + ", ".join(server))
+          wanted = ("firmware-iwlwifi", "firmware-atheros", "firmware-brcm80211", "firmware-realtek",
+                    "firmware-intel-graphics", "firmware-amd-graphics", "firmware-nvidia-graphics",
+                    "firmware-sof-signed", "firmware-misc-nonfree", "intel-microcode", "amd64-microcode")
+          missing = [name for name in wanted if name not in packages]
+          if missing:
+              raise SystemExit("Missing firmware: " + ", ".join(missing))
           Path("installed-packages.txt").write_text("\n".join(packages) + "\n")
           print(f"Installed packages: {len(packages)}")
           for prefix in ("apache2", "mysql-server", "postgresql", "openssh-server"):
