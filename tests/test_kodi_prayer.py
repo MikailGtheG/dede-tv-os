@@ -52,14 +52,14 @@ class Kodi:
 
 
 class ClockTests(unittest.TestCase):
-    def test_vakit_and_next_prayer(self):
+    def test_only_the_current_vakit(self):
         at = dt.datetime(2026, 12, 13, 15, 0)
-        self.assertEqual(prayer.clock_line(at, DAYS, "tr"), ("15:00", "Pazar, 13 Aralık", "İkindi vakti · Akşam 16:31"))
-        self.assertEqual(prayer.clock_line(at, DAYS, "de")[1:], ("Sonntag, 13. Dezember", "İkindi-Zeit · Akşam 16:31"))
-        night = prayer.clock_line(dt.datetime(2026, 12, 13, 2, 5), DAYS, "tr")
-        self.assertEqual(night[2], "Yatsı vakti · İmsak 06:24")
-        late = prayer.clock_line(dt.datetime(2026, 12, 13, 23, 0), DAYS, "en")
-        self.assertEqual(late[2], "Yatsı time · İmsak 06:24")
+        self.assertEqual(prayer.clock_line(at, DAYS, "tr"), ("15:00", "Pazar, 13 Aralık", "İkindi vakti"))
+        self.assertEqual(prayer.clock_line(at, DAYS, "de")[1:], ("Sonntag, 13. Dezember", "İkindi-Zeit"))
+        # After midnight it is still Yatsı (from the day before).
+        self.assertEqual(prayer.clock_line(dt.datetime(2026, 12, 13, 2, 5), DAYS, "tr")[2], "Yatsı vakti")
+        self.assertEqual(prayer.clock_line(dt.datetime(2026, 12, 13, 23, 0), DAYS, "en")[2], "Yatsı time")
+        self.assertEqual(prayer.clock_line(dt.datetime(2026, 12, 13, 7, 0), DAYS, "tr")[2], "İmsak vakti")
 
     def test_without_times_only_the_part_of_the_day(self):
         self.assertEqual(prayer.clock_line(dt.datetime(2026, 12, 13, 15, 0), {}, "de")[2], "Nachmittag")
@@ -85,6 +85,23 @@ class ClockTests(unittest.TestCase):
             self.assertEqual(prayer.load(times, config), ({}, set()))
 
 
+class PrayerTickTests(unittest.TestCase):
+    def test_due_prayer_and_test_show_their_vakit(self):
+        from unittest import mock
+        at = [dt.datetime(2026, 12, 13, 14, 12, 20)]
+        home = Home()
+        p = prayer.Prayer(lambda m, params: None, home, lambda text: None, lambda: "tr", now=lambda: at[0])
+        p.days, p.switched_on, p.loaded_at = DAYS, {"ikindi"}, 1e12
+        with mock.patch.object(p.ezan, "start") as start, \
+                mock.patch.object(prayer, "test_requested", side_effect=[None, 5.0]):
+            p.tick(mono=1e12)
+            start.assert_called_once_with("İkindi", "ikindi", "14:12")
+            at[0] = dt.datetime(2026, 12, 13, 21, 0)
+            p.tick(mono=1e12)
+            self.assertEqual(start.call_args.args, ("Yatsı", "yatsi", "18:14"))
+        self.assertEqual(home.props["dede.clock.vakit"], "Yatsı vakti")
+
+
 class EzanTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -100,8 +117,9 @@ class EzanTests(unittest.TestCase):
     def test_channel_stops_ezan_plays_channel_comes_back(self):
         kodi = Kodi(video={"type": "channel", "id": 7})
         ezan = self.ezan(kodi)
-        self.assertTrue(ezan.start("İkindi", path=str(self.file)))
-        self.assertEqual(self.home.props["dede.ezan"], "İkindi")
+        self.assertTrue(ezan.start("İkindi", "ikindi", "14:12", path=str(self.file)))
+        self.assertEqual((self.home.props["dede.ezan"], self.home.props["dede.ezan.key"],
+                          self.home.props["dede.ezan.time"]), ("İkindi", "ikindi", "14:12"))
         self.assertIn(("Player.Stop", {"playerid": 1}), kodi.calls)
         self.assertIn(("Player.Open", {"item": {"file": str(self.file)}}), kodi.calls)
         self.now[0] = 60
@@ -110,7 +128,8 @@ class EzanTests(unittest.TestCase):
         kodi.audio = False                       # the Ezan ended
         ezan.tick()
         self.assertFalse(ezan.active())
-        self.assertNotIn("dede.ezan", self.home.props)
+        for name in ("dede.ezan", "dede.ezan.key", "dede.ezan.time"):
+            self.assertNotIn(name, self.home.props)
         self.assertEqual(kodi.calls[-1], ("Player.Open", {"item": {"channelid": 7}}))
 
     def test_viewer_choosing_a_channel_ends_the_ezan(self):

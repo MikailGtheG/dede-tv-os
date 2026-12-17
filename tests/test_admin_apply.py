@@ -60,13 +60,23 @@ class ApplyTests(unittest.TestCase):
                "DEDE_LINEUP_DIR": str(self.tmp / "lineup"),
                "DEDE_CAMERA_CONFIG": str(self.tmp / "etc" / "cameras.json"),
                "DEDE_CAMERA_PUBLIC": str(self.tmp / "etc" / "cameras-public.json"),
-               "DEDE_PRAYER_CONFIG": str(self.tmp / "etc" / "prayer.json")}
+               "DEDE_PRAYER_CONFIG": str(self.tmp / "etc" / "prayer.json"),
+               "DEDE_ZONEINFO": str(self.fake_zoneinfo()),
+               "DEDE_TIMEZONE_CONFIG": str(self.tmp / "etc" / "timezone")}
         old = {k: os.environ.get(k) for k in env}
         os.environ.update(env)
         self.addCleanup(lambda: [os.environ.pop(k) if v is None else os.environ.__setitem__(k, v)
                                  for k, v in old.items()])
         self.apply = load("dede_admin_apply", LIBEXEC / "dede-admin-apply")
         self.sync = load("dede_virtual_sync_for_apply", LIBEXEC / "dede-virtual-sync")
+
+    def fake_zoneinfo(self):
+        root = self.tmp / "zoneinfo"
+        for name in ("Europe/Berlin", "Europe/Istanbul", "UTC"):
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_bytes(b"TZif2 fake")
+        (root / "Europe/Broken").write_bytes(b"nope")
+        return root
 
     def fake_wg(self):
         """genkey: random key; pubkey: a key derived from stdin, like wg(8)."""
@@ -300,6 +310,23 @@ class ApplyTests(unittest.TestCase):
         bad.append(broken)
         for body in bad:
             self.assertEqual(self.send(body)["error"], "bad-request", body)
+
+    def test_time_zone_is_written_and_restarts_only_on_change(self):
+        request = {"kind": "timezone", "zone": "Europe/Istanbul"}
+        self.assertTrue(self.send(request)["ok"])
+        config = self.tmp / "etc" / "timezone"
+        self.assertEqual(config.read_text(), "Europe/Istanbul\n")
+        self.assertEqual(config.stat().st_mode & 0o777, 0o640)
+        self.assertIn("restart dede-timezone.service", self.units.read_text())
+        self.assertTrue(self.restarted.exists())
+        self.assertIn("try-restart --no-block dede-prayer.service", self.units.read_text())
+        self.restarted.unlink()
+        self.assertTrue(self.send(request)["ok"])
+        self.assertFalse(self.restarted.exists(), "same zone must not restart")
+        for zone in ("../../etc/passwd", "Europe/../../x", "Europe/Nowhere", "Europe/Broken",
+                     "europe/berlin", "", None):
+            self.assertEqual(self.send({"kind": "timezone", "zone": zone})["error"], "bad-request", zone)
+        self.assertEqual(self.send({**request, "x": 1})["error"], "bad-request")
 
     def test_language_is_written_and_restarts_only_on_change(self):
         ui = self.tmp / "etc" / "ui.conf"

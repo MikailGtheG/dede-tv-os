@@ -34,7 +34,7 @@ chmod 0755 /usr/local/libexec/dede-remote /usr/local/libexec/dede-start-volume
 ln -sfn ../dede-remote.service \
   /etc/systemd/system/multi-user.target.wants/dede-remote.service
 # Films of the own channels: even loudness, graphics-card codec (background).
-chmod 0755 /usr/local/libexec/dede-media-optimize
+chmod 0755 /usr/local/libexec/dede-media-optimize /usr/lib/systemd/system-generators/dede-media-memory
 ln -sfn ../dede-media.service \
   /etc/systemd/system/multi-user.target.wants/dede-media.service
 # Camera module (optional, switched on in the console): own user; its

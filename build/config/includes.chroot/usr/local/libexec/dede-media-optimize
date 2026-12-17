@@ -349,9 +349,14 @@ def encode(path, work, container, info, target, video, audio_filter, done, size,
                 return False
             actual = work.stat().st_size
             # For legacy compression a smaller result is welcome if its
-            # independent quality check passes. New uploads retain ±15%.
-            accepted = (in_budget(size, actual) if maximum_size is None
-                        else 0 < actual <= min(size * 115 // 100, maximum_size))
+            # independent quality check passes. New uploads retain ±15%;
+            # with the picture copied only the sound shrinks (e.g. AC3/DTS).
+            if maximum_size is not None:
+                accepted = 0 < actual <= min(size * 115 // 100, maximum_size)
+            elif video:
+                accepted = in_budget(size, actual)
+            else:
+                accepted = 0 < 100 * actual <= 115 * size
             if accepted:
                 return True
             log(f"{path.name}: size {actual} outside budget for {size}, attempt {attempt + 1}")
@@ -533,12 +538,34 @@ def saved_bytes(state):
 
 
 def compact_existing(state, target, video, publish):
+    """Runs the console's one-off request; the counters show its progress."""
+    candidates, completed, failed = [], 0, []
     for path in films():
+        try:
+            key = str(path.relative_to(MEDIA))
+            entry = state.get(key) or {}
+            stat = path.stat()
+        except (OSError, ValueError):
+            continue
+        if legacy_candidate(entry, stat):
+            candidates.append(path)
+        elif (entry.get("compact") in ("saved", "kept") and entry.get("size") == stat.st_size
+              and entry.get("mtime") == stat.st_mtime):
+            completed += 1
+    total = completed + len(candidates)
+
+    def counters():
+        publish(films=total, ready=completed, waiting=max(0, total - completed - len(failed)),
+                failed=failed, legacy_saved_bytes=saved_bytes(state), current=None, paused=False)
+
+    counters()
+    for path in candidates:
         key = str(path.relative_to(MEDIA))
         entry = state.get(key) or {}
         try:
             source = path.stat()
             if not legacy_candidate(entry, source):
+                failed.append(key)
                 continue
             current = {"name": key, "progress": 0.0}
 
@@ -550,21 +577,33 @@ def compact_existing(state, target, video, publish):
             update(0, False)
             outcome = shrink(path, source, target, video, update)
             log(f"{key}: legacy compression {outcome}")
-            if outcome == "failed":
+            if outcome == "skip":
+                # Not a film this job is for: noted, and not counted.
+                entry["compact"], entry["compact_version"] = "skip", COMPACT_VERSION
+                state[key] = entry
+                save(STATE, state)
+                total -= 1
+                continue
+            if outcome not in ("saved", "kept"):
+                failed.append(key)
                 continue
             if outcome == "saved":
                 stat = path.stat()
                 entry.update(size=stat.st_size, mtime=stat.st_mtime, target=target,
                              saved_bytes=source.st_size - stat.st_size, result="fine")
             elif not same_file(path, source):
+                failed.append(key)
                 continue
             entry["compact"] = outcome
             entry["compact_version"] = COMPACT_VERSION
+            state[key] = entry
             save(STATE, state)
-            if outcome == "saved":
-                publish(legacy_saved_bytes=saved_bytes(state))
+            completed += 1
         except (OSError, subprocess.SubprocessError) as error:
+            failed.append(key)
             log(f"{key}: legacy compression {type(error).__name__}")
+        finally:
+            counters()
     REQUEST.unlink(missing_ok=True)
 
 

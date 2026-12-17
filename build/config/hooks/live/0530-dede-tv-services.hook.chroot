@@ -9,6 +9,12 @@ chmod 0755 /usr/local/libexec/dede-iptv-provision /usr/local/libexec/dede-tv-aut
   /usr/local/libexec/dede-tv-guard /usr/local/libexec/dede-kodi-watchdog \
   /usr/local/libexec/dede-virtual-sync /usr/local/libexec/dede-lineup-apply
 chmod 0755 /usr/local/lib/dede-tv
+# Local time zone from the console's setting (Europe/Berlin by default).
+chmod 0755 /usr/local/libexec/dede-timezone
+mkdir -p /etc/systemd/system/sysinit.target.wants
+ln -sfn ../dede-timezone.service /etc/systemd/system/sysinit.target.wants/dede-timezone.service
+ln -sfn /usr/share/zoneinfo/Europe/Berlin /etc/localtime
+echo Europe/Berlin > /etc/timezone
 chmod 0644 /usr/local/lib/dede-tv/dede_kodi_rpc.py /usr/local/lib/dede-tv/dede_lineup.py
 # The IPTV source may carry subscriber credentials: readable by the TV user only.
 install -d -m 0750 -o root -g dede /etc/dede-tv

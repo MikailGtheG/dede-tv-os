@@ -36,6 +36,30 @@ KABY_LAKE = IVY_BRIDGE + """      VAProfileHEVCMain               :	VAEntrypoint
 HEVC_DECODE_ONLY = IVY_BRIDGE + "      VAProfileHEVCMain               :\tVAEntrypointVLD\n"
 
 
+class MemoryLimitTests(unittest.TestCase):
+    GENERATOR = ROOT / "build/config/includes.chroot/usr/lib/systemd/system-generators/dede-media-memory"
+
+    def limits(self, total_kb):
+        with tempfile.TemporaryDirectory() as folder:
+            meminfo = Path(folder) / "meminfo"
+            meminfo.write_text(f"MemTotal:       {total_kb} kB\nMemFree:  1 kB\n")
+            subprocess.run(["sh", str(self.GENERATOR), folder], check=True,
+                           env=dict(os.environ, DEDE_MEMINFO=str(meminfo)))
+            return (Path(folder) / "dede-media.service.d/50-memory.conf").read_text()
+
+    def test_half_the_ram_within_bounds(self):
+        self.assertIn("MemoryMax=1024M", self.limits(1_000_000))
+        self.assertIn("MemoryMax=3906M", self.limits(8_000_000))
+        self.assertIn("MemoryHigh=3124M", self.limits(8_000_000))
+        self.assertIn("MemoryMax=6144M", self.limits(32_000_000))
+
+    def test_unreadable_meminfo_keeps_the_unit_default(self):
+        with tempfile.TemporaryDirectory() as folder:
+            subprocess.run(["sh", str(self.GENERATOR), folder], check=True,
+                           env=dict(os.environ, DEDE_MEMINFO=str(Path(folder) / "missing")))
+            self.assertFalse((Path(folder) / "dede-media.service.d").exists())
+
+
 class PlanTests(unittest.TestCase):
     def test_exact_size_limits(self):
         for size in (850, 1000, 1150):
@@ -139,6 +163,20 @@ class ConvertTests(unittest.TestCase):
                                   capture_output=True, text=True).stderr
         loud = float(json.loads(measured[measured.rindex("{"):measured.rindex("}") + 1])["input_i"])
         self.assertAlmostEqual(loud, -16, delta=1.5)
+
+    def test_sound_alone_may_shrink_the_film(self):
+        # PCM (or AC3/DTS) sound is most of the file; the picture is copied.
+        path = self.folder / "pcm.mkv"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25:d=4",
+                        "-f", "lavfi", "-i", "sine=frequency=440:duration=4", "-c:v", "libx264",
+                        "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-ac", "2", "-c:a", "pcm_s16le",
+                        str(path)], check=True)
+        original = path.stat().st_size
+        target, args = media.plan(media.capabilities(KABY_LAKE))
+        result = media.optimise(path, "h264", args, lambda *_: None)
+        self.assertEqual(result, "sound")
+        self.assertLess(path.stat().st_size, original * 0.85)
+        self.assertEqual(media.probe(path)["audio"], "aac")
 
     def test_two_pass_hevc_without_audio(self):
         path = self.folder / "vp9.mkv"
@@ -269,13 +307,16 @@ class ConvertTests(unittest.TestCase):
         with mock.patch.multiple(media, MEDIA=root, REQUEST=request, STATE=state_file), \
                 mock.patch.object(media, "films", return_value=[path]):
             request.touch()
-            media.compact_existing(state, target, args, lambda **kw: None)
+            published = []
+            media.compact_existing(state, target, args, lambda **kw: published.append(kw))
             self.assertFalse(request.exists())
             self.assertEqual(entry["compact"], "saved")
             self.assertLessEqual(path.stat().st_size, size * 0.8)
             self.assertEqual(media.saved_bytes(media.load_state()), size - path.stat().st_size)
             self.assertEqual(media.probe(path)["done"], "a1+v-hevc+compact1")
             self.assertEqual(audio_hash(), before)
+            self.assertEqual((published[-1]["films"], published[-1]["ready"], published[-1]["failed"]),
+                             (1, 1, []))
             request.touch()
             with mock.patch.object(media, "shrink") as shrink:
                 media.compact_existing(media.load_state(), target, args, lambda **kw: None)
