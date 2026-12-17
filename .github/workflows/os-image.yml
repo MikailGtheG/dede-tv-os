@@ -88,7 +88,7 @@ jobs:
       - name: Build pinned Rust TV core for the Debian 13 appliance
         shell: bash
         env:
-          DEDE_CORE_SHA: b6da607fd45f70447f4706db41773f335128fc74
+          DEDE_CORE_SHA: af517da9e0888663686d63bd7641e597c0f604b4
         run: |
           set -euo pipefail
           export DEBIAN_FRONTEND=noninteractive
@@ -123,7 +123,7 @@ jobs:
       - name: Build pinned administration console
         shell: bash
         env:
-          DEDE_WEB_SHA: ab5755373a3b7c1c74c05851d3002c0463f285a0
+          DEDE_WEB_SHA: 6c6fe9ab160f6fced8c285f374e26eb1c3114b29
         run: |
           set -euo pipefail
           mkdir -p /tmp/dede-web-source
@@ -531,7 +531,7 @@ jobs:
           ) &
           while true; do
             tail -n0 -F /home/dede/.kodi/temp/kodi.log 2>/dev/null \
-              | grep --line-buffered -aE 'OpenFile|CloseFile|OnPlayBack|CCurlFile|SwitchToChannel|Previous channel|fatal|FATAL|terminate|Exception|error <general>|warning <general>|DEDE_VIRTUAL|DEDE_AUDIO|DEDE_LIVE|DEDE_OFFLINE|DEDE_LIST|DEDE_KEYS|DEDE_PRAYER|PVR|Playback|Player|resolve|plugin:' \
+              | grep --line-buffered -aE 'OpenFile|CloseFile|OnPlayBack|CCurlFile|SwitchToChannel|Previous channel|fatal|FATAL|terminate|Exception|error <general>|warning <general>|DEDE_VIRTUAL|DEDE_AUDIO|DEDE_LIVE|DEDE_OFFLINE|DEDE_LIST|DEDE_KEYS|DEDE_PRAYER|DEDE_ADS|PVR|Playback|Player|resolve|plugin:' \
               | grep --line-buffered -avE 'DBus|VDPAU|CAESinkALSA|parentheses|custom window|asked to focus' \
               | redact | sed -u 's/^/DEDE_CI_KODI: log| /' > /dev/ttyS0
             sleep 2

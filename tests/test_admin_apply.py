@@ -62,7 +62,8 @@ class ApplyTests(unittest.TestCase):
                "DEDE_CAMERA_PUBLIC": str(self.tmp / "etc" / "cameras-public.json"),
                "DEDE_PRAYER_CONFIG": str(self.tmp / "etc" / "prayer.json"),
                "DEDE_ZONEINFO": str(self.fake_zoneinfo()),
-               "DEDE_TIMEZONE_CONFIG": str(self.tmp / "etc" / "timezone")}
+               "DEDE_TIMEZONE_CONFIG": str(self.tmp / "etc" / "timezone"),
+               "DEDE_ADS_CONFIG": str(self.tmp / "etc" / "ads.json")}
         old = {k: os.environ.get(k) for k in env}
         os.environ.update(env)
         self.addCleanup(lambda: [os.environ.pop(k) if v is None else os.environ.__setitem__(k, v)
@@ -310,6 +311,20 @@ class ApplyTests(unittest.TestCase):
         bad.append(broken)
         for body in bad:
             self.assertEqual(self.send(body)["error"], "bad-request", body)
+
+    def test_ad_breaks_are_written_and_restart_the_tv(self):
+        body = {"kind": "ads", "interval_min": 15, "channels": ["Kara Murat TV", "Kara Murat TV"],
+                "priorities": {"Bäcker Yılmaz": 9}}
+        self.assertTrue(self.send(body)["ok"])
+        path = self.tmp / "etc" / "ads.json"
+        self.assertEqual(json.loads(path.read_text()), {"interval_min": 15, "channels": ["Kara Murat TV"],
+                                                        "priorities": {"Bäcker Yılmaz": 9}})
+        self.assertEqual(path.stat().st_mode & 0o777, 0o640)
+        self.assertTrue(self.restarted.exists())
+        for bad in ({"interval_min": 0}, {"interval_min": "15"}, {"channels": "x"},
+                    {"channels": ["a\nb"]}, {"priorities": {"a": 11}}, {"priorities": {"../x": 5}},
+                    {"extra": 1}):
+            self.assertEqual(self.send({**body, **bad})["error"], "bad-request", bad)
 
     def test_time_zone_is_written_and_restarts_only_on_change(self):
         request = {"kind": "timezone", "zone": "Europe/Istanbul"}

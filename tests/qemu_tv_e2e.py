@@ -55,7 +55,7 @@ import check_qemu_channel as channel_check  # noqa: E402
 from check_qemu_tv_visual import classify as stock_kodi_check, read_ppm  # noqa: E402
 
 FIRST_PICTURE_TIMEOUT = int(os.environ.get("DEDE_E2E_FIRST_PICTURE_TIMEOUT", "240"))
-TOTAL_STEPS = 91
+TOTAL_STEPS = 92
 HANG_TIMEOUT = int(os.environ.get("DEDE_E2E_HANG_TIMEOUT", "420"))
 PAUSE_FLAG = os.environ.get("DEDE_E2E_PAUSE_FLAG", "/tmp/dede-iptv-outage")
 SERIAL_LOG = os.environ.get("DEDE_E2E_SERIAL_LOG", "/dev/null")
@@ -606,6 +606,12 @@ def run(guest):
     session = admin_session()
     check("ezan-plays-and-channel-returns", session is not None and admin_ezan(session)
           and wait_for(guest, "ezan-channel-back", "kanald", timeout=120))
+    # Ad spots: a 4-minute film on channel 07 with a break after every
+    # minute; the spot plays and the film continues where it stopped.
+    session = admin_session()
+    check("ad-break-plays-and-film-continues", session is not None and admin_ads(guest, session))
+    guest.key("3", settle=1)
+    wait_for(guest, "ads-back-to-kanald", "kanald", timeout=90)
     # Channel list: ATV moved before TRT 1, Show TV blocked; the TV restarts
     # with the new numbers (1 ATV, 4 Dede Film) and kanald keeps its 3.
     session = admin_session()
@@ -1623,6 +1629,94 @@ def admin_ezan(session):
           and wait_serial_count("DEDE_PRAYER: Ezan for ", started + 1, timeout=60)
           and wait_serial_count("DEDE_PRAYER: Ezan over, channel back", ended + 1, timeout=120))
     print(f"DEDE_E2E: admin: Ezan {'PASS' if ok else 'FAIL'} (upload {'ok' if saved else 'failed'}, {status} {location})",
+          flush=True)
+    return ok
+
+
+def made_video(seconds, source, name):
+    """A small H.264/AAC MP4 (bytes) from an ffmpeg lavfi source."""
+    with tempfile.TemporaryDirectory() as work:
+        path = Path(work) / name
+        made = subprocess.run(
+            ["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+             f"{source}{':' if '=' in source else '='}size=320x180:rate=10:d={seconds}",
+             "-f", "lavfi", "-i", f"sine=frequency=440:duration={seconds}", "-shortest",
+             "-c:v", "libx264", "-preset", "ultrafast", "-crf", "36", "-pix_fmt", "yuv420p",
+             "-c:a", "aac", "-b:a", "48k", str(path)], capture_output=True, text=True, timeout=300)
+        if made.returncode != 0:
+            print(f"DEDE_E2E: admin: {name} not made: {made.stderr[-200:]}", flush=True)
+            return b""
+        return path.read_bytes()
+
+
+def admin_ads(guest, session):
+    """Film, spot and settings from the console; then a break on channel 07."""
+    cookies, csrf = session
+    film = made_video(240, "testsrc2", "Lang.mp4")
+    if not (film and admin_upload(session, film=film, name="Lang.mp4") and wait_restart(guest, "kanald")):
+        return False
+    spot = made_video(12, "color=c=yellow", "Spot.mp4")
+    boundary = "----dedeE2E" + os.urandom(8).hex()
+    body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"csrf\"\r\n\r\n{csrf}\r\n"
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"film\"; filename=\"Spot.mp4\"\r\n"
+            f"Content-Type: video/mp4\r\n\r\n").encode() + spot + f"\r\n--{boundary}--\r\n".encode()
+    url = urllib.parse.urlsplit(ADMIN_URL)
+    connection = http.client.HTTPConnection(url.hostname, url.port, timeout=120)
+    try:
+        connection.request("POST", "/ads/upload", body=body, headers={
+            "Content-Type": f"multipart/form-data; boundary={boundary}", "Origin": ADMIN_URL,
+            "Cookie": "; ".join(f"{k}={v}" for k, v in cookies.items())})
+        reply = connection.getresponse()
+        reply.read()
+        # The upload sends the ad settings to the TV at once (it restarts).
+        uploaded = reply.status == 303 and (reply.getheader("Location") or "").endswith("?back=/ads")
+    except OSError as exc:
+        print(f"DEDE_E2E: admin: spot upload {type(exc).__name__}: {exc}", flush=True)
+        return False
+    finally:
+        connection.close()
+    if not (uploaded and wait_restart(guest, "kanald")):
+        print(f"DEDE_E2E: admin: ads not set up (upload {'ok' if uploaded else 'failed'})", flush=True)
+        return False
+    _, _, page, _ = admin_request("GET", "/ads", cookies=cookies)
+    if not ('name="spot_0" value="Spot.mp4"' in page
+            and admin_form(session, "/ads", {"interval": "1", "channel": "Dede Neu",
+                                             "spot_0": "Spot.mp4", "prio_0": "5"})
+            and wait_restart(guest, "kanald")):
+        print("DEDE_E2E: admin: ads not set up (settings)", flush=True)
+        return False
+    breaks = serial_count("DEDE_ADS: break")
+    seen = len(serial_lines())
+    time.sleep(6)
+    guest.key("0", settle=0.3)
+    guest.key("7", settle=1)
+    # One cycle is about 4.5 minutes: the long film, the short one and the spot.
+    # Tuned in during a break, the spot plays at once (no cut needed).
+    deadline = time.monotonic() + 450
+    while serial_count("DEDE_ADS: break") <= breaks and not any(
+            "DEDE_VIRTUAL: Dede Neu -> Spot.mp4 (ad)" in line for line in serial_lines()[seen:]):
+        if time.monotonic() >= deadline:
+            print("DEDE_E2E: admin: no ad break within 450 s", flush=True)
+            return False
+        time.sleep(5)
+    deadline, spot_seen, resumed = time.monotonic() + 90, False, None
+    while time.monotonic() < deadline and resumed is None:
+        spot_seen = False
+        for line in serial_lines()[seen:]:
+            if "DEDE_VIRTUAL: Dede Neu -> Spot.mp4 (ad)" in line:
+                spot_seen = True
+                continue
+            found = re.search(r"DEDE_VIRTUAL: Dede Neu -> Lang\.mp4 @ ([0-9.]+)s", line)
+            if spot_seen and found:
+                resumed = float(found.group(1))
+        time.sleep(3)
+        if spot_seen and resumed is None:
+            capture = guest.capture("ad-spot")
+            log_preview(guest, capture, "ad-spot")
+            os.unlink(capture)
+    # The film went on at its first minute (plus the start-up time).
+    ok = spot_seen and resumed is not None and 59.0 <= resumed <= 75.0
+    print(f"DEDE_E2E: admin: ad break {'PASS' if ok else 'FAIL'} (spot {spot_seen}, film again at {resumed})",
           flush=True)
     return ok
 

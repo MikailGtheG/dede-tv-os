@@ -255,6 +255,7 @@ jobs:
           python3 -m unittest discover -s tests -p "test_camera_backup.py" -v
           python3 -m unittest discover -s tests -p "test_prayer.py" -v
           python3 -m unittest discover -s tests -p "test_timezone.py" -v
+          python3 -m unittest discover -s tests -p "test_ad_breaks.py" -v
           python3 -m unittest discover -s tests -p "test_kodi_prayer.py" -v
           python3 -m unittest discover -s tests -p "test_fix_owners.py" -v
           sh -n build/config/hooks/live/0560-dede-update.hook.chroot
@@ -475,7 +476,7 @@ jobs:
         run: |
           set -euo pipefail
           workflow=.github/workflows/os-image.yml
-          grep -Fq 'DEDE_CORE_SHA: b6da607fd45f70447f4706db41773f335128fc74' "$workflow"
+          grep -Fq 'DEDE_CORE_SHA: af517da9e0888663686d63bd7641e597c0f604b4' "$workflow"
           grep -Fq 'git fetch --depth 1 origin "$DEDE_CORE_SHA"' "$workflow"
           grep -Fq 'test "$(git rev-parse HEAD)" = "$DEDE_CORE_SHA"' "$workflow"
           grep -Fq 'cargo build --release --locked --bin dede-tv-core' "$workflow"

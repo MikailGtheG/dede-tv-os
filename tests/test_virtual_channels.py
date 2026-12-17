@@ -41,7 +41,7 @@ elif cmd == "list":
 elif cmd == "remove":
     if args[0] not in state: sys.exit(1)
     del state[args[0]]; save()
-elif cmd in ("now", "request-virtual"):
+elif cmd in ("now", "request-virtual", "segment"):
     ch = state.get(args[0])
     if not ch: sys.exit(1)
     total = sum(v["duration_ms"] for v in ch["videos"])
@@ -54,8 +54,12 @@ elif cmd in ("now", "request-virtual"):
     else:
         r = {"hours": pos // 3600000, "minutes": pos // 60000 % 60,
              "seconds": pos // 1000 % 60, "milliseconds": pos % 1000}
-        print(json.dumps({"jsonrpc": "2.0", "method": "Player.Open", "id": 1,
-                          "params": {"item": {"file": v["path"]}, "options": {"resume": r}}}))
+        request = {"jsonrpc": "2.0", "method": "Player.Open", "id": 1,
+                   "params": {"item": {"file": v["path"]}, "options": {"resume": r}}}
+        if cmd == "segment":
+            request = {"request": request, "ad": False, "interrupt": False,
+                       "until_ms": int(time.time() * 1000) + v["duration_ms"] - pos}
+        print(json.dumps(request))
 elif cmd == "schedule":
     ch = state.get(args[0])
     if not ch: sys.exit(1)
@@ -67,6 +71,10 @@ elif cmd == "schedule":
                 slots.append({"path": v["path"], "start_ms": t, "end_ms": t + v["duration_ms"]})
             t += v["duration_ms"]
     print(json.dumps(slots))
+elif cmd == "ads":
+    if args[0] not in state: sys.exit(1)
+    state[args[0]]["ads"] = None if args[1] == "none" else json.loads(args[1])
+    save(); print("Ads")
 else:
     sys.exit(2)
 '''
@@ -250,6 +258,73 @@ class SyncTests(Fixture):
         self.assertFalse(self.sync.INSTANCE.exists())
 
 
+class AdTests(Fixture):
+    def spot(self, name, seconds):
+        (self.media / "werbung").mkdir(exist_ok=True)
+        (self.media / "werbung" / name).write_text(str(seconds))
+
+    def ads(self, value):
+        path = Path(self.tmp.name) / "ads.json"
+        path.write_text(json.dumps(value))
+        self.sync.ADS_CONFIG = path
+        self.sync.ADS_ROOT_OWNER = False
+
+    def core_state(self):
+        return json.loads(self.sync.DB.read_text()) if not REAL_CORE else None
+
+    @unittest.skipIf(REAL_CORE, "inspects the fake core's state")
+    def test_switched_on_channels_get_breaks_by_priority(self):
+        self.film("a.mp4", 3600)
+        self.spot("Bäcker.mp4", 20)
+        self.spot("Auto.webm", 30)
+        self.spot("zu lang.mp4", 900)
+        self.ads({"interval_min": 15, "channels": ["Dede Film"], "priorities": {"Bäcker": 9}})
+        self.run_sync()
+        plan = self.core_state()["Dede Film"]["ads"]
+        self.assertEqual(plan["interval_ms"], 15 * 60_000)
+        spots = {Path(s["path"]).name: (s["duration_ms"], s["weight"]) for s in plan["spots"]}
+        self.assertEqual(spots, {"Bäcker.mp4": (20_000, 9), "Auto.webm": (30_000, 5)})
+        # Switched off again, or no spots: no breaks.
+        self.ads({"interval_min": 15, "channels": [], "priorities": {}})
+        self.run_sync()
+        self.assertIsNone(self.core_state()["Dede Film"]["ads"])
+
+    def test_invalid_configuration_means_no_ads(self):
+        for bad in ({"interval_min": 0, "channels": []}, {"interval_min": 10, "channels": "x"},
+                    {"interval_min": 10, "channels": [], "priorities": {"a": 11}}, ["x"]):
+            self.ads(bad)
+            self.assertIsNone(self.sync.read_ads())
+        self.ads({"interval_min": 10, "channels": ["Dede Film"]})
+        self.assertEqual(self.sync.ad_plan(self.sync.read_ads(), {}), (None, True))  # no spots folder
+
+    @unittest.skipIf(REAL_CORE, "inspects the fake core's state")
+    def test_unmeasured_spots_keep_the_running_breaks(self):
+        self.film("a.mp4", 3600)
+        self.spot("Bäcker.mp4", 20)
+        self.ads({"interval_min": 15, "channels": ["Dede Film"]})
+        self.run_sync()
+        before = self.core_state()["Dede Film"]["ads"]
+        # A new spot, but the probe budget is gone: no partial plan.
+        self.spot("Auto.mp4", 30)
+        self.sync.PROBE_BUDGET_S = -1
+        self.run_sync()
+        self.assertEqual(self.core_state()["Dede Film"]["ads"], before)
+        self.sync.PROBE_BUDGET_S = 60
+        self.run_sync()
+        self.assertEqual(len(self.core_state()["Dede Film"]["ads"]["spots"]), 2)
+
+
+class LockTests(Fixture):
+    def test_second_sync_does_not_wait_when_asked(self):
+        held = self.sync.sync_lock()
+        self.assertIsNotNone(held)
+        try:
+            self.assertIsNone(self.sync.sync_lock(wait=False))
+        finally:
+            os.close(held)
+        self.assertIsNotNone(self.sync.sync_lock(wait=False))
+
+
 class EpgTests(Fixture):
     def guide(self):
         root = ET.parse(self.sync.EPG).getroot()
@@ -398,6 +473,73 @@ class ResolverTests(Fixture):
             self.assertEqual(self.resolver.resolve("Dede Film", current=lambda name: answer,
                                                    sleep=waits.append), answer)
         self.assertEqual(waits, [])
+
+    def test_part_before_a_break_is_published_and_cut_soon_waits(self):
+        path = str(self.media.resolve()) + "/film/a.mkv"
+        reply = {"request": {"params": {"item": {"file": path}, "options": {"resume": {
+            "hours": 0, "minutes": 10, "seconds": 0, "milliseconds": 0}}}},
+            "until_ms": 1_800_000_000_000, "ad": False, "interrupt": True}
+
+        class Result:
+            returncode, stdout = 0, json.dumps(reply)
+        part = self.resolver.current_playback("Dede Film", run=lambda *a, **k: Result(),
+                                              clock=lambda: 1.0)
+        self.assertEqual((part, part.until_ms, part.interrupt), ((path, 600.0), 1_800_000_000_000, True))
+
+        class Home:
+            props = {}
+
+            def setProperty(self, key, value):
+                self.props[key] = value
+
+            def clearProperty(self, key):
+                self.props.pop(key, None)
+        home = Home()
+        self.resolver.publish_cut(home, part)
+        self.assertEqual(home.props, {"dede.virtual.file": path, "dede.virtual.cut": "1800000000000"})
+        self.resolver.publish_cut(home, self.resolver.Part(path, 3.0))
+        self.assertEqual(home.props, {})
+        # A part that ends at a break within seconds: wait for the spot.
+        soon = self.resolver.Part(path, 590.0, int((time.time() + 4) * 1000), True)
+        spot = self.resolver.Part("/s/werbung/a.mp4", 0.2)
+        answers, waits = iter([soon, spot]), []
+        self.assertEqual(self.resolver.resolve("Dede Film", current=lambda n: next(answers),
+                                               sleep=waits.append), spot)
+        self.assertAlmostEqual(waits[0], 4.3, delta=0.2)
+
+    def test_missing_file_reads_the_folders_again_once(self):
+        path = str(self.media.resolve()) + "/film/a.mkv"
+        answers, runs = iter([ValueError("gone"), self.resolver.Part(path, 12.0)]), []
+
+        def current(name):
+            answer = next(answers)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+        part = self.resolver.resolve("Dede Film", current=current, sleep=lambda s: None,
+                                     run=lambda args, **k: runs.append(args))
+        self.assertEqual(part, (path, 12.0))
+        self.assertEqual(runs, [["/usr/bin/python3", self.resolver.SYNC]])
+
+    def test_folders_are_read_again_at_most_every_ten_minutes(self):
+        self.resolver.RESYNC_STAMP = str(Path(self.tmp.name) / "resync-stamp")
+        runs, envs = [], []
+
+        def run(args, **kwargs):
+            runs.append(args)
+            envs.append(kwargs["env"])
+
+        def broken(name):
+            raise ValueError("gone")
+        for now in (1_000_000.0, 1_000_300.0):
+            with self.assertRaises(ValueError):
+                self.resolver.resynced("Dede Film", broken, run=run, now=lambda: now)
+        self.assertEqual(len(runs), 1)
+        self.assertEqual((envs[0]["DEDE_VIRTUAL_PROBE_BUDGET_S"],
+                          envs[0]["DEDE_VIRTUAL_SYNC_NOWAIT"]), ("10", "1"))
+        with self.assertRaises(ValueError):
+            self.resolver.resynced("Dede Film", broken, run=run, now=lambda: 1_000_601.0)
+        self.assertEqual(len(runs), 2)
 
     def test_unknown_or_invalid_channel_fails_cleanly(self):
         for name in ("Unbekannt", "", "x\nPlayer.Quit", "a" * 200):
