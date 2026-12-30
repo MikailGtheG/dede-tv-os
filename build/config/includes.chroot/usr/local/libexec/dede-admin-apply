@@ -641,6 +641,15 @@ def support_log():
     except (OSError, subprocess.SubprocessError):
         lines.append("journal: not readable")
     try:
+        # Apart, so that its lines do not push out the TV's.
+        result = subprocess.run([JOURNALCTL, "-b", "--no-pager", "-o", "short-monotonic", "-n", "200",
+                                 "-u", "dede-media.service"], capture_output=True, text=True, check=False, timeout=20)
+        lines.append("--- films ---")
+        lines += [redact(l) for l in result.stdout.splitlines()
+                  if not l.endswith((": continuing", "needs the processor"))][-30:]
+    except (OSError, subprocess.SubprocessError):
+        lines.append("films: not readable")
+    try:
         with open(KODI_LOG, encoding="utf-8", errors="replace") as log:
             kodi = [l.rstrip("\n") for l in log if re.search(r"DEDE_|error|warning", l, re.I)]
         lines.append("--- kodi.log ---")

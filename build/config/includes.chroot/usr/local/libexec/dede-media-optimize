@@ -15,11 +15,15 @@ tried again a day later.
 It runs with the lowest CPU and disk priority (systemd: SCHED_IDLE, idle
 I/O), so the TV always comes first; it also pauses the converter while the
 rest of the system keeps the CPU busy, and resumes once it is quiet again.
+Long films are encoded in parts of about ten minutes, kept on the film disk:
+after a restart it continues with the next part, and the encoder's statistics
+(13 MB per 1000 frames in 1080p) never fill the memory.
 On an explicit console request only, try progressively larger bitrate budgets
 of locally recorded pre-budget films. Require at least 20% savings and
 a whole-film SSIM score of 0.96 before replacing the old copy.
 Progress for the console: /run/dede-media/status.json.
 """
+import hashlib
 import json
 import math
 import os
@@ -62,6 +66,19 @@ BUSY_FOR, QUIET, QUIET_FOR = 6, 0.50, 30
 SAMPLE_S = 2
 # Kept free besides the work copy; at most a tenth of a small film disk.
 MIN_FREE = 1 << 30
+# Films longer than LONG_S are encoded in parts of about PART_S seconds, cut at
+# key frames (anywhere after twice that). WORK holds parts and statistics.
+LONG_S = float(os.environ.get("DEDE_MEDIA_LONG_S", "1800"))
+PART_S = float(os.environ.get("DEDE_MEDIA_PART_S", "600"))
+PARTS_VERSION = 1
+WORK = ".dede-optimize"
+
+
+compacting = False  # the request itself is running
+
+
+class Later(Exception):
+    """Stopped between two parts for a console request; continues afterwards."""
 
 
 def log(message):
@@ -306,14 +323,231 @@ def in_budget(original, output):
 def pass_options(target, number, stats, rate):
     options = ["-b:v", str(rate)]
     if target == "hevc":
-        return options + ["-x265-params", f"pools=2:frame-threads=2:pass={number}:stats={stats}"]
-    return options + ["-pass", str(number), "-passlogfile", str(stats)]
+        return options + ["-x265-params", f"pools=2:frame-threads=2:info=0:pass={number}:stats={stats}"]
+    # stitchable: the same header for every part, whatever its picture.
+    return options + ["-x264-params", "stitchable=1", "-pass", str(number), "-passlogfile", str(stats)]
+
+
+def work_root(path):
+    """Hidden folder beside the channel folders, on the film disk."""
+    root = path.parent.parent / WORK
+    root.mkdir(mode=0o750, exist_ok=True)
+    return root
+
+
+def identity(path):
+    stat = path.stat()
+    return {"film": str(path.relative_to(path.parent.parent)), "size": stat.st_size, "mtime": stat.st_mtime_ns}
+
+
+def folder_of(path):
+    name = str(path.relative_to(path.parent.parent))
+    return path.parent.parent / WORK / hashlib.sha256(name.encode()).hexdigest()[:16]
+
+
+def kept_bytes(path):
+    """Space finished parts of this film already take."""
+    return sum(f.stat().st_size for f in folder_of(path).glob("part-*.mkv"))
+
+
+def parts_folder(path):
+    """Kept work for exactly this film; made anew when the film changed."""
+    wanted = identity(path)
+    work_root(path)
+    folder = folder_of(path)
+    try:
+        kept = json.loads((folder / "film.json").read_text(encoding="utf-8")) == wanted
+    except (OSError, ValueError):
+        kept = False
+    if not kept:
+        shutil.rmtree(folder, ignore_errors=True)
+        folder.mkdir(mode=0o750)
+        save(folder / "film.json", wanted)
+    return folder
+
+
+def drop_stale_work(root=None):
+    """Removes statistics of interrupted passes and parts of films that are
+    gone or changed."""
+    root = root or MEDIA
+    try:
+        folders = [f for f in (root / WORK).iterdir() if f.is_dir() and not f.is_symlink()]
+    except OSError:
+        return
+    for folder in folders:
+        try:
+            wanted = json.loads((folder / "film.json").read_text(encoding="utf-8"))
+            if identity(root / wanted["film"]) == wanted:
+                continue
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def cached_loudness(path, duration):
+    """loudness(); kept for long films, where measuring alone takes long."""
+    if duration <= LONG_S:
+        return loudness(path)
+    kept = parts_folder(path) / "loudness"
+    try:
+        return kept.read_text(encoding="ascii")
+    except OSError:
+        pass
+    value = loudness(path)
+    if value:
+        kept.write_text(value, encoding="ascii")
+    return value
+
+
+def cut_points(path):
+    """[[start, seconds or None, bytes]...] of the picture's parts, or None.
+    Starts are relative to the file's start, as ffmpeg's -ss takes them."""
+    head = run([FFPROBE, "-v", "error", "-show_entries", "format=start_time", "-of", "csv=p=0", str(path)],
+               timeout=120).stdout.strip()
+    try:
+        origin = float(head)
+    except ValueError:
+        origin = 0.0
+    process = subprocess.Popen([FFPROBE, "-v", "error", "-select_streams", "v:0", "-show_entries",
+                                "packet=pts_time,size,flags", "-of", "csv=p=0", str(path)],
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    parts = []
+    with process.stdout:
+        for line in process.stdout:
+            fields = line.strip().split(",")
+            try:
+                at, size = float(fields[0]) - origin, int(fields[1])
+            except (ValueError, IndexError):
+                continue
+            since = at - parts[-1][0] if parts else 0
+            if not parts or (since >= PART_S and "K" in fields[2]) or since >= 2 * PART_S:
+                if parts:
+                    parts[-1][1] = since
+                parts.append([at, None, 0])
+            parts[-1][2] += size
+    return parts if process.wait() == 0 and parts else None
+
+
+def extradata(path):
+    """The codec header; parts can only be joined when it is the same."""
+    return run([FFPROBE, "-v", "error", "-select_streams", "v:0", "-show_data_hash", "md5", "-show_entries",
+                "stream=codec_name,extradata_hash", "-of", "csv=p=0", str(path)], timeout=120).stdout.strip()
+
+
+def encode_parts(path, work, container, info, target, video, audio_filter, done, size, report, throttle,
+                 maximum_size=None):
+    """encode() for long films. Finished parts stay until the film is done or
+    the result does not fit, so an interruption costs one part at most."""
+    duration = info["duration"]
+    folder = parts_folder(path)
+    disk = shutil.disk_usage(folder)
+    # The parts and the joined film exist side by side at the end.
+    if disk.free + kept_bytes(path) < size * 2.2 + min(MIN_FREE, disk.total // 10):
+        log(f"{path.name}: not enough free space")
+        return False
+    recipe = {"version": PARTS_VERSION, "size": size, "video": video, "part": PART_S}
+    try:
+        state = json.loads((folder / "parts.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        state = {}
+    if state.get("recipe") != recipe:
+        for old in folder.glob("part-*"):
+            old.unlink()
+        cuts = cut_points(path)
+        if not cuts:
+            return False
+        state = {"recipe": recipe, "cuts": cuts}
+        save(folder / "parts.json", state)
+    cuts = state["cuts"]
+    seconds = [length or max(duration - start, 0.1) for start, length, _ in cuts]
+    total = size * 8 * 0.99
+    # The picture's bits; each part gets its share by the original's bytes,
+    # corrected by what the finished parts really took.
+    budget = max(total - (AUDIO_RATE * duration if info["audio"] else 0), total / 2)
+    share = [budget * weight / max(sum(c[2] for c in cuts), 1) for _, _, weight in cuts]
+    spent = planned = finished = 0.0
+    header = None
+    for index, (start, length, _) in enumerate(cuts):
+        part = folder / f"part-{index:04d}.mkv"
+        if not part.exists():
+            if request_waiting():
+                raise Later
+            if identity(path) != json.loads((folder / "film.json").read_text(encoding="utf-8")):
+                return False
+            left = sum(share[index:])
+            factor = min(max((budget - spent) / left, 0.7), 1.3) if left > 0 else 1.0
+            rate = max(int(share[index] * factor / seconds[index]), 1000)
+            # Two milliseconds early on both ends: never between two frames,
+            # whatever the container rounds.
+            window = ["-ss", f"{max(start - 0.002, 0):.6f}"]
+            if length:
+                window += ["-t", f"{length - 0.002:.6f}"]
+            half = 0
+
+            def progress(value, paused):
+                if value is not None:
+                    value = 0.97 * (finished + seconds[index] * (half + value) / 2) / sum(seconds)
+                report(value, paused)
+
+            with tempfile.TemporaryDirectory(prefix="pass-", dir=folder) as scratch:
+                stats, output = Path(scratch) / "stats", Path(scratch) / "part.mkv"
+                for number in (1, 2):
+                    half = number - 1
+                    args = [FFMPEG, "-hide_banner", "-nostdin", "-y", "-progress", "pipe:1", "-nostats", *window,
+                            "-i", str(path), "-map", "0:v:0", "-an", "-sn", *video,
+                            *pass_options(target, number, stats, rate)]
+                    args += ["-f", "null", "-"] if number == 1 else ["-f", "matroska", str(output)]
+                    if not convert(args, seconds[index], progress, throttle):
+                        return False
+                os.replace(output, part)
+            log(f"{path.name}: part {index + 1} of {len(cuts)}")
+        if header is None:
+            header = extradata(part)
+        elif extradata(part) != header:
+            log(f"{path.name}: parts do not match, starting over")
+            shutil.rmtree(folder, ignore_errors=True)
+            return False
+        spent += part.stat().st_size * 8
+        finished += seconds[index]
+    # Join: every part lasts until the next one starts, whatever its header says.
+    lines = ["ffconcat version 1.0"]
+    for index, length in enumerate(seconds):
+        lines += [f"file part-{index:04d}.mkv", f"duration {length:.6f}"]
+    (folder / "list").write_text("\n".join(lines) + "\n", encoding="ascii")
+    args = [FFMPEG, "-hide_banner", "-nostdin", "-y", "-progress", "pipe:1", "-nostats", "-i", str(path),
+            "-itsoffset", f"{cuts[0][0]:.6f}", "-f", "concat", "-i", str(folder / "list"),
+            "-map", "1:v:0", "-map", "0:a:0?", "-map_metadata", "0", "-c:v", "copy"]
+    args += ["-af", audio_filter, "-c:a", "aac", "-b:a", str(AUDIO_RATE), "-ar", "48000"] if audio_filter \
+        else ["-c:a", "copy"]
+    if container == "mp4":
+        args += ["-movflags", "+faststart"]
+    args += ["-metadata", f"comment={TAG}:{done}", "-f", container, str(work)]
+    if not convert(args, duration, lambda value, paused: report(
+            None if value is None else 0.97 + 0.03 * value, paused), throttle):
+        return False
+    actual = work.stat().st_size
+    # Smaller is fine here: the encoder was given the whole budget and did not
+    # need it (still pictures). Trying again would take days for nothing.
+    limit = size * 115 // 100
+    if 0 < actual <= (limit if maximum_size is None else min(limit, maximum_size)):
+        return True
+    log(f"{path.name}: size {actual} outside budget for {size}")
+    shutil.rmtree(folder, ignore_errors=True)
+    return False
+
+
+def request_waiting():
+    """The console's one-off request waits only for the current part."""
+    return not compacting and REQUEST.is_file() and not REQUEST.is_symlink()
 
 
 def encode(path, work, container, info, target, video, audio_filter, done, size, report, throttle, maximum_size=None):
     duration = info["duration"]
     if not math.isfinite(duration) or duration <= 0:
         return False
+    if video and duration > LONG_S:
+        return encode_parts(path, work, container, info, target, video, audio_filter, done, size, report,
+                            throttle, maximum_size)
     total = int(size * 8 / duration)
     audio_rate = AUDIO_RATE
     # Reserve muxing overhead and the first audio track. Copied audio and
@@ -330,7 +564,8 @@ def encode(path, work, container, info, target, video, audio_filter, done, size,
         report(value, paused)
 
     stage = 0
-    with tempfile.TemporaryDirectory(prefix="dede-pass-") as folder:
+    # On the film disk: /tmp is memory, and the statistics are large.
+    with tempfile.TemporaryDirectory(prefix="pass-", dir=work_root(path)) as folder:
         stats = Path(folder) / "stats"
         for attempt in range(3):
             if two_pass:
@@ -384,7 +619,7 @@ def optimise(path, target, video_args, report, throttle=None):
     if not sound and not picture:
         return "fine"
     disk = shutil.disk_usage(path.parent)
-    if disk.free < path.stat().st_size * 1.2 + min(MIN_FREE, disk.total // 10):
+    if disk.free + kept_bytes(path) < path.stat().st_size * 1.2 + min(MIN_FREE, disk.total // 10):
         log(f"{path.name}: not enough free space")
         return "failed"
     container = KEEP_CONTAINER.get(path.suffix.lower(), "matroska")
@@ -394,7 +629,7 @@ def optimise(path, target, video_args, report, throttle=None):
     done = [d for d in info["done"].split("+") if d]
     audio_filter = None
     if sound:
-        audio_filter = loudness(path)
+        audio_filter = cached_loudness(path, info["duration"])
         if audio_filter is None:
             return "failed"
         done.append("a1")
@@ -403,14 +638,17 @@ def optimise(path, target, video_args, report, throttle=None):
     done.append(f"original-{source.st_size}")
     work = path.with_name(f".dede-work-{path.stem}{final.suffix}.part")
     try:
-        if not (encode(path, work, container, info, target, video_args if picture else None,
-                       audio_filter, "+".join(dict.fromkeys(done)), source.st_size, report, throttle)
-                and verified(info, work, target if picture else None, sound)):
+        if not encode(path, work, container, info, target, video_args if picture else None,
+                      audio_filter, "+".join(dict.fromkeys(done)), source.st_size, report, throttle):
+            return "failed"
+        if not verified(info, work, target if picture else None, sound):
+            shutil.rmtree(folder_of(path), ignore_errors=True)  # not from the same parts again
             return "failed"
         if not same_file(path, source) or (final != path and final.exists()):
             return "failed"  # changed or replaced meanwhile (console)
         os.chmod(work, source.st_mode & 0o777)
         os.replace(work, final)
+        shutil.rmtree(folder_of(path), ignore_errors=True)
         if final != path:
             path.unlink(missing_ok=True)
             rename_in_order(path.parent, path.name, final.name)
@@ -472,7 +710,9 @@ def shrink(path, source, target, video, report):
     if not math.isfinite(info["duration"]) or info["duration"] <= 0:
         return "failed"
     disk = shutil.disk_usage(path.parent)
-    if disk.free < source.st_size + min(MIN_FREE, disk.total // 10):
+    # Long films: the parts and the joined film, at most 75 % each.
+    room = 1.7 if info["duration"] > LONG_S else 1
+    if disk.free + kept_bytes(path) < source.st_size * room + min(MIN_FREE, disk.total // 10):
         return "failed"
     container = KEEP_CONTAINER.get(path.suffix.lower())
     if not container:
@@ -517,8 +757,10 @@ def shrink(path, source, target, video, report):
                 return "failed"
             os.chmod(work, source.st_mode & 0o777)
             os.replace(work, path)
+            shutil.rmtree(folder_of(path), ignore_errors=True)
             log(f"{path.name}: saved {source.st_size - actual} bytes ({100 * (1 - actual / source.st_size):.1f}%)")
             return "saved"
+        shutil.rmtree(folder_of(path), ignore_errors=True)
         return "kept"
     finally:
         work.unlink(missing_ok=True)
@@ -608,6 +850,7 @@ def compact_existing(state, target, video, publish):
 
 
 def main():
+    global compacting
     caps = capabilities()
     target, video_args = plan(caps)
     encoder = "cpu"
@@ -622,10 +865,15 @@ def main():
             pass
 
     while True:
+        drop_stale_work()
         state = load_state()
         status["legacy_saved_bytes"] = saved_bytes(state)
         if REQUEST.is_file() and not REQUEST.is_symlink():
-            compact_existing(state, target, video_args, publish)
+            compacting = True
+            try:
+                compact_existing(state, target, video_args, publish)
+            finally:
+                compacting = False
         now = time.time()
         queue, ready, total = [], 0, 0
         for path in films():
@@ -643,6 +891,8 @@ def main():
             if settled(path, now):
                 queue.append(path)
         failed = sorted(k for k, v in state.items() if isinstance(v, dict) and v.get("result") == "failed")
+        # Short films first: one of many hours keeps the others waiting for days.
+        queue.sort(key=lambda p: p.stat().st_size if p.exists() else 0)
         publish(films=total, ready=ready, waiting=len(queue), failed=failed, current=None, paused=False)
         for path in queue:
             key = str(path.relative_to(MEDIA))
@@ -656,6 +906,9 @@ def main():
             try:
                 before = path.stat()
                 result = optimise(path, target, video_args, report)
+            except Later:
+                log(f"{key}: continues after the console's request")
+                break
             except (OSError, subprocess.SubprocessError) as error:
                 log(f"{key}: {type(error).__name__}")
                 result = "failed"

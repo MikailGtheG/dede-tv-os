@@ -164,6 +164,83 @@ class ConvertTests(unittest.TestCase):
         loud = float(json.loads(measured[measured.rindex("{"):measured.rindex("}") + 1])["input_i"])
         self.assertAlmostEqual(loud, -16, delta=1.5)
 
+    def frames(self, path):
+        return subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                                        "frame=pts_time", "-of", "csv=p=0", str(path)],
+                                       text=True).replace(",", "").split()
+
+    def long_film(self):
+        path = self.folder / "Uzun.webm"
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25:d=12",
+                        "-f", "lavfi", "-i", "sine=frequency=440:duration=12,volume=0.05", "-c:v", "libvpx-vp9",
+                        "-g", "40", "-b:v", "600k", "-c:a", "libopus", str(path)], check=True)
+        return path
+
+    def test_long_film_continues_after_an_interruption(self):
+        for caps, codec in ((IVY_BRIDGE, "h264"), (KABY_LAKE, "hevc")):
+            with self.subTest(codec), mock.patch.multiple(media, LONG_S=5, PART_S=3):
+                film = self.long_film()
+                before, original = self.frames(film), film.stat().st_size
+                target, args = media.plan(media.capabilities(caps))
+                real, calls, progress = media.convert, [], []
+
+                def cut_off(cmd, *rest, **kwargs):
+                    calls.append(cmd)
+                    if len(calls) == 4:   # power cut in the second part's second pass
+                        raise KeyboardInterrupt
+                    return real(cmd, *rest, **kwargs)
+
+                with mock.patch.object(media, "convert", side_effect=cut_off), \
+                        self.assertRaises(KeyboardInterrupt):
+                    media.optimise(film, target, args, lambda *_: None)
+                self.assertTrue(film.exists())
+                media.drop_stale_work(self.folder.parent)     # the service starts again
+                calls.clear()
+                with mock.patch.object(media, "convert", side_effect=lambda *a, **k: (calls.append(a[0]),
+                                                                                     real(*a, **k))[1]), \
+                        mock.patch.object(media, "loudness", side_effect=AssertionError("measured again")):
+                    self.assertEqual(media.optimise(film, target, args, lambda v, _: progress.append(v)), "picture")
+                parts = len({c[c.index("-ss") + 1] for c in calls if "-ss" in c})
+                self.assertEqual(parts, 3)
+                self.assertEqual(len(calls), 2 * parts + 1)   # the first part was kept
+                done = [p for p in progress if p is not None]
+                self.assertEqual(done, sorted(done))
+                self.assertGreater(done[0], 0.2)
+                mkv = self.folder / "Uzun.mkv"
+                after = self.frames(mkv)
+                self.assertEqual(len(after), len(before))     # no frame lost or doubled at a cut
+                offset = float(after[0]) - float(before[0])
+                for old, new in zip(before, after):
+                    self.assertAlmostEqual(float(new) - float(old), offset, delta=0.003)
+                self.assertLess(abs(offset), 0.1)
+                info = media.probe(mkv)
+                self.assertEqual((info["video"], info["audio"]), (codec, "aac"))
+                self.assertLessEqual(mkv.stat().st_size, original * 1.15)
+                self.assertEqual(subprocess.run(["ffmpeg", "-v", "error", "-i", str(mkv), "-f", "null", "-"],
+                                                capture_output=True, text=True).stderr, "")
+                self.assertEqual(list((self.folder.parent / media.WORK).iterdir()), [])
+                mkv.unlink()
+
+    def test_a_request_waits_for_one_part_only(self):
+        film, request = self.long_film(), self.folder.parent / ".dede-recompress"
+        target, args = media.plan(media.capabilities(IVY_BRIDGE))
+        with mock.patch.multiple(media, LONG_S=5, PART_S=3, REQUEST=request):
+            request.touch()
+            with self.assertRaises(media.Later):
+                media.optimise(film, target, args, lambda *_: None)
+            request.unlink()
+            self.assertEqual(media.optimise(film, target, args, lambda *_: None), "picture")
+
+    def test_work_of_missing_or_changed_films_is_removed(self):
+        film, root = self.make("a.webm", "libvpx-vp9", "libopus"), self.folder.parent
+        folder = media.parts_folder(film)
+        (root / media.WORK / "pass-old").mkdir()
+        media.drop_stale_work(root)
+        self.assertEqual(list((root / media.WORK).iterdir()), [folder])
+        film.write_bytes(b"other")
+        media.drop_stale_work(root)
+        self.assertEqual(list((root / media.WORK).iterdir()), [])
+
     def test_sound_alone_may_shrink_the_film(self):
         # PCM (or AC3/DTS) sound is most of the file; the picture is copied.
         path = self.folder / "pcm.mkv"
