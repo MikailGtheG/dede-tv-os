@@ -2,6 +2,8 @@
 # Debian 13 (trixie) exploratory live image; target: amd64 UEFI + BIOS.
 # UEFI (GRUB) starts A/B updates from the dede-boot partition (hook 0600);
 # BIOS (isolinux) always starts this image. No custom Kodi fork.
+# Firmware: only the explicit list in dede-base.list.chroot, not every
+# non-free-firmware package (server NICs, compute GPUs, BMC graphics).
 set -eu
 lb config noauto \
   --mode debian \
@@ -11,6 +13,8 @@ lb config noauto \
   --debian-installer none \
   --archive-areas "main non-free-firmware" \
   --apt-recommends false \
+  --firmware-chroot false \
+  --firmware-binary false \
   --checksums sha256 \
   --bootappend-live "boot=live components persistence persistence-label=dede-data panic=10 quiet splash plymouth.ignore-serial-consoles loglevel=3 vt.global_cursor_default=0 console=tty0 console=ttyS0,115200n8" \
   "${@}"

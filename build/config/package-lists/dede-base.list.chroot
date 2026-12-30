@@ -28,6 +28,26 @@ firmware-sof-signed
 firmware-amd-graphics
 firmware-realtek
 firmware-misc-nonfree
+# Also for TV computers, laptops and USB adapters: Nvidia graphics, WLAN
+# (Intel, Atheros, Broadcom, MediaTek, Marvell, ZyDAS), Bluetooth, laptop
+# sound codecs, other Intel parts, DVB/analogue tuners. Not installed:
+# server-only firmware (Netronome, Marvell Prestera, Nvidia Tesla GSP,
+# QLogic, Cavium, Myricom, NetXen, bnx2/bnx2x, ASPEED BMC).
+firmware-nvidia-graphics
+firmware-iwlwifi
+firmware-ipw2x00
+firmware-atheros
+firmware-ath9k-htc
+firmware-carl9170
+firmware-brcm80211
+firmware-mediatek
+firmware-libertas
+firmware-zd1211
+bluez-firmware
+firmware-cirrus
+firmware-intel-misc
+firmware-ivtv
+firmware-siano
 intel-microcode
 amd64-microcode
 alsa-utils
